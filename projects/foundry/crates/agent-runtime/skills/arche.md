@@ -45,9 +45,11 @@ arche help requirement-function
 
 ## 工作区与读取纪律
 
-- 工作区固定在 `/home/project`，平台已按阶段检出对应分支；不要 `arche clone`，不要
-  `arche fetch`、`arche checkout`、`arche pull`，不要创建、删除或切换分支。
-- 不要移动、删除或替换 `/home/project` 或 `/home/project/.arche`，不要直接读写 `.arche/`。
+- 工作区固定在 `/home/project`；同一个 agent 的多个任务复用它，所以「存在」不代表它属于
+  当前项目。是否需要准备由阶段决定，见下节。
+- 不要移动、删除或替换 `/home/project` 或 `/home/project/.arche`，不要直接读写 `.arche/`
+  （唯一例外见下节：确认它是别的项目的克隆时删除重建）。
+- 工作区与凭据的规则只有本节这一份，其它技能与阶段提示词引用本节，不再各写一遍。
 - `shell` 单次只把前 64 KiB 交给模型，超出的部分被静默截断（没有提示）。需要读全文时
   先落盘、量行数，再按区间读完：
 
@@ -59,6 +61,22 @@ sed -n '1,800p' /tmp/space.md   # 再用下一段继续，直到覆盖 wc -l 给
 
 `<space>` 是 `requirement`、`interaction`、`technical`、`project` 之类的空间名。帮助文本
 （`arche help <topic>`）同样不能截断读取。
+
+## 工作区准备
+
+- Git / Arche 凭据与配置由 agentd 预先配好，直接运行 `git` / `arche`；不要自己设置
+  `HOME`、`GIT_CONFIG_GLOBAL`、`GIT_TERMINAL_PROMPT`。
+- 阶段提示词或共享协议说明「工作区已准备」时：不要 `arche clone`，也不要 `arche fetch`、
+  `arche checkout`、`arche pull`，不要创建、删除或切换分支。先用
+  `cd /home/project && arche status` 与 `arche remote show` 确认它指向项目的 `arche_url`；
+  不一致或不可用就是准备失败，按该阶段的失败出口报告，不要自行重建或改写工作区。
+- 阶段要求自行准备时（澄清、检查等没有准备节点的阶段）：先校验再准备，不要直接 clone。
+  `cd /home/project && arche status`、`arche log --limit 1`、`arche ls` 都能跑通、
+  且 `arche remote show` 指向项目的 `arche_url`，才能复用；否则
+  `rm -rf /home/project` 后 `arche clone <arche_url> /home/project --branch <arche_branch>`。
+  随后用 `arche source set-url <git_repository>`（尽力而为）、`arche source fetch`、
+  `arche source checkout <git_branch>` 把源码对齐到项目分支；设计空间分支不是源码分支，
+  不要混用。具体子命令以 `arche help remote` 与 `arche help source` 为准。
 
 ## 无法读取时的失败出口（评审类阶段）
 

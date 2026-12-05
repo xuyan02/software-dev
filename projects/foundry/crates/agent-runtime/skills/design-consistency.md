@@ -62,21 +62,12 @@ design-consistency/<根任务 id>
 
 #### 命令参考
 
-项目工具返回 `id`、`git_repository`、`git_branch`、`arche_url`。设计空间分支固定为 `main`，不是项目配置。Git 凭据和配置已经由 agentd 预先配好，直接运行 `git` / `arche` 命令；不要自己设置 `HOME`、`GIT_CONFIG_GLOBAL` 或 `GIT_TERMINAL_PROMPT`。源码 URL 记录在设计空间，`arche clone` 自动继承；已有工作区需要切换时用 `arche source set-url <git_url>`。
+项目工具返回 `id`、`git_repository`、`git_branch`、`arche_url`。设计空间分支固定为 `main`，不是项目配置。工作区、凭据与源码准备只按 `arche` 技能的「工作区准备」一节执行（先校验 `/home/project` 归属，再按项目 `git_branch` 检出源码），本技能不重复 clone/pull 与凭据说明。
 
-首次克隆：
-
-```bash
-mkdir -p /home/project
-arche clone <arche_url> /home/project --branch <arche_branch>
-```
-
-扫描：
+扫描（工作区已按「工作区准备」一节校验并检出源码）：
 
 ```bash
 cd /home/project
-arche source fetch
-arche source checkout <git_branch>
 CHANGED=$(arche source changes)
 ```
 

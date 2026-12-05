@@ -214,6 +214,30 @@ mod tests {
     }
 
     #[test]
+    fn arche_skill_owns_workspace_preparation() {
+        // The checkout is shared between tasks, so "it exists" says nothing about
+        // whose clone it is. The rule (validate the remote, then fetch/checkout the
+        // project's source branch) lives in the arche skill; skills and prompts that
+        // used to inline `arche clone` point at it instead.
+        let arche = skill("arche").expect("arche skill");
+        assert!(arche.prompt.contains("工作区准备"));
+        assert!(arche.prompt.contains("arche remote show"));
+        assert!(arche.prompt.contains("arche source checkout"));
+        for id in [
+            "code-inspection",
+            "project-clarification",
+            "design-consistency",
+        ] {
+            let skill = skill(id).expect("skill");
+            assert!(
+                !skill.prompt.contains("arche clone <"),
+                "{id} still inlines the clone step"
+            );
+        }
+        assert!(!crate::prompts::CLARIFY_SYSTEM_PROMPT.contains("arche clone <"));
+    }
+
+    #[test]
     fn rejects_unknown_skill() {
         let error = compose_system_prompt("base", &["missing".to_string()]).unwrap_err();
         assert_eq!(error.0, "missing");

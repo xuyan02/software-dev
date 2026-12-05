@@ -19,32 +19,12 @@
   - `design_inspection`：代码和设计空间都为空时正常；代码不为空而设计空间为空时是设计缺失，必须上报 Issue；
   - `consistency_inspection`：代码不为空而设计空间为空时，说明设计缺失，必须上报 Issue。
 
-Git 凭据和配置已经由 agentd 预先配好，直接运行 `git` / `arche` 命令；不要自己设置 `HOME`、`GIT_CONFIG_GLOBAL` 或 `GIT_TERMINAL_PROMPT`。源码 URL 记录在设计空间，`arche clone` 自动继承；已有工作区需要切换时用 `arche source set-url <git_url>`。
-
-设计空间工作区：
-
-```text
-/home/project
-```
-
-缺失时创建：
-
-```bash
-arche clone <arche_url> /home/project --branch <arche_branch>
-```
-
-源码由设计空间管理，不需要另建 git checkout：
-
-```bash
-arche source fetch
-arche source ls
-arche source cat <path>
-arche source sync      # 生成 technical/directory 和 technical/file 对象
-```
-
-`arche_url`（`ssh://.../<project-id>`）只接受 `arche` 协议。不要对它使用
-`git clone`、`git fetch` 或 `git push`；服务端会拒绝，主机密钥也不在 Git 的
-`known_hosts` 里。设计空间的凭证由 `arche` 自己读取，不需要环境变量或 `-i` 参数。
+工作区、凭据与源码准备只按 `arche` 技能的「工作区准备」一节执行（`/home/project` 可能是别的
+项目或别的任务的克隆，先校验归属再按项目 `git_branch` 检出源码）；本技能不重复命令清单。
+读取源码用 `arche source ls` / `arche source cat <path>`，具体子命令以 `arche help source` 为准；
+`arche_url`（`ssh://.../<project-id>`）只接受 `arche` 协议，不要对它使用 `git clone`、`git fetch`
+或 `git push`（服务端会拒绝，主机密钥也不在 Git 的 `known_hosts` 里）。
+`arche source sync` 会生成 technical/directory 与 technical/file 对象，只在检查类型需要设计覆盖时执行。
 
 任务 input 可以包含 `scope`（文件、目录、模块或 设计 qname）。没有 scope 时检查项目全量。
 
@@ -112,8 +92,7 @@ arche source sync      # 生成 technical/directory 和 technical/file 对象
 先判断代码和设计空间：
 
 ```bash
-# 代码是否存在、阅读源码
-arche source fetch
+# 代码是否存在、阅读源码（源码已在工作区按项目分支检出）
 arche source ls
 arche source cat <path>
 

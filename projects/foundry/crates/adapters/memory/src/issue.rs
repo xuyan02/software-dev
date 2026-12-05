@@ -2,7 +2,7 @@
 
 use crate::InMemoryStore;
 use foundry_app::{IssueFilter, IssueRepository, RepoError};
-use foundry_domain::{Actor, Issue, IssuePool, IssueStatus, TransitionEvidence};
+use foundry_domain::Issue;
 use uuid::Uuid;
 
 #[async_trait::async_trait]
@@ -93,7 +93,8 @@ mod tests {
     use crate::InMemoryStore;
     use foundry_app::ProjectRepository;
     use foundry_domain::{
-        Account, AccountKind, AccountRole, Actor, IssueKind, IssueSource, IssueSourceKind, Project,
+        Account, AccountKind, AccountRole, Actor, IssueKind, IssuePool, IssueSource,
+        IssueSourceKind, IssueStatus, Project, TransitionEvidence,
     };
     use uuid::Uuid;
 

@@ -1619,7 +1619,7 @@ const TEMPLATES: &[PlatformTemplate] = &[
         system_prompt: STYLE_INSPECTION_PROMPT,
         tools: INSPECTION_TOOLS,
         shell: true,
-        skills: &["code-inspection"],
+        skills: &["arche", "code-inspection"],
     },
     PlatformTemplate {
         id: "logic-inspection",
@@ -1629,7 +1629,7 @@ const TEMPLATES: &[PlatformTemplate] = &[
         system_prompt: LOGIC_INSPECTION_PROMPT,
         tools: INSPECTION_TOOLS,
         shell: true,
-        skills: &["code-inspection"],
+        skills: &["arche", "code-inspection"],
     },
     PlatformTemplate {
         id: "cohesion-inspection",
@@ -1639,7 +1639,7 @@ const TEMPLATES: &[PlatformTemplate] = &[
         system_prompt: COHESION_INSPECTION_PROMPT,
         tools: INSPECTION_TOOLS,
         shell: true,
-        skills: &["code-inspection"],
+        skills: &["arche", "code-inspection"],
     },
     PlatformTemplate {
         id: "consistency-inspection",
@@ -1934,7 +1934,7 @@ const TEMPLATES: &[PlatformTemplate] = &[
         system_prompt: FEEDBACK_CODE_PROMPT,
         tools: FEEDBACK_CODE_TOOLS,
         shell: true,
-        skills: &["code-inspection", "issue-loop"],
+        skills: &["arche", "code-inspection", "issue-loop"],
     },
     PlatformTemplate {
         id: "feedback-test-auditor",

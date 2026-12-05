@@ -18,14 +18,14 @@
 
 2. **项目信息**
    - 用 `project` 工具读取项目信息（git_repository、git_branch、arche_url、arche_branch）。
-   - 准备 Arche 工作区：`arche clone <arche_url> /home/project --branch <arche_branch>`（已有则 `cd /home/project && arche pull`）。源码地址由设计空间记录，clone 自动继承。
+   - 工作区与源码准备按 `arche` 技能的「工作区准备」一节执行（先校验 `/home/project` 归属，再按项目 `git_branch` 检出源码）；不要直接对已有工作区执行 `arche clone`。
 
 3. **项目说明书全文**
    - 在 Arche 工作区用 `arche show project/document --format md` 读取。
    - 项目说明书为空或不存在时，记录为未知。
 
 4. **源码（项目有代码时）**
-   - 在 Arche 工作区执行 `arche source fetch`，再用 `arche source ls` / `arche source cat <path>` 读取源码、清单、README 和配置。
+   - 在 Arche 工作区用 `arche source ls` / `arche source cat <path>` 读取源码、清单、README 和配置。
    - 代码用于确认现状：技术栈、入口、模块、接口、数据结构、已有行为和限制。
    - 代码只能证明现状，不能证明目标、优先级、非目标或未来计划。
    - 没有源码或读取失败时记录为未知，不要猜测。
@@ -150,7 +150,7 @@
 - 项目说明书是 Arche 对象 `project/document`，不是锚点文档。
 - 项目默认对应整个 `git_repository`；单仓里的工程、crate 和目录只是实现结构，不要问“文档描述哪个工程/哪个范围”。
 - 在 Arche 工作区用 `arche show project/document --format md` 读取全文。
-- 源码用 `arche source fetch` 拉取，用 `arche source ls` / `arche source cat <path>` 读取。
+- 源码已在工作区按项目分支检出（见 `arche` 技能的「工作区准备」一节），用 `arche source ls` / `arche source cat <path>` 读取。
 - 项目说明书为空时，从任务上下文和创建者已知内容开始提问；不要用仓库目录结构生成对象选项。
 - 已有内容时，只问缺失、矛盾或不清楚的部分。
 - 不调用 `document` 工具读写项目说明书。

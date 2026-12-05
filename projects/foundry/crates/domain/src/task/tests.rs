@@ -3624,11 +3624,13 @@ fn maintenance_development_starts_in_running() {
     let state = aggregate(task, vec![], vec![], vec![]);
     let created = apply(&workflow, state, TaskEvent::Created, now()).unwrap();
     assert_eq!(created.task.stage.as_deref(), Some("running"));
-    assert_eq!(created.task.state, TaskState::Pending);
-
-    let started = operation(&workflow, aggregate_of(created), "start", task_id);
-    assert_eq!(started.task.stage.as_deref(), Some("running"));
-    assert_eq!(started.task.state, TaskState::InProgress);
+    // A long-lived root stage enters `in_progress` when it is created, like the
+    // other root workflows (`software_development`, `project`): it has no
+    // operation that could start it, so leaving it `pending` would only make it
+    // depend on the dispatcher's no-role `start` to become the task the project
+    // page shows.
+    assert_eq!(created.task.state, TaskState::InProgress);
+    let _ = task_id;
 }
 
 #[test]
