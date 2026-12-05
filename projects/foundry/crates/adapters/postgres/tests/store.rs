@@ -1565,6 +1565,85 @@ async fn task_parent_and_dependencies_are_checked_against_the_project() {
         .unwrap();
 }
 
+/// The memory adapter's `a_missing_project_is_not_found_before_a_parent_or_dependency`: a write
+/// that names a project that is not there *and* a parent (or a dependency) of another project
+/// is the project's `NotFound` in both adapters. `check_task_references` reads the project row
+/// first, as `InMemoryStore::write_task` does; without that lookup the parent check below saw
+/// the row of the other project and answered `Invalid`.
+#[tokio::test]
+async fn a_missing_project_is_not_found_before_a_parent_or_dependency() {
+    let Some(store) = test_store().await else {
+        eprintln!("TEST_DATABASE_URL is unset; skipping Postgres integration test");
+        return;
+    };
+
+    let owner = account("missing-project-owner");
+    AccountRepository::insert(&store, &owner, &[])
+        .await
+        .unwrap();
+    let theirs = Project::new(
+        format!("Theirs {}", suffix()),
+        None,
+        "git@example.com:test/theirs.git",
+        owner.id,
+    )
+    .unwrap();
+    ProjectRepository::insert(&store, &theirs).await.unwrap();
+
+    let foreign = TaskDAO::new(
+        theirs.id,
+        None,
+        WorkflowId::new("project"),
+        1,
+        "Their goal",
+        OffsetDateTime::now_utc(),
+    );
+    TaskRepository::insert(&store, &foreign, &[], &[])
+        .await
+        .unwrap();
+
+    let missing = Uuid::now_v7();
+    let child = TaskDAO::new(
+        missing,
+        Some(foreign.id),
+        WorkflowId::new("project"),
+        1,
+        "Child of another project under no project",
+        OffsetDateTime::now_utc(),
+    );
+    assert!(matches!(
+        TaskRepository::insert(&store, &child, &[], &[]).await,
+        Err(RepoError::NotFound)
+    ));
+    assert!(
+        TaskRepository::get(&store, child.id)
+            .await
+            .unwrap()
+            .is_none(),
+        "the refused task is not stored"
+    );
+
+    let dependent = TaskDAO::new(
+        missing,
+        None,
+        WorkflowId::new("project"),
+        1,
+        "Dependent on another project under no project",
+        OffsetDateTime::now_utc(),
+    );
+    assert!(matches!(
+        TaskRepository::insert(&store, &dependent, &[foreign.id], &[]).await,
+        Err(RepoError::NotFound)
+    ));
+    assert!(
+        TaskRepository::get(&store, dependent.id)
+            .await
+            .unwrap()
+            .is_none(),
+        "the refused task is not stored"
+    );
+}
+
 /// `file_quality_scores.project_id references projects (id) on delete cascade`
 /// (`0089_file_quality_scores.sql`): a score names a project that is there, and a write for a
 /// missing one is the foreign key's `NotFound`. The memory adapter's

@@ -457,6 +457,44 @@ async fn a_missing_parent_or_dependency_is_not_found() {
     );
 }
 
+/// A write that names a project that is not there *and* a parent (or a dependency) of another
+/// project: the project check comes first, so both adapters answer `NotFound` and neither
+/// reaches the cross-project row to call it `Invalid`.
+///
+/// `InMemoryStore::write_task` reads the project row before the parent and the dependencies;
+/// `check_task_references` in the Postgres adapter does the same. It did not, and the same
+/// write was a `NotFound` here and an `Invalid` there - the parent check saw the row of the
+/// other project and the project's own foreign key never ran. Same-named test in
+/// `postgres/tests/store.rs`.
+#[tokio::test]
+async fn a_missing_project_is_not_found_before_a_parent_or_dependency() {
+    let (store, _mine, theirs) = two_projects().await;
+    let foreign = running_task(theirs.id, None, "code_develop", "work");
+    store.insert_task(&foreign, &[], &[]).unwrap();
+
+    let missing = Uuid::now_v7();
+    let child = running_task(missing, Some(foreign.id), "code_develop", "work");
+    let error = store
+        .insert_task(&child, &[], &[])
+        .expect_err("a project that is not there is not a project");
+    assert!(matches!(error, RepoError::NotFound), "{error:?}");
+    assert!(!store.tasks.read().unwrap().tasks.contains_key(&child.id));
+
+    let dependent = running_task(missing, None, "code_develop", "work");
+    let error = store
+        .insert_task(&dependent, &[foreign.id], &[])
+        .expect_err("a project that is not there is not a project");
+    assert!(matches!(error, RepoError::NotFound), "{error:?}");
+    assert!(
+        !store
+            .tasks
+            .read()
+            .unwrap()
+            .tasks
+            .contains_key(&dependent.id)
+    );
+}
+
 /// A dependency cannot point at a task of another project - the same 0086 key, on the other
 /// column of the `task_dependencies` row.
 #[tokio::test]

@@ -1547,14 +1547,31 @@ pub(crate) async fn insert_task(
 /// single-column key from 0006 as well, so a missing task violates two constraints and
 /// Postgres reports whichever trigger fires first - the constraint name alone cannot say
 /// which of the two answers applies. The rows are looked up here instead, in the order
-/// `write_task` checks them (parent, then dependencies), so every adapter answers the same
-/// write the same way and the keys only decide the race - a task deleted between this read
-/// and the insert.
+/// `write_task` checks them (project, then parent, then dependencies), so every adapter
+/// answers the same write the same way and the keys only decide the race - a task deleted
+/// between this read and the insert.
+///
+/// The project row is looked up first for the same reason: `tasks.project_id references
+/// projects (id)` makes a row under a project that is not there a `NotFound`, and
+/// `InMemoryStore::write_task` answers it before it looks at the parent and the dependencies.
+/// Without this lookup a write that names a missing project *and* a parent (or a dependency)
+/// of another project was answered `Invalid` here - the checks below see the referenced row
+/// and the project mismatch - while the memory adapter answered `NotFound` from the project
+/// check that runs before them. Both refuse the row, but the two answers belong in the same
+/// bucket.
 async fn check_task_references(
     tx: &mut Transaction<'_, Postgres>,
     task: &TaskDAO,
     dependencies: &[Uuid],
 ) -> Result<(), RepoError> {
+    let project = sqlx::query("select 1 from projects where id = $1")
+        .bind(task.project_id)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(backend)?;
+    if project.is_none() {
+        return Err(RepoError::NotFound);
+    }
     let mut referenced: Vec<Uuid> = dependencies.to_vec();
     referenced.extend(task.parent_id);
     if referenced.is_empty() {
