@@ -5,11 +5,8 @@ These are the agents the workflows in this directory expect. The role key is
 
 The runtime gives every role one shared tool registry (`agentd::build_tools`),
 so an "Allowed tools" list below states what a role is expected to call, not
-what exists in its tool list. Two entries exist for a role that is not
-documented here: `trigger_create` / `trigger_list` belong to the
-`design_consistency_maintenance` maintenance roles, which create the
-periodic-scan triggers. `triage:classifier` must not create Issues or triggers
-even though the shared registry offers both tools.
+what exists in its tool list. `triage:classifier` must not create Issues even
+though the shared registry offers the tool.
 
 ## `triage:classifier`
 
@@ -42,9 +39,9 @@ Behavior:
    - otherwise transition it to `pooled(pool=development)` and write the
      reproduction, expected behavior and acceptance requirements in a comment.
 3. When all pending Issues are processed, send `triage:done`.
-4. Do not modify code, create design documents, create development tasks,
-   create Issues, or create triggers. The only disposition implemented today is
-   "move to development pool".
+4. Do not modify code, create design documents, create development tasks, or
+   create Issues. The only disposition implemented today is "move to
+   development pool".
 
 ## `development_iteration:planner`
 

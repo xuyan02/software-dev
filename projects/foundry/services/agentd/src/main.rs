@@ -21,7 +21,7 @@ use foundry_agent_runtime::{
     ProjectTool, ReadImageTool, Shell, ShellOutput, ShellTool, TaskAddLinkTool,
     TaskAllowedOperationsTool, TaskChildrenTool, TaskCommentTool, TaskCreateFollowUpTool,
     TaskGetTool, TaskHistoryTool, TaskLinksListTool, TaskOperationTool, TaskSpawnChildrenTool,
-    Tool, ToolError, ToolRegistry, TriggerCreateTool, TriggerListTool,
+    Tool, ToolError, ToolRegistry,
 };
 use foundry_domain::{AgentDefinition, AgentdCommand, AgentdReply, CapsuleProfile};
 use graph_lang::llm::{OpenAiCompatibleConfig, OpenAiCompatibleModel, ProviderProfile};
@@ -1560,24 +1560,25 @@ fn build_runtime(
 /// platform writes an empty list) but the runtime registers every tool a shipped
 /// instruction may call, and a role's prompt is what keeps it to the ones it
 /// needs. The registry follows the instructions: `task_links_list`,
-/// `merge_request`, `trigger_create`/`trigger_list` and the shell-backed
-/// `read_image` are here because a skill or prompt calls them. Conversely, the
-/// entries no shipped instruction names were deleted rather than left
-/// unregistered - the retired design-iteration pool tools, the dispatcher's
-/// `agents_list`/`agent_assign` module and the duplicate `task_assign_agent` -
-/// because an unreachable tool is not a capability. Five older definitions
+/// `merge_request` and the shell-backed `read_image` are here because a skill or
+/// prompt calls them. Conversely, the entries no shipped instruction names were
+/// deleted rather than left unregistered - the retired design-iteration pool
+/// tools, the dispatcher's `agents_list`/`agent_assign` module, the duplicate
+/// `task_assign_agent`, and `trigger_create`/`trigger_list` - because an
+/// unreachable tool is not a capability. Five older definitions
 /// (`task_bind_actor`, `task_remove_link`, `tasks_list`, `tasks_ready_list`,
 /// `task_start`) are still in the crate and were never registered either; they
 /// stay out of this list, and the registry test fails if an instruction starts
 /// naming one (the scan collects every tool-shaped inline name, not only names
 /// matching a prefix, so `tasks_list` is not a blind spot).
 ///
-/// `trigger_create`/`trigger_list` are registered because
-/// `skills/design-consistency.md` tells the design-consistency maintenance
-/// roles to create the periodic-scan trigger. The registry is shared by every
-/// role, so triage sees the same tool; `skills/issue-loop.md` and
-/// `workflows/agents.md` therefore state the rule as a role constraint
-/// ("triage does not create triggers"), not as a missing capability.
+/// The trigger tools were deleted together with the instruction that named
+/// them: `skills/design-consistency.md` told the maintenance roles to create the
+/// periodic-scan trigger for `design_consistency_maintenance`, but that workflow
+/// is on `DISABLED_WORKFLOWS` and `TriggerService::create` answers
+/// `422 validation_failed` ("workflow is disabled"), so the call could never
+/// succeed. Triggers are created by the platform and by people in the console;
+/// an agent has no tool for it.
 ///
 /// The four `service_*` tools (`services.rs`) run a server component in its own
 /// capsule on the shared Podman network, so a web/desktop/API client can reach
@@ -1624,8 +1625,6 @@ fn build_tools(
         Arc::new(IssueTriageResultTool::new(Arc::clone(client))),
         Arc::new(IssueTransitionTool::new(Arc::clone(client))),
         Arc::new(DevelopmentPoolBatchTool::new(Arc::clone(client))),
-        Arc::new(TriggerCreateTool::new(Arc::clone(client))),
-        Arc::new(TriggerListTool::new(Arc::clone(client))),
         Arc::new(GitMergeRequestTool::new(Arc::clone(client))),
         Arc::new(MergeRequestTool::new(Arc::clone(client))),
         Arc::new(CodeTool::new(Arc::clone(client))),
@@ -2087,38 +2086,6 @@ mod tests {
         })
     }
 
-    /// `trigger_create` requires `name`, `workflow_id` and `schedule`
-    /// (`foundry_issue.rs`), and `skills/design-consistency.md` used to name the
-    /// tool without any of them, so "create a trigger when periodic checks are
-    /// needed" was not a call a model could make. Every `trigger_create` call in
-    /// that skill now has to name all three, with the values the skill writes.
-    #[test]
-    fn every_skill_trigger_create_call_passes_its_required_fields() {
-        const REQUIRED: [&str; 3] = ["name", "workflow_id", "schedule"];
-        let skill = foundry_agent_runtime::skills::all()
-            .iter()
-            .find(|skill| skill.id == "design-consistency")
-            .expect("the design-consistency skill ships with the runtime");
-        let mut calls = 0;
-        for line in skill
-            .prompt
-            .lines()
-            .filter(|line| line.contains("`trigger_create`"))
-        {
-            calls += 1;
-            for field in REQUIRED {
-                assert!(
-                    line.contains(field),
-                    "the trigger_create call does not pass {field}: {line}"
-                );
-            }
-        }
-        assert_eq!(
-            calls, 1,
-            "skills/design-consistency.md writes one trigger_create call"
-        );
-    }
-
     /// The capsule-backed tools follow the capsule the graph declares: `shell`
     /// and `read_image` need the shell container, the `service_*` tools need
     /// only a service capsule (which `capsule shell` also provides). An agent
@@ -2243,7 +2210,7 @@ mod tests {
 
     /// The registry test is only as good as the scanner, so the scanner has its
     /// own case: a one-letter typo is a name, so is a name outside the
-    /// `task_`/`issue_`/`trigger_` families and a file-tool name, while a fenced
+    /// `task_`/`issue_` families and a file-tool name, while a fenced
     /// command and a payload field are not.
     #[test]
     fn the_scanner_finds_every_shaped_tool_name_and_skips_fences() {

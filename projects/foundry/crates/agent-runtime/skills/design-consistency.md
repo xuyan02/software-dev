@@ -16,7 +16,7 @@
 - 不要直接发送 `merge` operation；组 MR 和最终 MR 必须走 `merge_request` 工具的 `merge` action，确保分支移动。
 - 基础同步只更新 File/Directory 和 `source_commit`，不产生设计文字。
 - 设计评论只用于审查过程，不得进入主分支；在最终 `merge` 阶段清理，不要在审查或人类批准前删除。
-- 需要周期检查时可以用 `trigger_create` 为项目创建触发器：先调用 `trigger_list` 确认没有同名触发器，再传 name = `design-consistency-<根任务 id>`、workflow_id = 当前任务的 workflow（`task_get` 返回的 workflow，即 `design_consistency_maintenance`）、schedule = `daily@03:00`（只接受 `manual`、`every:<minutes>` 或 `daily@HH:MM`，UTC）；触发器和任务一样受项目权限约束。
+- 项目触发器（含周期扫描）由平台和人类在控制台维护，本技能不创建触发器；运行时也没有给 agent 触发器工具。
 
 ## 2. 根任务阶段
 
