@@ -30,8 +30,8 @@
 # is what `cargo deny check` checks against, and why a direct dependency alone is not enough.
 # Cargo accepts several shapes for those edges (a `[target.'cfg(unix)'.dependencies]` table, a
 # `[dependencies.<name>]` table, quoted keys, spaces inside the header, a `package = "..."`
-# rename, ...) and the manifest reader below reads all of them; missing one would not fail this
-# check, it would silently remove the edge from the closure, so the shapes are pinned by
+# rename, ...) and the reader below reads the shapes listed here; a shape outside this list is
+# still lost silently (see the reader's own note below), so those shapes are pinned by
 # `scripts/check-deny-coverage-selftest.sh` (run by `scripts/check-all.sh` too).
 #
 # `scripts/new-project.sh` writes each new package name into every layer's list, so a
@@ -102,19 +102,19 @@ is_member() {
 # unreported:
 #
 # Why a reader at all, rather than `cargo metadata --format-version 1` and its
-# `packages[].dependencies[]` (the route the issue recommends, and the shorter one to keep
-# correct)? Two reasons, neither of them the cost of the call. First, the gate guarantees
-# `cargo` and a shell, not `jq` or `python` to read that JSON, so the metadata route replaces a
-# TOML reader with a JSON one - the same kind of hand-written parser, over a format whose
-# escaping rules are harder. Second, this check reads manifests only: it never loads the
-# workspace, and the self-test's fixture members deliberately have no targets (no `src/lib.rs`,
-# no `[lib]`), so a metadata reader would need those invented before the fixture could be read at
-# all. If `jq` ever becomes a gate dependency, the trade can be revisited.
+# `packages[].dependencies[]`? That is the shorter route, and the one a metadata reader would
+# take; two reasons keep this file on the manifests. First, the gate guarantees `cargo` and a
+# shell, not `jq` or `python` to read that JSON, so the metadata route replaces a TOML reader
+# with a JSON one - the same kind of hand-written parser, over a format whose escaping rules are
+# harder. Second, this check reads manifests only: it never loads the workspace, and the
+# self-test's fixture members deliberately have no targets (no `src/lib.rs`, no `[lib]`), so a
+# metadata reader would need those invented before the fixture could be read at all. If `jq`
+# ever becomes a gate dependency, the trade can be revisited.
 #
-# The list below is more than the minimum the issue asked for, in two steps. The shape fix is the
-# `target.*` tables - whose scope is a quoted key, which is why quoted keys are handled at all -
-# and the table-form dependencies. The rest is what this repository's manifests already use, or
-# are one edit away from using: `image_lib = { package = "image", ... }` in the root is a rename
+# The list below is more than the shape fix alone, in two steps. The shape fix is the `target.*`
+# tables - whose scope is a quoted key, which is why quoted keys are handled at all - and the
+# table-form dependencies. The rest is what this repository's manifests already use, or are one
+# edit away from using: `image_lib = { package = "image", ... }` in the root is a rename
 # that `projects/foundry/crates/agent-runtime` inherits with `image_lib.workspace = true`, so the
 # root's renames must be read and applied to inherited names - the alias is not the package Cargo
 # resolves. And the root's `sqlx` is an inline table whose `features` array spans lines - the one
