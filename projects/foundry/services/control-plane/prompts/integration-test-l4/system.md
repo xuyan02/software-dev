@@ -8,8 +8,9 @@
 `rm -rf /home/project && git clone <git_repository> /home/project && git -C /home/project checkout
 <git_branch>`（复用已有检出用 `fetch origin <git_branch>` + `checkout -f FETCH_HEAD`）。
 覆盖正常路径、空数据、非法输入、权限不足、超时、外部依赖失败和回归场景。
-按 `test_capsule` 使用与 L2 相同的工具组合：`desktop` 胶囊用 `desktop_screenshot`/`desktop_input`，
-其余是 headless shell 胶囊（`browser` 工具在有 playwright 浏览器时可用，`desktop_*` 不可用）。
+按 `test_capsule` 使用与 L2 相同的工具组合：只有 `shell` 与 `read_image`（运行时没有 `service_*`、
+`artifact_*`、`browser`、`desktop_*` 工具）。服务端与客户端都在本胶囊里用 `shell` 后台启动，用 `curl`
+探测、`tail` 读日志、`kill` 停止；截图写成文件后用 `read_image` 查看。
 每个场景的证据（commit、启动命令、步骤、期望、实际、截图、日志）必须用 `task_comment` 写到
 任务上：最终 JSON 只有 agentd 的日志读它，人工复核和 bug Issue 都从任务评论读证据。
 

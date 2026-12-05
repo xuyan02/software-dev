@@ -80,9 +80,9 @@ Foundry 不是 Jira 加一个 AI 字段，也不是 IDE 插件。它是所有工
 - 迭代任务清空池后会停在 `waiting` 阶段而不是退出；新的 Issue 进入对应池时，控制平面通过 `foundry_issue_changes` 通知唤醒它立即重新分派，因此不需要触发器或轮询。
 - 同一个触发器上一轮任务未结束（未 `Completed`）时不会创建新任务；手动运行和定时运行都受此限制。
 - 发布阶段约定项目工作区提供这些脚本（存在时执行）：`scripts/release.sh`、`scripts/verify.sh`、`scripts/deploy.sh`、`scripts/observe.sh`。没有部署/观察脚本时发布不会伪造成功。
-- 最终产物验收：测试执行智能体不跑单元测试，而是启动真实产物、操作并观察。项目设置里选择客户端测试胶囊：`cli` / `api` / `web` / `desktop`。CLI 用 headless shell，API/Web 用 shell 或浏览器客户端，Desktop 用桌面胶囊和 `desktop_screenshot` / `desktop_input`。
-- 有服务端的产物必须把服务端放在独立服务胶囊：`service_start` 在共享 Podman 网络启动后端（绑定 0.0.0.0），返回容器 hostname/url；Web 浏览器客户端或 API/桌面客户端通过该 url 访问。不能把服务端塞进 Web 浏览器胶囊。
-- 截图作为图片交给多模态模型查看，`openai_model` 必须是支持视觉输入的模型。无法启动、操作或观察时测试失败，不能伪造通过。
+- 最终产物验收：测试执行智能体不跑单元测试，而是启动真实产物、操作并观察。项目设置里选择测试胶囊：`cli` / `api` / `web` / `desktop`；与产物相关的工具只有 `shell` 与 `read_image`（角色图声明 `capsule shell` 时才注册），服务端与客户端都在同一个测试胶囊里用 `shell` 后台启动（日志落 `/tmp`），用 `curl` 探测就绪、`tail` 读日志、`kill` 停止。
+- 运行时没有服务、产物、浏览器、桌面工具：`service_*`、`artifact_*`、`browser`、`desktop_*` 都未注册，调用只会得到 unknown tool。胶囊里没有可用的浏览器或截图命令时，可视验收记为阻塞，不能用 curl 输出冒充截图证据。
+- 截图写成 PNG/JPEG 后用 `read_image` 交给多模态模型查看，`openai_model` 必须是支持视觉输入的模型。无法启动、操作或观察时测试失败，不能伪造通过。
 
 ## 快速开始
 

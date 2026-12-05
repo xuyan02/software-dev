@@ -19,7 +19,7 @@ use foundry_agent_runtime::{
     ProjectTool, ReadImageTool, Shell, ShellOutput, ShellTool, TaskAddLinkTool,
     TaskAllowedOperationsTool, TaskChildrenTool, TaskCommentTool, TaskCreateFollowUpTool,
     TaskGetTool, TaskHistoryTool, TaskLinksListTool, TaskOperationTool, TaskSpawnChildrenTool,
-    ToolError, ToolRegistry, TriggerCreateTool, TriggerListTool,
+    Tool, ToolError, ToolRegistry, TriggerCreateTool, TriggerListTool,
 };
 use foundry_domain::{AgentDefinition, AgentdCommand, AgentdReply, CapsuleProfile};
 use graph_lang::llm::{OpenAiCompatibleConfig, OpenAiCompatibleModel, ProviderProfile};
@@ -1078,7 +1078,7 @@ async fn execute_task(
         token,
         task.project_id.to_string(),
     ));
-    let tools = build_tools(&client, shell.clone());
+    let tools = build_tools(&client, shell.clone())?;
     let runtime = build_runtime(definition, model, tools)?;
 
     let mut credential_refresh: Option<GitCredentialRefresher> = None;
@@ -1548,43 +1548,66 @@ fn build_runtime(
 /// `workflows/agents.md` therefore state the rule as a role constraint
 /// ("triage does not create triggers"), not as a missing capability.
 ///
-/// The capsule scenario toolset (`service_*`, `artifact_*`, `browser`,
-/// `desktop_*`) that `skills/test-execution.md` describes is *not* registered
-/// here: agentd does not wire it up (the `Service*Tool`s in `agentd::services`
-/// are not even compiled), and implementing new tools is outside this change.
-/// The registry test names that gap explicitly instead of dropping those
-/// instructions' tool names silently.
-fn build_tools(client: &Arc<FoundryClient>, shell: Option<Arc<dyn Shell>>) -> ToolRegistry {
-    let mut tools = ToolRegistry::new();
-    let _ = tools.register(Arc::new(ProjectTool::new(Arc::clone(client))));
-    let _ = tools.register(Arc::new(TaskGetTool::new(Arc::clone(client))));
-    let _ = tools.register(Arc::new(TaskAllowedOperationsTool::new(Arc::clone(client))));
-    let _ = tools.register(Arc::new(TaskOperationTool::new(Arc::clone(client))));
-    let _ = tools.register(Arc::new(TaskCommentTool::new(Arc::clone(client))));
-    let _ = tools.register(Arc::new(TaskHistoryTool::new(Arc::clone(client))));
-    let _ = tools.register(Arc::new(TaskLinksListTool::new(Arc::clone(client))));
-    let _ = tools.register(Arc::new(TaskChildrenTool::new(Arc::clone(client))));
-    let _ = tools.register(Arc::new(TaskSpawnChildrenTool::new(Arc::clone(client))));
-    let _ = tools.register(Arc::new(TaskCreateFollowUpTool::new(Arc::clone(client))));
-    let _ = tools.register(Arc::new(TaskAddLinkTool::new(Arc::clone(client))));
-    let _ = tools.register(Arc::new(IssueGetTool::new(Arc::clone(client))));
-    let _ = tools.register(Arc::new(IssueCommentTool::new(Arc::clone(client))));
-    let _ = tools.register(Arc::new(IssueCreateTool::new(Arc::clone(client))));
-    let _ = tools.register(Arc::new(IssueListTool::new(Arc::clone(client))));
-    let _ = tools.register(Arc::new(IssueTriageBatchTool::new(Arc::clone(client))));
-    let _ = tools.register(Arc::new(IssueTriageResultTool::new(Arc::clone(client))));
-    let _ = tools.register(Arc::new(IssueTransitionTool::new(Arc::clone(client))));
-    let _ = tools.register(Arc::new(DevelopmentPoolBatchTool::new(Arc::clone(client))));
-    let _ = tools.register(Arc::new(TriggerCreateTool::new(Arc::clone(client))));
-    let _ = tools.register(Arc::new(TriggerListTool::new(Arc::clone(client))));
-    let _ = tools.register(Arc::new(GitMergeRequestTool::new(Arc::clone(client))));
-    let _ = tools.register(Arc::new(MergeRequestTool::new(Arc::clone(client))));
-    let _ = tools.register(Arc::new(CodeTool::new(Arc::clone(client))));
+/// There is no service, artifact, browser or desktop tool. agentd never wires
+/// one up (the `Service*Tool`s in `agentd::services` are not compiled and no
+/// `artifact_*`, `browser` or `desktop_*` implementation exists), so
+/// `skills/test-execution.md` drives the final artifact through `shell` in the
+/// agent's own capsule and reads screenshots with `read_image` instead of
+/// promising tools the model cannot call. The registry test below fails on any
+/// tool-shaped name the shipped instructions use that this function does not
+/// register, so that promise cannot drift again.
+///
+/// Registration errors are returned rather than dropped: `ToolRegistry::register`
+/// rejects a duplicate name, and a silently dropped tool would be absent from
+/// the model's tool list while still showing up in `names()`.
+fn build_tools(
+    client: &Arc<FoundryClient>,
+    shell: Option<Arc<dyn Shell>>,
+) -> anyhow::Result<ToolRegistry> {
+    let mut registrations: Vec<Arc<dyn Tool>> = vec![
+        Arc::new(ProjectTool::new(Arc::clone(client))),
+        Arc::new(TaskGetTool::new(Arc::clone(client))),
+        Arc::new(TaskAllowedOperationsTool::new(Arc::clone(client))),
+        Arc::new(TaskOperationTool::new(Arc::clone(client))),
+        Arc::new(TaskCommentTool::new(Arc::clone(client))),
+        Arc::new(TaskHistoryTool::new(Arc::clone(client))),
+        Arc::new(TaskLinksListTool::new(Arc::clone(client))),
+        Arc::new(TaskChildrenTool::new(Arc::clone(client))),
+        Arc::new(TaskSpawnChildrenTool::new(Arc::clone(client))),
+        Arc::new(TaskCreateFollowUpTool::new(Arc::clone(client))),
+        Arc::new(TaskAddLinkTool::new(Arc::clone(client))),
+        Arc::new(IssueGetTool::new(Arc::clone(client))),
+        Arc::new(IssueCommentTool::new(Arc::clone(client))),
+        Arc::new(IssueCreateTool::new(Arc::clone(client))),
+        Arc::new(IssueListTool::new(Arc::clone(client))),
+        Arc::new(IssueTriageBatchTool::new(Arc::clone(client))),
+        Arc::new(IssueTriageResultTool::new(Arc::clone(client))),
+        Arc::new(IssueTransitionTool::new(Arc::clone(client))),
+        Arc::new(DevelopmentPoolBatchTool::new(Arc::clone(client))),
+        Arc::new(TriggerCreateTool::new(Arc::clone(client))),
+        Arc::new(TriggerListTool::new(Arc::clone(client))),
+        Arc::new(GitMergeRequestTool::new(Arc::clone(client))),
+        Arc::new(MergeRequestTool::new(Arc::clone(client))),
+        Arc::new(CodeTool::new(Arc::clone(client))),
+    ];
     if let Some(shell) = shell {
-        let _ = tools.register(Arc::new(ShellTool::new(Arc::clone(&shell))));
-        let _ = tools.register(Arc::new(ReadImageTool::new(shell)));
+        registrations.push(Arc::new(ShellTool::new(Arc::clone(&shell))));
+        registrations.push(Arc::new(ReadImageTool::new(shell)));
     }
-    tools
+    register_all(registrations)
+}
+
+/// Fills a registry from a registration list, failing on the first duplicate.
+///
+/// `build_tools` returns the error instead of logging it: a dropped tool is absent
+/// from the model's tool list while `ToolRegistry::names()` still lists the name,
+/// which is how "implemented but never registered" survived unnoticed.
+fn register_all(registrations: Vec<Arc<dyn Tool>>) -> anyhow::Result<ToolRegistry> {
+    let mut tools = ToolRegistry::new();
+    for tool in registrations {
+        tools.register(tool)?;
+    }
+    Ok(tools)
 }
 
 #[cfg(test)]
@@ -1612,8 +1635,8 @@ mod tests {
     /// makes a red test green. `the_scanner_exclusions_are_not_registered_tools`
     /// fails if one of these is ever registered, and
     /// `the_registry_covers_every_tool_name_the_instructions_use` fails when a
-    /// tool-shaped name is neither registered nor listed here or in
-    /// `TOOLS_OUTSIDE_THE_REGISTRY`.
+    /// tool-shaped name is neither registered nor listed here, so a new inline
+    /// identifier in a skill has to be classified here first.
     const NOT_TOOLS: &[&str] = &[
         // Fields and values the instructions pass to a tool or read from an
         // object: `issue_get`'s argument, Arche object fields, MR fields.
@@ -1659,28 +1682,6 @@ mod tests {
         "style_inspection",
     ];
 
-    /// Tool names the shipped instructions call that this registry does not
-    /// provide: the capsule scenario toolset in `skills/test-execution.md`
-    /// (services, artifacts, browser, desktop). agentd never registers them -
-    /// the `Service*Tool`s in `services/agentd/src/services.rs` are not even
-    /// compiled - and this change registers existing tools only, so the gap is
-    /// recorded here instead of being dropped by a shape filter. The registry
-    /// test asserts the set of referenced-but-unregistered names is exactly this
-    /// list, so a new gap cannot hide behind it.
-    const TOOLS_OUTSIDE_THE_REGISTRY: &[&str] = &[
-        "artifact_logs",
-        "artifact_start",
-        "artifact_status",
-        "artifact_stop",
-        "browser",
-        "desktop_input",
-        "desktop_screenshot",
-        "service_logs",
-        "service_start",
-        "service_status",
-        "service_stop",
-    ];
-
     /// Exact tool names without an underscore, which the shape rule below could
     /// not recognise on its own. A new single-word tool has to be added here.
     const TOOL_NAMES: &[&str] = &["project", "code", "shell"];
@@ -1699,23 +1700,20 @@ mod tests {
     }
 
     /// Whether an inline span could be a tool name: a lowercase ASCII
-    /// identifier that contains an underscore, or a single-word name from one of
-    /// the exact lists (`project`/`code`/`shell` are registered, `browser` is
-    /// part of the recorded capsule gap). The rule is deliberately broad -
-    /// `tasks_list`, `tasks_ready_list`, `read_file`, `write_file` and
-    /// `edit_file` all match it - because a referenced tool name the scan
-    /// ignores is the failure the registry test exists to catch. Non-tools that
-    /// match it are listed in `NOT_TOOLS`; a new single-word tool name has to be
-    /// added to `TOOL_NAMES` or `TOOLS_OUTSIDE_THE_REGISTRY`.
+    /// identifier that contains an underscore, or a single-word name from
+    /// `TOOL_NAMES` (`project`/`code`/`shell`). The rule is deliberately broad -
+    /// `tasks_list`, `tasks_ready_list`, `read_file`, `write_file`,
+    /// `edit_file`, `service_start` and `desktop_screenshot` all match it -
+    /// because a referenced tool name the scan ignores is the failure the
+    /// registry test exists to catch: `read_file` used to pass only because the
+    /// scan filtered on prefixes. Non-tools that match it are listed in
+    /// `NOT_TOOLS`; a new single-word tool name has to be added to `TOOL_NAMES`.
     fn has_tool_name_shape(name: &str) -> bool {
         let identifier = name.starts_with(|c: char| c.is_ascii_lowercase())
             && name
                 .chars()
                 .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_');
-        identifier
-            && (name.contains('_')
-                || TOOL_NAMES.contains(&name)
-                || TOOLS_OUTSIDE_THE_REGISTRY.contains(&name))
+        identifier && (name.contains('_') || TOOL_NAMES.contains(&name))
     }
 
     /// The tool names the shipped instructions ask a model to call.
@@ -1774,7 +1772,11 @@ mod tests {
             "test-token",
             "project-1",
         ));
-        build_tools(&client, shell).names().into_iter().collect()
+        build_tools(&client, shell)
+            .expect("build_tools registers a unique name for every tool")
+            .names()
+            .into_iter()
+            .collect()
     }
 
     /// The regression the full-repository review asked for: every tool name a
@@ -1790,12 +1792,9 @@ mod tests {
             "the scan found no tool names at all; it would pass on any typo"
         );
 
-        // The only referenced names allowed to be missing are the recorded gap
-        // below; everything else has to resolve in the registry.
-        let missing: Vec<&String> = referenced
-            .difference(&registered)
-            .filter(|name| !TOOLS_OUTSIDE_THE_REGISTRY.contains(&name.as_str()))
-            .collect();
+        // Every name the instructions use has to resolve: there is no list of
+        // allowed gaps, because a tool the model cannot see is not a tool.
+        let missing: Vec<&String> = referenced.difference(&registered).collect();
         assert!(
             missing.is_empty(),
             "instructions name tools the registry does not have: {missing:?}\n             registered: {registered:?}"
@@ -1809,38 +1808,41 @@ mod tests {
         }
     }
 
-    /// The gap has to stay exactly the listed capsule toolset in both
-    /// directions: a referenced tool the registry lacks must be declared, and a
-    /// declared name must still be referenced (otherwise the entry is stale and
-    /// silently excuses a future name).
+    /// `build_tools` returns a registration error instead of dropping it: a
+    /// duplicate name would leave the second implementation out of the model's
+    /// tool list while `names()` still listed the name, which is exactly the
+    /// "implemented but invisible" failure this change is about.
     #[test]
-    fn the_tool_gap_is_exactly_the_listed_capsule_toolset() {
-        let registered = registered_names(Some(Arc::new(NoShell)));
-        let referenced = tool_names_in_instructions();
-        let missing: BTreeSet<String> = referenced.difference(&registered).cloned().collect();
-        let declared: BTreeSet<String> = TOOLS_OUTSIDE_THE_REGISTRY
-            .iter()
-            .filter(|name| referenced.contains(**name))
-            .map(|name| (*name).to_string())
-            .collect();
-        assert_eq!(
-            missing, declared,
-            "referenced-but-unregistered tools must be exactly TOOLS_OUTSIDE_THE_REGISTRY"
+    fn a_duplicate_tool_name_fails_instead_of_overwriting_the_first_tool() {
+        let client = Arc::new(FoundryClient::new(
+            "http://127.0.0.1:1",
+            "test-token",
+            "project-1",
+        ));
+        let registrations: Vec<Arc<dyn Tool>> = vec![
+            Arc::new(ProjectTool::new(Arc::clone(&client))),
+            Arc::new(ProjectTool::new(Arc::clone(&client))),
+        ];
+        let error = match register_all(registrations) {
+            Ok(_) => panic!("two tools with the same name must fail the whole registry"),
+            Err(error) => error,
+        };
+        assert!(
+            error.to_string().contains("project"),
+            "the error names the duplicate: {error}"
         );
-        for name in TOOLS_OUTSIDE_THE_REGISTRY {
-            assert!(
-                referenced.contains(*name),
-                "{name} is declared as a gap but no instruction names it any more"
-            );
-        }
+
+        let tools = register_all(vec![Arc::new(ProjectTool::new(client)) as Arc<dyn Tool>])
+            .expect("a unique name still builds a registry");
+        assert_eq!(tools.names(), vec!["project".to_string()]);
     }
 
-    /// Neither exclusion list may hide a tool that is actually registered: that
-    /// would look like coverage while the registry test never sees the name.
+    /// No entry of the exclusion list may be a registered tool: that would look
+    /// like coverage while the registry test never sees the name.
     #[test]
     fn the_scanner_exclusions_are_not_registered_tools() {
         let registered = registered_names(Some(Arc::new(NoShell)));
-        for name in NOT_TOOLS.iter().chain(TOOLS_OUTSIDE_THE_REGISTRY) {
+        for name in NOT_TOOLS {
             assert!(
                 !registered.contains(*name),
                 "{name} is registered and must not be filtered out of the scan"
@@ -1858,7 +1860,8 @@ mod tests {
             "test-token",
             "project-1",
         ));
-        let tools = build_tools(&client, Some(Arc::new(NoShell)));
+        let tools = build_tools(&client, Some(Arc::new(NoShell)))
+            .expect("build_tools registers a unique name for every tool");
         let schema = tools
             .definition("merge_request")
             .expect("merge_request is registered")

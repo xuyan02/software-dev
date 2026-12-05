@@ -8,9 +8,9 @@
 的 head，与 L2 相同）：`rm -rf /home/project && git clone <git_repository> /home/project &&
 git -C /home/project checkout <git_branch>`，复用已有检出用 `git -C /home/project fetch origin
 <git_branch> && git -C /home/project checkout -f FETCH_HEAD`。
-按 `test_capsule` 使用与 L2 相同的工具组合：`desktop` 胶囊用 `desktop_screenshot`/`desktop_input`，
-其余（`cli`/`api`/`web`）是 headless shell 胶囊——`browser` 工具在它有 playwright 浏览器时可用，
-但 `desktop_*` 只在 desktop 胶囊上有意义。
+按 `test_capsule` 使用与 L2 相同的工具组合：只有 `shell` 与 `read_image`（运行时没有 `service_*`、
+`artifact_*`、`browser`、`desktop_*` 工具）。服务端与客户端都在本胶囊里用 `shell` 后台启动，用 `curl`
+探测、`tail` 读日志、`kill` 停止；截图写成文件后用 `read_image` 查看。
 每个基本功能的证据（commit、启动命令、步骤、观察结果、截图、日志）必须用 `task_comment` 写到
 任务上：最终 JSON 只有 agentd 的日志读它，人工复核和 bug Issue 都从任务评论读证据。
 

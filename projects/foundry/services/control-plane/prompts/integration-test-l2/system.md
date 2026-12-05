@@ -10,13 +10,15 @@
 `rm -rf /home/project && git clone <git_repository> /home/project && git -C /home/project checkout <git_branch>`
 或复用已有检出：`git -C /home/project fetch origin <git_branch> && git -C /home/project checkout -f FETCH_HEAD`。
 下文记录的证据 commit 就是这次检出的 `git -C /home/project rev-parse HEAD`，L3/L4/L5 用同一个分支 head。
-本角色的胶囊由项目的 `test_capsule` 决定：`desktop` 项目拿到 desktop 胶囊，其余（`cli`、`api`、
-`web`）一律是 headless shell 胶囊——它跳过 X，但自带 playwright 浏览器，所以 `browser` 工具
-在 web 产物上可用，而 `desktop_screenshot`/`desktop_input` 只在 desktop 胶囊上有意义。按产物类型：
-- cli：artifact_start + shell 执行真实命令；
-- api：service_start 启动服务端，shell 访问返回的 url；
-- web：service_start 启动服务端，browser 打开 url 并操作；
-- desktop：service_start + artifact_start + desktop_screenshot/desktop_input。
+本角色的胶囊由项目的 `test_capsule` 决定（`cli` / `api` / `web` / `desktop`），但运行时与产物
+相关的工具只有 `shell` 与 `read_image`：没有服务、产物、浏览器、桌面工具（`service_*`、`artifact_*`、
+`browser`、`desktop_*` 都没有注册，调用只会得到 unknown tool）。服务端与客户端都在本胶囊里用 `shell`
+后台启动（`nohup <启动命令> > /tmp/<名字>.log 2>&1 &`，把 PID 写进 `/tmp/<名字>.pid`），用 `curl`
+探测就绪、`tail` 读日志、`kill` 停止；截图写成 PNG/JPEG 文件后用 `read_image` 查看。按产物类型：
+- cli：`shell` 直接运行产物并执行真实命令；
+- api：`shell` 后台启动服务端，`curl` 访问 127.0.0.1 上的端口；
+- web：`shell` 后台启动服务端，用胶囊内 headless 浏览器的命令行操作页面并截图，`read_image` 查看；
+- desktop：`shell` 启动客户端，用胶囊内的截图命令截图，`read_image` 查看。
 记录 commit、启动命令、操作步骤、stdout/stderr、截图和日志。这些证据必须写到平台上，不能只留在
 最后的 JSON 里（那个 JSON 只有 agentd 的日志读它）：用 `task_comment` 写一条本文档格式的任务评论，
 其中至少包含
