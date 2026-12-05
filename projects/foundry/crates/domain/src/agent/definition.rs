@@ -1,0 +1,48 @@
+//! Managed agent configuration: one definition per supervised agent.
+
+use serde::{Deserialize, Serialize};
+use time::OffsetDateTime;
+use uuid::Uuid;
+
+/// The managed configuration of one agent: the account it acts as, the model it
+/// calls, its prompt and its tool whitelist.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentDefinition {
+    pub id: Uuid,
+    pub name: String,
+    pub account_id: Uuid,
+    pub account_handle: String,
+    /// Workflow role this agent can fill, as `workflow_id:role`; `dispatcher`
+    /// for the platform Task Dispatcher.
+    pub role: String,
+    /// Project that owns this agent.
+    pub project_id: Uuid,
+    pub model_base_url: String,
+    pub model_name: String,
+    /// Name of the environment variable holding the model API key. The key
+    /// itself is never stored in the database.
+    pub api_key_env: String,
+    pub system_prompt: String,
+    /// Tool names the process may register. Empty means the default set.
+    pub tools: Vec<String>,
+    /// Whether the agent process keeps a persistent shell for its lifetime.
+    #[serde(default)]
+    pub shell: bool,
+    /// Skill IDs appended to the system prompt at runtime.
+    #[serde(default)]
+    pub skills: Vec<String>,
+    pub enabled: bool,
+    #[serde(with = "time::serde::rfc3339")]
+    pub created_at: OffsetDateTime,
+    #[serde(with = "time::serde::rfc3339")]
+    pub updated_at: OffsetDateTime,
+}
+
+/// A template shown in the agent catalog.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentTemplateView {
+    pub id: String,
+    pub name: String,
+    pub role: String,
+    pub description: String,
+}
