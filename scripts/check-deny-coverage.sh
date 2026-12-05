@@ -94,9 +94,9 @@ is_member() {
   [[ -n "${manifest_of["$candidate"]:-}" ]]
 }
 
-# The dependency names one member's manifest declares, external ones included; `reachable`
-# keeps the ones that are members. It is read by `declared_dep_names` (every name a manifest
-# declares) and by `workspace_renames` (the root's renames). Cargo writes the same
+# The awk program below reads the dependency tables of one manifest: `declared_dep_names` runs it
+# for a member's declarations, `workspace_renames` for the root's renames. It prints the names as
+# written - the root's renames are applied by `declared_dep_names`, not here. Cargo writes the same
 # workspace-internal edge in more than one shape, and an edge this reader cannot read is an edge
 # the closure below silently loses - the layer lists then stay green while a reversed edge passes
 # unreported:
@@ -123,7 +123,7 @@ is_member() {
 # the last segment, the table holds the `key = ...` lines; otherwise the next segment names the
 # dependency. `package = "..."` names the real package behind a local alias.
 #
-# The awk variable `mode` selects the output: unset prints the dependency names a manifest
+# The awk variable `mode` selects what it prints: unset prints the dependency names a manifest
 # declares (`declared_dep_names`), `mode=renames` prints the `alias<TAB>package` pairs of the
 # root's `[workspace.dependencies]` (`workspace_renames`). Both outputs are read from the table
 # shapes above through the same code.
