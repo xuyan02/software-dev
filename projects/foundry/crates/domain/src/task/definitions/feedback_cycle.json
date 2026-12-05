@@ -55,7 +55,7 @@
       ],
       "transitions": [
         {
-          "on": "touched and (count_active_children('requirements_audit') + count_active_children('design_audit') + count_active_children('code_audit') + count_active_children('test_audit') + count_active_children('product_audit')) == 0 and (count_failed_children('requirements_audit') + count_failed_children('design_audit') + count_failed_children('code_audit') + count_failed_children('test_audit') + count_failed_children('product_audit')) == 0",
+          "on": "touched and (count_active_children('requirements_audit') + count_active_children('design_audit') + count_active_children('code_audit') + count_active_children('test_audit') + count_active_children('product_audit')) == 0",
           "to": "synthesis"
         }
       ]

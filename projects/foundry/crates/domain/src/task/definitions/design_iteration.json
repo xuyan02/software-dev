@@ -36,8 +36,8 @@
         }
       ],
       "transitions": [
-        {"on": "no_work", "to": "waiting"},
         {"on": "(count_active_children('design') + count_active_children('design_baseline')) > 0", "to": "working"},
+        {"on": "no_work", "to": "waiting"},
         {"on": "attempted and (count_active_children('design') + count_active_children('design_baseline')) == 0", "to": "waiting"}
       ]
     },

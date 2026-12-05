@@ -13,7 +13,7 @@ RFC 0008 的完整生命周期还包括需求基线、变更请求、事故响�
 `DISABLED_WORKFLOWS`（`builtin.rs`）中的流程仍保留在目录里，以便已存在的任务能解析自己 pin 的版本，但
 它们不出现在流程列表里、也不接受**从外部**新建任务（`TaskService::create_task`/`spawn_children`、
 `TriggerService::create`）；阶段里的 `create_child` 属于工作流内部创建，不受这份清单限制——
-`design_consistency_maintenance` 就是这样创建 `code_summary_group` 子任务的。下表中标为「已停用」。
+`project` 就是这样创建同样已停用的 `test_planning`/`iteration` 子任务的。下表中标为「已停用」。
 
 状态列只有三种取值：已实现（可用）、已停用（`DISABLED_WORKFLOWS`）、计划（尚未实现）。
 
@@ -93,7 +93,7 @@ RFC 0008 的完整生命周期还包括需求基线、变更请求、事故响�
 
 ## 技术设计一致性维护
 
-`software_development` 是推荐的项目根流程；`design_consistency_maintenance` 已停用（`DISABLED_WORKFLOWS`），不再接受从外部新建任务：`TriggerService::create` 对停用流程返回 422，控制台的触发器表单（`trigger_workflow_options`）也不再列出它，`TaskService::create_task`/`spawn_children` 同样拒绝；它只为历史任务保留 pinned 版本（工作流内部的 `create_child` 仍会创建它的子任务）。`dispatch` 阶段由 Scanner 智能体完成基础同步、变化扫描和分组，并创建 `code_summary_group` 子任务。子任务串行执行，依次经过 summary、文风审查、内容审查、合入集成分支和删除组分支。
+`software_development` 是推荐的项目根流程；`design_consistency_maintenance` 已停用（`DISABLED_WORKFLOWS`），不再接受从外部新建任务：`TriggerService::create` 对停用流程返回 422，控制台的触发器表单（`trigger_workflow_options`）也不再列出它，`TaskService::create_task`/`spawn_children` 同样拒绝；它只为历史任务保留 pinned 版本（工作流内部的 `create_child` 不受这份清单限制）。`dispatch` 阶段由 Scanner 智能体完成基础同步、变化扫描和分组。本流程不在 `dispatch` 里声明 `create_child`：分组是按扫描结果动态切分、定义期无法枚举的，而 `code_summary_group` 又已停用、外部 `spawn_children` 会拒绝，所以出口不能要求这类子任务存在。`dispatch` 的出口因此不依赖子任务：`groups_created` 之后有 `code_summary_group` 子任务就进 `waiting` 等它们结束，一个子任务都没有就直接进 `structure_survey`，`waiting → structure_survey → … → merge → cleanup` 主链因此可达；仍有在飞子任务时（例如重试重新进入 `dispatch`）同样直接进 `waiting`，不会重扫一遍。子任务串行执行，依次经过 summary、文风审查、内容审查、合入集成分支和删除组分支。
 
 所有组完成后，模块架构师依次执行 `structure_survey`（盘点系统和元素）和 `structure_synthesis`（逐系统划分模块、绑定唯一成员、写模块文档），然后由独立的结构审查和文风审查两个阶段把关。通过后创建集成分支到 DS 主分支的最终 MR，进行集成内容审查和人类审批；合入前清理设计评论，合入后删除集成分支。
 
@@ -375,7 +375,7 @@ pinned 版本保留。
 3. `code_audit`：代码检查；
 4. `test_audit`：日常测试。
 
-四个子任务全部结束后进入 `synthesis` 阶段，由汇总智能体（`daily_check:synthesizer`，提示词与 `feedback_cycle` 共用 `FEEDBACK_SYNTHESIS_PROMPT`）读取所有子任务评论，去重、归并并把后续工作分流到需求池/交互池/视觉池/架构设计池/详细设计池/开发池/测试池（七个池：requirements、interaction、visual、architecture_design、detailed_design、development、tests）。任一审计失败时本轮检查结果为 `failed`。`feedback_cycle` 仍是包含产品试用审计的五维反馈流程。
+四个子任务全部结束后进入 `synthesis` 阶段，由汇总智能体（`daily_check:synthesizer`，提示词与 `feedback_cycle` 共用 `FEEDBACK_SYNTHESIS_PROMPT`）读取所有子任务评论，去重、归并并把后续工作分流到需求池/交互池/视觉池/架构设计池/详细设计池/开发池/测试池（七个池：requirements、interaction、visual、architecture_design、detailed_design、development、tests）。`audits` 的出口只等活跃审计子任务结束，不要求 `count_failed_children(...) == 0`：任一审计失败（`failed`，或 `completed` 且 result 不是 `completed`，例如 `abandoned`）都会把 `failed` 计数带到 `synthesis`，由它把本轮结果写成 `failed`，不会把任务停在无人可操作的阶段。`feedback_cycle` 仍是包含产品试用审计的五维反馈流程。
 
 触发器在创建任务前检查自己上一轮的任务：只要该任务还不是 `Completed`（包括 `Pending`、`InProgress` 和待重试的 `Failed`），本轮就跳过，避免同一触发器重叠运行。
 

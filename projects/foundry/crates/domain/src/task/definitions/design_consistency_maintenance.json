@@ -23,15 +23,21 @@
       "active_roles": [
         "scanner"
       ],
+      "vars": {
+        "scanned": {
+          "type": "bool",
+          "display_name": "Scan finished"
+        }
+      },
       "operations": [
         {
           "name": "groups_created",
           "display_name": "完成扫描和分组",
-          "description": "基础同步完成，代码总结组任务已创建。阶段出口按子任务是否存在判定，因此重复进入本阶段不会再建一批组。",
+          "description": "基础同步、变化扫描和分组完成。阶段出口不再要求 code_summary_group 子任务必须存在：本操作之后有子任务就进 waiting 等它们结束，一个子任务都没有就直接进 structure_survey，主链因此可达。",
           "roles": [
             "scanner"
           ],
-          "action": ""
+          "action": "scanned = true"
         },
         {
           "name": "no_changes",
@@ -54,8 +60,16 @@
       ],
       "transitions": [
         {
-          "on": "count_children('code_summary_group') > 0",
+          "on": "scanned and count_children('code_summary_group') > 0",
           "to": "waiting"
+        },
+        {
+          "on": "count_active_children('code_summary_group') > 0",
+          "to": "waiting"
+        },
+        {
+          "on": "scanned",
+          "to": "structure_survey"
         },
         {
           "on": "no_changes",

@@ -228,10 +228,10 @@ pub const ENABLED_ROOT_WORKFLOWS: &[&str] = &["software_development"];
 /// workflow listings and reject creation through the user-facing entries
 /// (`TaskService::create_task`/`spawn_children` and `TriggerService::create`).
 ///
-/// A stage's own `create_child` is internal: it is how `design_consistency_maintenance`
-/// (disabled) starts its `code_summary_group` children (also disabled). That is the
-/// contract, so a workflow may keep declaring children of a disabled workflow; the list
-/// only governs what a person or a dispatcher can start from outside.
+/// A stage's own `create_child` is internal: it is how `project` (disabled) starts its
+/// `test_planning`/`iteration` children (also disabled). That is the contract, so a
+/// workflow may keep declaring children of a disabled workflow; the list only governs what
+/// a person or a dispatcher can start from outside.
 pub const DISABLED_WORKFLOWS: &[&str] = &[
     // A second, older copy of the `software_development` lifecycle. Nothing creates it -
     // it is not a root workflow and no other stage names it - and its stages create

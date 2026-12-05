@@ -304,6 +304,43 @@ fn iteration_with_active_child_reevaluates_to_working() {
 }
 
 #[test]
+fn design_iteration_with_active_child_reevaluates_to_working() {
+    // `design_iteration` was the only iteration that listed `no_work → waiting` before
+    // `count_active_children(...) > 0 → working`. A dispatcher that reported "pool empty"
+    // while the previous batch was still running therefore parked the round in `waiting`,
+    // which wakes on nothing but `work_arrived`, and the batch it should have verified hung.
+    let workflow = builtin("design_iteration");
+    let mut iteration = task("design_iteration", TaskState::InProgress, Some("dispatch"));
+    iteration
+        .stage_variables
+        .insert("attempted".to_string(), VariableValue::Bool(false));
+    iteration
+        .stage_variables
+        .insert("no_work".to_string(), VariableValue::Bool(true));
+    let task_id = iteration.id;
+    let dispatcher = Uuid::now_v7();
+    let verifier = Uuid::now_v7();
+    let child = ChildState {
+        task_id: Uuid::now_v7(),
+        workflow: WorkflowId::new("design"),
+        state: TaskState::Pending,
+        result: None,
+    };
+    let state = aggregate(
+        iteration,
+        vec![
+            actor(task_id, "dispatcher", dispatcher, true),
+            actor(task_id, "verifier", verifier, false),
+        ],
+        vec![],
+        vec![child],
+    );
+
+    let mutation = apply(&workflow, state, TaskEvent::Reevaluate, now()).unwrap();
+    assert_eq!(mutation.task.stage.as_deref(), Some("working"));
+}
+
+#[test]
 fn iteration_child_created_moves_to_working_without_an_operation() {
     let workflow = builtin("interaction_design_iteration");
     let mut iteration = task(
@@ -1406,6 +1443,223 @@ fn integration_test_completes_when_every_level_passed() {
 }
 
 #[test]
+fn an_audit_failure_still_reaches_the_synthesis_stage() {
+    // `audits` used to gate its only exit on `count_failed_children(...) == 0`. A failed audit
+    // is not terminal, so with one of them the round stayed in a stage that declares no active
+    // role and no operation: nothing could move it, and the `failed > 0 → result = 'failed'`
+    // branch of `synthesis` was dead code. The exit waits for active audits only now, and the
+    // `failed` counter the event handler increments decides the result.
+    for (workflow_id, audits) in [
+        (
+            "daily_check",
+            vec![
+                "requirements_audit",
+                "design_audit",
+                "code_audit",
+                "test_audit",
+            ],
+        ),
+        (
+            "feedback_cycle",
+            vec![
+                "requirements_audit",
+                "design_audit",
+                "code_audit",
+                "test_audit",
+                "product_audit",
+            ],
+        ),
+    ] {
+        let workflow = builtin(workflow_id);
+        let synthesizer = Uuid::now_v7();
+        let parent = with_vars(
+            &workflow,
+            task(workflow_id, TaskState::InProgress, Some("audits")),
+        );
+        let task_id = parent.id;
+        let failed_workflow = audits[0];
+        let failed_id = Uuid::now_v7();
+        let mut children: Vec<ChildState> = audits[1..]
+            .iter()
+            .map(|audit| ChildState {
+                task_id: Uuid::now_v7(),
+                workflow: WorkflowId::new(*audit),
+                state: TaskState::Completed,
+                result: Some(TaskResult::new("completed")),
+            })
+            .collect();
+        children.push(ChildState {
+            task_id: failed_id,
+            workflow: WorkflowId::new(failed_workflow),
+            state: TaskState::Failed,
+            result: None,
+        });
+        let state = aggregate(
+            parent,
+            vec![actor(task_id, "synthesizer", synthesizer, false)],
+            vec![],
+            children,
+        );
+        let mutation = apply(
+            &workflow,
+            state.clone(),
+            TaskEvent::ChildStateChanged {
+                child_id: failed_id,
+                child_workflow: WorkflowId::new(failed_workflow),
+                child_state: TaskState::Failed,
+                result: None,
+            },
+            now(),
+        )
+        .unwrap();
+        assert_eq!(
+            mutation.task.stage.as_deref(),
+            Some("synthesis"),
+            "{workflow_id}"
+        );
+
+        let state = absorb(state, mutation);
+        assert_eq!(
+            state.task.task_variables.get("failed"),
+            Some(&VariableValue::Int(1)),
+            "{workflow_id}"
+        );
+        let ended = operation(&workflow, state, "synthesized", synthesizer);
+        assert_eq!(ended.task.state, TaskState::Completed, "{workflow_id}");
+        assert_eq!(
+            ended.task.result.as_deref(),
+            Some("failed"),
+            "{workflow_id}"
+        );
+    }
+}
+
+#[test]
+fn an_abandoned_audit_is_not_reported_as_a_passed_check() {
+    // An abandoned audit is `completed` with `result = 'abandoned'`: neither a success nor a
+    // `failed` child, so `count_active_children` no longer sees it. The `audits` event handler
+    // counts it as a failed audit (`if result == 'completed' { done } else { failed + 1 }`),
+    // so `synthesis` reports `result = 'failed'` for a check nobody performed instead of
+    // `completed`.
+    let workflow = builtin("daily_check");
+    let synthesizer = Uuid::now_v7();
+    let parent = with_vars(
+        &workflow,
+        task("daily_check", TaskState::InProgress, Some("audits")),
+    );
+    let task_id = parent.id;
+    let abandoned_id = Uuid::now_v7();
+    let state = aggregate(
+        parent,
+        vec![actor(task_id, "synthesizer", synthesizer, false)],
+        vec![],
+        vec![
+            ChildState {
+                task_id: Uuid::now_v7(),
+                workflow: WorkflowId::new("requirements_audit"),
+                state: TaskState::Completed,
+                result: Some(TaskResult::new("completed")),
+            },
+            ChildState {
+                task_id: abandoned_id,
+                workflow: WorkflowId::new("code_audit"),
+                state: TaskState::Completed,
+                result: Some(TaskResult::new("abandoned")),
+            },
+        ],
+    );
+    let mutation = apply(
+        &workflow,
+        state.clone(),
+        TaskEvent::ChildStateChanged {
+            child_id: abandoned_id,
+            child_workflow: WorkflowId::new("code_audit"),
+            child_state: TaskState::Completed,
+            result: Some(TaskResult::new("abandoned")),
+        },
+        now(),
+    )
+    .unwrap();
+    assert_eq!(mutation.task.stage.as_deref(), Some("synthesis"));
+
+    let state = absorb(state, mutation);
+    assert_eq!(
+        state.task.task_variables.get("failed"),
+        Some(&VariableValue::Int(1))
+    );
+    let ended = operation(&workflow, state, "synthesized", synthesizer);
+    assert_eq!(ended.task.state, TaskState::Completed);
+    assert_eq!(ended.task.result.as_deref(), Some("failed"));
+}
+
+#[test]
+fn integration_test_retry_clears_the_failed_levels() {
+    // `failed_levels` says which levels of *this* round did not pass, but nothing zeroed it on
+    // `retry`: after one failed level every later round hit `done and failed_levels > 0` and
+    // the task ended `failed` again even when the four tests all passed, so `retry` never
+    // bought a second evaluation. It is declared `reset_on_retry`, like the iterations'
+    // `blocked_rounds`.
+    let workflow = builtin("integration_test");
+    let leaf = task("integration_test", TaskState::Pending, None);
+    let task_id = leaf.id;
+    let l2 = Uuid::now_v7();
+    let l3 = Uuid::now_v7();
+    let l4 = Uuid::now_v7();
+    let l5 = Uuid::now_v7();
+    let finalizer = Uuid::now_v7();
+    let state = aggregate(
+        leaf,
+        vec![
+            actor(task_id, "test_l2", l2, false),
+            actor(task_id, "test_l3", l3, false),
+            actor(task_id, "test_l4", l4, false),
+            actor(task_id, "test_l5", l5, false),
+            actor(task_id, "finalizer", finalizer, false),
+        ],
+        vec![],
+        vec![],
+    );
+
+    let mut state = aggregate_of(apply(&workflow, state, TaskEvent::Created, now()).unwrap());
+    state = aggregate_of(operation(&workflow, state, "failed", l2));
+    state = aggregate_of(operation(&workflow, state, "passed", l3));
+    state = aggregate_of(operation(&workflow, state, "passed", l4));
+    state = aggregate_of(operation(&workflow, state, "passed", l5));
+    let failed = operation(&workflow, state, "done", finalizer);
+    assert_eq!(failed.task.state, TaskState::Failed);
+    assert_eq!(failed.task.stage.as_deref(), Some("failed"));
+
+    let retried = operation(
+        &workflow,
+        aggregate_of(failed),
+        crate::RETRY_OPERATION,
+        Uuid::now_v7(),
+    );
+    assert_eq!(retried.task.stage.as_deref(), Some("test_l2"));
+    assert_eq!(retried.task.state, TaskState::InProgress);
+    assert_eq!(
+        retried.task.task_variables.get("failed_levels"),
+        Some(&VariableValue::Int(0)),
+        "the retried round must be evaluated on its own results"
+    );
+
+    // The retried round really can end `completed` now.
+    let mut state = aggregate_of(retried);
+    for (level, actor_id) in [
+        ("test_l2", l2),
+        ("test_l3", l3),
+        ("test_l4", l4),
+        ("test_l5", l5),
+    ] {
+        assert_eq!(state.task.stage.as_deref(), Some(level));
+        state = aggregate_of(operation(&workflow, state, "passed", actor_id));
+    }
+    let completed = operation(&workflow, state, "done", finalizer);
+    assert_eq!(completed.task.state, TaskState::Completed);
+    assert_eq!(completed.task.result.as_deref(), Some("completed"));
+}
+
+#[test]
 fn project_walks_lifecycle_numbers_iterations_and_completes() {
     let workflow = builtin("project");
     let root = task("project", TaskState::Pending, None);
@@ -1599,6 +1853,81 @@ fn autonomous_treats_an_abandoned_child_as_a_failed_stage() {
     );
     assert_eq!(mutation.task.state, TaskState::Completed);
     assert_eq!(mutation.task.result.as_deref(), Some("failed"));
+}
+
+#[test]
+fn autonomous_child_success_advances_to_the_next_stage() {
+    // Every stage handler but `development` ended the success branch with an extra
+    // `if <failure results> {} else { outcome = 'failed' }`, so a child that completed with
+    // `completed`/`approved`/`released` was rewritten to `outcome = 'failed'` right after
+    // `outcome = 'approved'` and the lifecycle stopped in its first stage. The success branch
+    // is the one that has to win, and only a result it does not recognise (an `abandoned`
+    // one, say) may fall through to `failed`.
+    for (stage, child_workflow) in [
+        ("goal", "goal_clarification"),
+        ("requirements_analysis", "requirements_analysis"),
+        ("interaction_design", "interaction_design"),
+        ("architecture", "architecture_design"),
+        ("detailed_design", "detailed_design"),
+        ("test_planning", "test_planning"),
+        ("test_execution", "test_execution"),
+        ("design_baseline", "design_baseline"),
+    ] {
+        let workflow = builtin("autonomous_software_development");
+        let root = task(
+            "autonomous_software_development",
+            TaskState::InProgress,
+            Some(stage),
+        );
+        let (_, mutation) = child_changed(
+            &workflow,
+            aggregate(root, vec![], vec![], vec![]),
+            Uuid::now_v7(),
+            child_workflow,
+            "approved",
+        );
+        assert_eq!(
+            mutation.task.stage.as_deref(),
+            Some(next_stage(stage)),
+            "{stage}"
+        );
+        assert_eq!(mutation.task.state, TaskState::InProgress, "{stage}");
+        assert!(mutation.task.result.is_none(), "{stage}");
+    }
+}
+
+#[test]
+fn autonomous_release_success_advances_to_running() {
+    let workflow = builtin("autonomous_software_development");
+    let root = task(
+        "autonomous_software_development",
+        TaskState::InProgress,
+        Some("release"),
+    );
+    let (_, mutation) = child_changed(
+        &workflow,
+        aggregate(root, vec![], vec![], vec![]),
+        Uuid::now_v7(),
+        "release",
+        "released",
+    );
+    assert_eq!(mutation.task.stage.as_deref(), Some("running"));
+    assert_eq!(mutation.task.state, TaskState::InProgress);
+}
+
+/// The stage `autonomous_software_development` enters after `stage` succeeds.
+fn next_stage(stage: &str) -> &'static str {
+    match stage {
+        "goal" => "requirements_analysis",
+        "requirements_analysis" => "interaction_design",
+        "interaction_design" => "architecture",
+        "architecture" => "detailed_design",
+        "detailed_design" => "test_planning",
+        "test_planning" => "development",
+        "test_execution" => "design_baseline",
+        "design_baseline" => "release",
+        other => panic!("no success successor for stage {other}"),
+    }
 }
 
 #[test]
@@ -3022,17 +3351,20 @@ fn group(task_id: Uuid, state: TaskState, result: &str) -> ChildState {
 
 #[test]
 fn a_round_that_already_spawned_its_groups_still_advances() {
-    // `dispatch:groups_created` is sent *after* `task_spawn_children`, and the comment before
-    // it can fail; the round then has its group children but never recorded a reason to leave
-    // `dispatch`, so nothing but a second scan (which spawned a second batch of the same
-    // groups) moved it. The exit is the children themselves now: a retry re-enters `dispatch`
-    // and leaves it for `waiting` without spawning anything.
+    // `dispatch:groups_created` is sent *after* the children were spawned, and the comment
+    // before it can fail; the round then has its group children but never recorded a reason to
+    // leave `dispatch`, so nothing but a second scan (which spawned a second batch of the same
+    // groups) moved it. A round with groups still in flight leaves `dispatch` without a second
+    // scan: a retry re-enters the stage and enters `waiting` from the active children.
     let workflow = builtin("design_consistency_maintenance");
     let state = aggregate(
-        task(
-            "design_consistency_maintenance",
-            TaskState::InProgress,
-            Some("dispatch"),
+        with_vars(
+            &workflow,
+            task(
+                "design_consistency_maintenance",
+                TaskState::InProgress,
+                Some("dispatch"),
+            ),
         ),
         vec![],
         vec![],
@@ -3042,6 +3374,73 @@ fn a_round_that_already_spawned_its_groups_still_advances() {
     let advanced = apply(&workflow, state, TaskEvent::Reevaluate, now()).unwrap();
 
     assert_eq!(advanced.task.stage.as_deref(), Some("waiting"));
+}
+
+#[test]
+fn a_scanned_round_without_groups_reaches_the_structure_survey() {
+    // `dispatch` used to exit only on `count_children('code_summary_group') > 0` while no
+    // stage of the definition ever created such a child - and `code_summary_group` is in
+    // `DISABLED_WORKFLOWS`, so the scanner could not spawn one either. The round could only
+    // end as `no_changes` or `dispatch_failed`. The scanner's report is the exit now: with
+    // group children the round waits for them, without any it goes straight to
+    // `structure_survey` instead of parking in `waiting`, which has no role and no operation.
+    let workflow = builtin("design_consistency_maintenance");
+    let scanner = Uuid::now_v7();
+
+    // Nothing leaves `dispatch` before the scanner reports.
+    let fresh = aggregate(
+        task("design_consistency_maintenance", TaskState::Pending, None),
+        vec![],
+        vec![],
+        vec![],
+    );
+    let created = apply(&workflow, fresh, TaskEvent::Created, now()).unwrap();
+    assert_eq!(created.task.stage.as_deref(), Some("dispatch"));
+
+    let parent = with_vars(
+        &workflow,
+        task(
+            "design_consistency_maintenance",
+            TaskState::InProgress,
+            Some("dispatch"),
+        ),
+    );
+    let task_id = parent.id;
+    let state = aggregate(
+        parent,
+        vec![actor(task_id, "scanner", scanner, true)],
+        vec![],
+        vec![],
+    );
+    let advanced = operation(&workflow, state, "groups_created", scanner);
+    assert_eq!(advanced.task.stage.as_deref(), Some("structure_survey"));
+    assert_eq!(advanced.task.state, TaskState::InProgress);
+    assert!(advanced.task.result.is_none());
+}
+
+#[test]
+fn a_scanned_round_with_groups_waits_for_them() {
+    let workflow = builtin("design_consistency_maintenance");
+    let scanner = Uuid::now_v7();
+    let parent = with_vars(
+        &workflow,
+        task(
+            "design_consistency_maintenance",
+            TaskState::InProgress,
+            Some("dispatch"),
+        ),
+    );
+    let task_id = parent.id;
+    let child_id = Uuid::now_v7();
+    let state = aggregate(
+        parent,
+        vec![actor(task_id, "scanner", scanner, true)],
+        vec![],
+        vec![group(child_id, TaskState::Pending, "")],
+    );
+    let advanced = operation(&workflow, state, "groups_created", scanner);
+    assert_eq!(advanced.task.stage.as_deref(), Some("waiting"));
+    assert_eq!(advanced.task.state, TaskState::InProgress);
 }
 
 fn group_reported(
@@ -3894,11 +4293,13 @@ fn daily_check_runs_every_audit_in_parallel_then_synthesizes() {
 }
 
 #[test]
-fn daily_check_waits_for_a_failed_audit_to_be_disposed_of() {
-    // A child in the platform failure state is not terminal, so the round cannot complete
-    // while it exists. Leaving the stage on `count_active_children == 0` sent the round to
-    // synthesis, where every `synthesized` answered `ChildrenNotCompleted` and the failure
-    // was never reported.
+fn daily_check_reports_a_failed_audit_through_synthesis() {
+    // A failed audit used to park the round in `audits`: the only exit required
+    // `count_failed_children(...) == 0`, and `Failed` is not a terminal state, so the guard
+    // stayed false until a human retried or abandoned the child. The exit waits for active
+    // audits only now, and the round ends *because* of the failed audit: `complete` exempts a
+    // `failed` child when the result ends in failure (`FAILURE_RESULTS`), so `synthesis` can
+    // report `result = 'failed'` with the child still in the failure state.
     let workflow = builtin("daily_check");
     let daily = task("daily_check", TaskState::Pending, None);
     let task_id = daily.id;
@@ -3952,14 +4353,9 @@ fn daily_check_waits_for_a_failed_audit_to_be_disposed_of() {
     state = absorb(state, mutation);
     assert_eq!(
         state.task.stage.as_deref(),
-        Some("audits"),
-        "the round left audits while an audit was still in the failure state"
+        Some("synthesis"),
+        "a failed audit must reach the stage that records the failure"
     );
-
-    let (next, mutation) =
-        child_changed(&workflow, state, failed_id, &failed_workflow, "abandoned");
-    state = absorb(next, mutation);
-    assert_eq!(state.task.stage.as_deref(), Some("synthesis"));
     let synthesized = operation(&workflow, state, "synthesis:synthesized", synthesizer);
     assert_eq!(synthesized.task.state, TaskState::Completed);
     assert_eq!(
