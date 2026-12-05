@@ -171,6 +171,11 @@ internal_deps() {
       SEG[n] = unquote(cur)
       return n
     }
+    # A table-form dependency name is held in `pending` instead of printed as soon as the
+    # header is read: the header comes before the lines of the table itself, so a
+    # `package = "..."` line inside that table would arrive after the name was printed.
+    # Deferring the print to the end of the table (the next header, or END) is what lets that
+    # line replace the local alias with the real package; see the `pending != ""` rule below.
     function flush_pending() {
       if (pending != "") print pending
       pending = ""
@@ -235,6 +240,8 @@ internal_deps() {
         if (i == count) {
           in_deps = 1
         } else {
+          # Not printed here: the lines of the table follow, and a `package = ...` in them
+          # may still rename this alias, so the name is only flushed at the end of the table.
           pending = SEG[i + 1]
         }
         break
