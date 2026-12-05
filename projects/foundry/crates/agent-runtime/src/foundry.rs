@@ -139,28 +139,18 @@ impl FoundryClient {
         self.get(&url).await
     }
 
-    pub async fn code_candidates(
+    pub async fn code_files(
         &self,
         task_id: Uuid,
-        limit: Option<u32>,
-        score: Option<u8>,
-        after: Option<&str>,
+        level: u8,
+        revision: Option<&str>,
     ) -> Result<Value, FoundryError> {
         let mut url = format!(
-            "{}/api/v1/tasks/{task_id}/code/candidates",
+            "{}/api/v1/tasks/{task_id}/code/files?level={level}",
             self.base_url.trim_end_matches('/')
         );
-        let mut separator = '?';
-        if let Some(limit) = limit {
-            url.push_str(&format!("{separator}limit={limit}"));
-            separator = '&';
-        }
-        if let Some(score) = score {
-            url.push_str(&format!("{separator}score={score}"));
-            separator = '&';
-        }
-        if let Some(after) = after.filter(|value| !value.is_empty()) {
-            url.push_str(&format!("{separator}after={}", encode_component(after)));
+        if let Some(revision) = revision.filter(|value| !value.is_empty()) {
+            url.push_str(&format!("&revision={}", encode_component(revision)));
         }
         self.get(&url).await
     }
@@ -168,6 +158,7 @@ impl FoundryClient {
     pub async fn award_code_scores(
         &self,
         task_id: Uuid,
+        level: u8,
         files: &[(String, String)],
     ) -> Result<Value, FoundryError> {
         let files: Vec<Value> = files
@@ -179,7 +170,7 @@ impl FoundryClient {
                 "{}/api/v1/tasks/{task_id}/code/scores",
                 self.base_url.trim_end_matches('/')
             ),
-            serde_json::json!({ "files": files }),
+            serde_json::json!({ "level": level, "files": files }),
             None,
         )
         .await

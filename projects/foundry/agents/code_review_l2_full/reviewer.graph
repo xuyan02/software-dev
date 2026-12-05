@@ -1,6 +1,57 @@
 # code_review_l2_full:reviewer
+#
+# A fixed node selects the batch to review; the LLM only reads the files it
+# is given. The gate awards the batch and continues with the next batch of
+# the same score tier until that tier is exhausted.
 
 import "../agent.lib"
+
+def fn foundry.agent.review.full.select.l2 {
+  input lang.string
+  output lang.string
+  script lang.string """
+  local stop = nil
+  if string.sub(input, 1, 5) == "tier=" then
+    stop = tonumber(string.sub(input, 6))
+  end
+  local files = tool("code", { action = "files", level = 2 })
+  local entries = files.entries or {}
+  local minimum = nil
+  for _, entry in ipairs(entries) do
+    if minimum == nil or entry.score < minimum then
+      minimum = entry.score
+    end
+  end
+  if minimum == nil or (stop ~= nil and minimum >= stop) then
+    tool("task_operation", { task_id = ctx.state.task_id, operation = "review:done" })
+    return "completed"
+  end
+  table.sort(entries, function(left, right)
+    if left.score ~= right.score then
+      return left.score < right.score
+    end
+    return left.path < right.path
+  end)
+  local lines = {}
+  for _, entry in ipairs(entries) do
+    if #lines >= 10 then
+      break
+    end
+    if entry.score == minimum then
+      lines[#lines + 1] = string.format("%s (score %d)", entry.path, entry.score)
+    end
+  end
+  if #lines == 0 then
+    tool("task_operation", { task_id = ctx.state.task_id, operation = "review:done" })
+    return "completed"
+  end
+  local task = ""
+  if stop == nil then
+    task = input .. "\n\n"
+  end
+  return "本轮要审查的文件：\n" .. table.concat(lines, "\n") .. "\n\n" .. task
+  """
+}
 
 def llm foundry.agent.review.full.l2 {
   input lang.string
@@ -19,16 +70,51 @@ def llm foundry.agent.review.full.l2 {
 
 def fn foundry.agent.review.full.gate.l2 {
   input foundry.agent.result
-  output foundry.agent.result
+  output lang.string
   script foundry.agent.result """
-  tool("task_operation", { task_id = ctx.state.task_id, operation = "review:done" })
-  return input
+  local files = tool("code", { action = "files", level = 2 })
+  local entries = files.entries or {}
+  local minimum = nil
+  for _, entry in ipairs(entries) do
+    if minimum == nil or entry.score < minimum then
+      minimum = entry.score
+    end
+  end
+  if minimum == nil then
+    return "tier=0"
+  end
+  table.sort(entries, function(left, right)
+    if left.score ~= right.score then
+      return left.score < right.score
+    end
+    return left.path < right.path
+  end)
+  local selected = {}
+  for _, entry in ipairs(entries) do
+    if #selected >= 10 then
+      break
+    end
+    if entry.score == minimum then
+      selected[#selected + 1] = {
+        path = entry.path,
+        blob_sha = entry.blob_sha,
+      }
+    end
+  end
+  if #selected > 0 then
+    tool("code", { action = "scores", level = 2, files = selected })
+  end
+  tool("code", { action = "prune_scores" })
+  return "tier=" .. tostring(minimum + 5)
   """
 }
 
+node foundry.agent.review.full.select.l2 select
 node foundry.agent.review.full.l2 agent
 node foundry.agent.review.full.gate.l2 gate
-entry agent
-exit foundry.agent.result
+entry select
+exit lang.string
+edge select -> exit when output == "completed"
+edge select -> agent
 edge agent -> gate
-edge gate -> exit
+edge gate -> select

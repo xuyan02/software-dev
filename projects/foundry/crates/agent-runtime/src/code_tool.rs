@@ -44,7 +44,7 @@ impl Tool for CodeTool {
                 "properties": {
                     "action": {
                         "type": "string",
-                        "enum": ["tree", "read", "diff", "comments", "comment", "reply", "resolve", "close", "reopen", "candidates", "scores", "prune_scores"]
+                        "enum": ["tree", "read", "diff", "comments", "comment", "reply", "resolve", "close", "reopen", "files", "scores", "prune_scores"]
                     },
                     "path": { "type": "string" },
                     "revision": { "type": "string" },
@@ -59,8 +59,7 @@ impl Tool for CodeTool {
                     "state": { "type": "string", "enum": ["open", "resolved", "closed"] },
                     "scope": { "type": "string", "enum": ["all", "mine", "related"] },
                     "comment_id": { "type": "string", "format": "uuid" },
-                    "score": { "type": "integer", "minimum": 0, "maximum": 25 },
-                    "after": { "type": "string" },
+                    "level": { "type": "integer", "minimum": 1, "maximum": 4 },
                     "files": {
                         "type": "array",
                         "items": {
@@ -187,23 +186,26 @@ impl Tool for CodeTool {
                     .code_reopen(task_id, parse_uuid(&arguments, "comment_id")?)
                     .await
             }
-            "candidates" => {
+            "files" => {
+                let level = arguments
+                    .get("level")
+                    .and_then(Value::as_u64)
+                    .ok_or_else(|| ToolError::InvalidArguments("missing level".to_string()))?
+                    as u8;
                 self.client
-                    .code_candidates(
+                    .code_files(
                         task_id,
-                        arguments
-                            .get("limit")
-                            .and_then(Value::as_u64)
-                            .map(|value| value as u32),
-                        arguments
-                            .get("score")
-                            .and_then(Value::as_u64)
-                            .map(|value| value as u8),
-                        arguments.get("after").and_then(Value::as_str),
+                        level,
+                        arguments.get("revision").and_then(Value::as_str),
                     )
                     .await
             }
             "scores" => {
+                let level = arguments
+                    .get("level")
+                    .and_then(Value::as_u64)
+                    .ok_or_else(|| ToolError::InvalidArguments("missing level".to_string()))?
+                    as u8;
                 let files = arguments
                     .get("files")
                     .and_then(Value::as_array)
@@ -222,7 +224,7 @@ impl Tool for CodeTool {
                         Ok((path.to_string(), blob_sha.to_string()))
                     })
                     .collect::<Result<Vec<_>, ToolError>>()?;
-                self.client.award_code_scores(task_id, &files).await
+                self.client.award_code_scores(task_id, level, &files).await
             }
             "prune_scores" => self.client.prune_code_scores(task_id).await,
             other => {

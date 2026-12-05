@@ -8,7 +8,6 @@
 use foundry_domain::valid_path;
 use serde::Serialize;
 use std::collections::{BTreeSet, HashMap};
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, RwLock};
@@ -512,20 +511,26 @@ fn text_paths_at_commit(
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|error| format!("run git cat-file: {error}"))?;
-    {
-        let stdin = child
-            .stdin
-            .as_mut()
-            .ok_or_else(|| "git cat-file has no stdin".to_string())?;
-        for path in &paths {
-            writeln!(stdin, "{commit}:{path}")
-                .map_err(|error| format!("write git cat-file input: {error}"))?;
-        }
-    }
-    drop(child.stdin.take());
+    // The child writes a whole blob per request. Writing every path before
+    // reading any output deadlocks as soon as the first pipe fills: the child
+    // blocks on stdout and stops reading stdin. Feed stdin from a writer thread
+    // while `wait_with_output` drains stdout.
+    let input: String = paths
+        .iter()
+        .map(|path| format!("{commit}:{path}\n"))
+        .collect();
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| "git cat-file has no stdin".to_string())?;
+    let writer = std::thread::spawn(move || {
+        use std::io::Write as _;
+        let _ = stdin.write_all(input.as_bytes());
+    });
     let output = child
         .wait_with_output()
         .map_err(|error| format!("wait for git cat-file: {error}"))?;
+    let _ = writer.join();
     if !output.status.success() {
         return Err(format!(
             "git cat-file failed: {}",

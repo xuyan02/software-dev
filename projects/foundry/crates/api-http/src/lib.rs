@@ -413,7 +413,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/tasks/{id}/code/comments/{comment_id}/resolve", post(routes::resolve_code_comment))
         .route("/api/v1/tasks/{id}/code/comments/{comment_id}/close", post(routes::close_code_comment))
         .route("/api/v1/tasks/{id}/code/comments/{comment_id}/reopen", post(routes::reopen_code_comment))
-        .route("/api/v1/tasks/{id}/code/candidates", get(routes::code_candidates))
+        .route("/api/v1/tasks/{id}/code/files", get(routes::code_files))
         .route("/api/v1/tasks/{id}/code/scores", post(routes::award_code_scores))
         .route("/api/v1/tasks/{id}/code/scores/prune", post(routes::prune_code_scores))
         .route(

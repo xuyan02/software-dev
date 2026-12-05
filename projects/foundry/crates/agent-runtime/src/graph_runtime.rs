@@ -38,19 +38,6 @@ pub fn tools_for_graph(tools: &crate::ToolRegistry) -> Rc<gl::llm::ToolRegistry>
     Rc::new(registry)
 }
 
-/// L1-L4 in a role name, for the shared review scope prompt.
-fn review_level(role: &str) -> Option<u8> {
-    let rest = if let Some(position) = role.rfind("reviewer_l") {
-        &role[position + "reviewer_l".len()..]
-    } else if let Some(position) = role.find("code_review_l") {
-        &role[position + "code_review_l".len()..]
-    } else {
-        return None;
-    };
-
-    rest.chars().next()?.to_digit(10).map(|level| level as u8)
-}
-
 struct FoundryToolRuntime {
     registry: Rc<gl::llm::ToolRegistry>,
 }
@@ -205,7 +192,6 @@ pub async fn run_graph(
         "task_id": request.task_id,
         "project_id": request.project_id,
         "agent_id": request.agent_id,
-        "review_level": review_level(name),
     });
 
     let agent = gl::runtime::Agent::new(name, graph);

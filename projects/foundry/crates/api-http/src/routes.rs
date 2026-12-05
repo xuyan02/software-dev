@@ -6030,31 +6030,25 @@ async fn ensure_code_comment(
 // Per-file code quality scores
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, serde::Deserialize, Default)]
-pub struct CodeCandidatesQuery {
+#[derive(Debug, serde::Deserialize)]
+pub struct CodeFilesQuery {
+    pub level: u8,
     #[serde(default)]
-    pub limit: Option<usize>,
-    #[serde(default)]
-    pub score: Option<u8>,
-    #[serde(default)]
-    pub after: Option<String>,
+    pub revision: Option<String>,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
-pub struct CodeCandidate {
+pub struct CodeFileScore {
     pub path: String,
     pub blob_sha: String,
     pub score: u8,
 }
 
 #[derive(Debug, serde::Serialize)]
-pub struct CodeCandidates {
+pub struct CodeFiles {
     pub commit: String,
     pub level: u8,
-    pub score: Option<u8>,
-    pub entries: Vec<CodeCandidate>,
-    pub total_files: usize,
-    pub has_more: bool,
+    pub entries: Vec<CodeFileScore>,
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -6065,6 +6059,7 @@ pub struct ScoreFileRef {
 
 #[derive(Debug, serde::Deserialize)]
 pub struct AwardCodeScoresRequest {
+    pub level: u8,
     #[serde(default)]
     pub files: Vec<ScoreFileRef>,
 }
@@ -6075,147 +6070,26 @@ pub struct AwardedCodeScores {
     pub awarded: Vec<foundry_domain::FileQualityScoreDAO>,
 }
 
-async fn code_review_task_level(
-    state: &AppState,
-    session: &ApiSession,
-    task_id: Uuid,
-) -> Result<u8, ApiError> {
-    let task = state
-        .tasks
-        .get(session.project.id, task_id, task_viewer(session))
-        .await?;
-    match task.workflow.as_str() {
-        "code_review_l1_full" => Ok(1),
-        "code_review_l2_full" => Ok(2),
-        "code_review_l3_full" => Ok(3),
-        "code_review_l4_full" => Ok(4),
-        _ => Err(ApiError::new(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "code_review",
-            "task is not a full-repository code review",
-        )),
-    }
-}
-
-async fn open_review_paths(
-    state: &AppState,
-    task_id: Uuid,
-    account_id: Uuid,
-) -> Result<std::collections::BTreeSet<String>, ApiError> {
-    let comments = state
-        .code_comments
-        .list(
-            task_id,
-            account_id,
-            None,
-            None,
-            Some(foundry_domain::CodeCommentState::Open),
-            foundry_domain::CodeCommentScope::Mine,
-        )
-        .await?;
-    Ok(comments.into_iter().map(|comment| comment.path).collect())
-}
-
-fn shuffle_candidates(entries: &mut [CodeCandidate]) {
-    use rand_core::{OsRng, RngCore};
-    let mut rng = OsRng;
-    for index in (1..entries.len()).rev() {
-        let swap = (rng.next_u32() as usize) % (index + 1);
-        entries.swap(index, swap);
-    }
-}
-
-struct CandidateBatch {
-    score: Option<u8>,
-    entries: Vec<CodeCandidate>,
-    total_files: usize,
-    has_more: bool,
-}
-
-fn select_candidate_batch(
-    eligible: Vec<CodeCandidate>,
-    requested: Option<u8>,
-    after: &str,
-    limit: usize,
-) -> CandidateBatch {
-    if let Some(requested) = requested {
-        if requested == foundry_domain::FILE_QUALITY_MAX_POINTS {
-            return CandidateBatch {
-                score: Some(requested),
-                entries: Vec::new(),
-                total_files: 0,
-                has_more: false,
-            };
-        }
-        let mut entries: Vec<CodeCandidate> = eligible
-            .into_iter()
-            .filter(|candidate| candidate.score == requested)
-            .collect();
-        entries.sort_by(|left, right| left.path.cmp(&right.path));
-        let total_files = entries.len();
-        entries.retain(|candidate| candidate.path.as_str() > after);
-        let has_more = entries.len() > limit;
-        entries.truncate(limit);
-        return CandidateBatch {
-            score: Some(requested),
-            entries,
-            total_files,
-            has_more,
-        };
-    }
-    let Some(minimum) = eligible.iter().map(|candidate| candidate.score).min() else {
-        return CandidateBatch {
-            score: None,
-            entries: Vec::new(),
-            total_files: 0,
-            has_more: false,
-        };
-    };
-    let mut entries: Vec<CodeCandidate> = eligible
-        .into_iter()
-        .filter(|candidate| candidate.score == minimum)
-        .collect();
-    let total_files = entries.len();
-    if minimum == foundry_domain::FILE_QUALITY_MAX_POINTS {
-        shuffle_candidates(&mut entries);
-        entries.truncate(limit);
-        return CandidateBatch {
-            score: Some(minimum),
-            entries,
-            total_files,
-            has_more: false,
-        };
-    }
-    entries.sort_by(|left, right| left.path.cmp(&right.path));
-    let has_more = entries.len() > limit;
-    entries.truncate(limit);
-    CandidateBatch {
-        score: Some(minimum),
-        entries,
-        total_files,
-        has_more,
-    }
-}
-
-pub async fn code_candidates(
+pub async fn code_files(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path(task_id): Path<Uuid>,
-    Query(query): Query<CodeCandidatesQuery>,
-) -> Result<Json<CodeCandidates>, ApiError> {
-    let session = task_api_session(&state, &headers, task_id).await?;
-    let level = code_review_task_level(&state, &session, task_id).await?;
-    if query
-        .score
-        .is_some_and(|score| score > foundry_domain::FILE_QUALITY_MAX_POINTS)
-    {
+    Query(query): Query<CodeFilesQuery>,
+) -> Result<Json<CodeFiles>, ApiError> {
+    if !(1..=4).contains(&query.level) {
         return Err(ApiError::new(
             StatusCode::UNPROCESSABLE_ENTITY,
             "code_review",
-            "score is outside 0..=25",
+            "level is outside 1..=4",
         ));
     }
-    let reference = task_code_reference(&state, &session, task_id, None).await?;
+    let session = task_api_session(&state, &headers, task_id).await?;
+    state
+        .tasks
+        .get(session.project.id, task_id, task_viewer(&session))
+        .await?;
+    let reference =
+        task_code_reference(&state, &session, task_id, query.revision.as_deref()).await?;
     let commit = state
         .code
         .resolve_commit(session.project.id, &reference)
@@ -6240,32 +6114,25 @@ pub async fn code_candidates(
     let blobs: Vec<String> = files.iter().map(|(_, blob)| blob.clone()).collect();
     let scores = state
         .file_scores
-        .scores(session.project.id, Some(level), &blobs)
+        .scores(session.project.id, Some(query.level), &blobs)
         .await?;
     let score_by_blob: std::collections::HashMap<String, u8> = scores
         .into_iter()
         .map(|score| (score.blob_sha, score.score))
         .collect();
-    let open_paths = open_review_paths(&state, task_id, session.account.id).await?;
-    let eligible: Vec<CodeCandidate> = files
+    let mut entries: Vec<CodeFileScore> = files
         .into_iter()
-        .filter(|(path, _)| !open_paths.contains(path))
-        .map(|(path, blob_sha)| CodeCandidate {
+        .map(|(path, blob_sha)| CodeFileScore {
             score: score_by_blob.get(&blob_sha).copied().unwrap_or(0),
             path,
             blob_sha,
         })
         .collect();
-    let limit = query.limit.unwrap_or(10).clamp(1, 100);
-    let after = query.after.unwrap_or_default();
-    let batch = select_candidate_batch(eligible, query.score, &after, limit);
-    Ok(Json(CodeCandidates {
+    entries.sort_by(|left, right| left.path.cmp(&right.path));
+    Ok(Json(CodeFiles {
         commit,
-        level,
-        score: batch.score,
-        entries: batch.entries,
-        total_files: batch.total_files,
-        has_more: batch.has_more,
+        level: query.level,
+        entries,
     }))
 }
 
@@ -6275,15 +6142,24 @@ pub async fn award_code_scores(
     Path(task_id): Path<Uuid>,
     Json(body): Json<AwardCodeScoresRequest>,
 ) -> Result<Json<AwardedCodeScores>, ApiError> {
+    if !(1..=4).contains(&body.level) {
+        return Err(ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "code_review",
+            "level is outside 1..=4",
+        ));
+    }
     let session = task_api_session(&state, &headers, task_id).await?;
-    let level = code_review_task_level(&state, &session, task_id).await?;
+    state
+        .tasks
+        .get(session.project.id, task_id, task_viewer(&session))
+        .await?;
     let reference = task_code_reference(&state, &session, task_id, None).await?;
     let commit = state
         .code
         .resolve_commit(session.project.id, &reference)
         .await
         .map_err(code_error)?;
-    let open_paths = open_review_paths(&state, task_id, session.account.id).await?;
     let mut blobs = std::collections::BTreeSet::new();
     for file in body.files {
         if !foundry_domain::valid_path(&file.path) {
@@ -6292,9 +6168,6 @@ pub async fn award_code_scores(
                 "code_review",
                 format!("invalid path: {}", file.path),
             ));
-        }
-        if open_paths.contains(&file.path) {
-            continue;
         }
         let Ok(current) = state
             .code
@@ -6311,9 +6184,12 @@ pub async fn award_code_scores(
     let blobs: Vec<String> = blobs.into_iter().collect();
     let awarded = state
         .file_scores
-        .award(session.project.id, level, &blobs)
+        .award(session.project.id, body.level, &blobs)
         .await?;
-    Ok(Json(AwardedCodeScores { level, awarded }))
+    Ok(Json(AwardedCodeScores {
+        level: body.level,
+        awarded,
+    }))
 }
 
 pub async fn prune_code_scores(
@@ -6322,7 +6198,6 @@ pub async fn prune_code_scores(
     Path(task_id): Path<Uuid>,
 ) -> Result<StatusCode, ApiError> {
     let session = task_api_session(&state, &headers, task_id).await?;
-    code_review_task_level(&state, &session, task_id).await?;
     let reference = task_code_reference(&state, &session, task_id, None).await?;
     let commit = state
         .code

@@ -51,17 +51,6 @@ pub fn valid_blob_sha(blob_sha: &str) -> bool {
     matches!(blob_sha.len(), 40 | 64) && blob_sha.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
-/// Map a workflow stage such as `l2_review` to its review level.
-pub fn code_review_level(stage: Option<&str>) -> Option<u8> {
-    match stage {
-        Some("l1_review") => Some(1),
-        Some("l2_review") => Some(2),
-        Some("l3_review") => Some(3),
-        Some("l4_review") => Some(4),
-        _ => None,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -73,14 +62,6 @@ mod tests {
         assert!(!valid_blob_sha(&"a".repeat(39)));
         assert!(!valid_blob_sha(&"z".repeat(40)));
         assert!(!valid_blob_sha(""));
-    }
-
-    #[test]
-    fn review_stages_map_to_levels() {
-        assert_eq!(code_review_level(Some("l1_review")), Some(1));
-        assert_eq!(code_review_level(Some("l4_review")), Some(4));
-        assert_eq!(code_review_level(Some("develop")), None);
-        assert_eq!(code_review_level(None), None);
     }
 
     #[test]
