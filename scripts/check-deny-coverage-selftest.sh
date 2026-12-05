@@ -32,18 +32,19 @@ trap 'rm -rf "$tmp"' EXIT
 
 # The fixture is a chain, one manifest shape per link: `inherit` -> `ws` -> `ren` -> `tab` ->
 # `plain` -> `target` -> `triple` -> `table` -> `builddep` -> `build` -> `spread` ->
-# `spreadtail` -> `override` -> `shadowed` -> `tblreal` -> `inlinetail`. A link the parser loses
-# breaks the chain (the members after it stop being reachable), so the covered case and that
-# link's own case fail. The first link is a rename the root applies in `[workspace.dependencies]`,
-# which the member's own manifest cannot show: `inherit` writes `inherited.workspace = true` and
-# the edge goes to `ws`. The chain says that a shape broke, not which one, and only a `deny` case
-# reaches the `denies` branch: the covered case runs the chain's default lists, which never pair a
-# reachable member with a denied one, so a lost edge there fails as `has no entry` and never
-# proves that a read edge is compared. Each link therefore carries its own case below.
+# `spreadtail` -> `override` -> `shadowed` -> `tblreal` -> `inlinetail` -> `tailws` ->
+# `quotedws`. A link the parser loses breaks the chain (the members after it stop being
+# reachable), so the covered case and that link's own case fail. The first link is a rename the
+# root applies in `[workspace.dependencies]`, which the member's own manifest cannot show:
+# `inherit` writes `inherited.workspace = true` and the edge goes to `ws`. The chain says that a
+# shape broke, not which one, and only a `deny` case reaches the `denies` branch: the covered case
+# runs the chain's default lists, which never pair a reachable member with a denied one, so a lost
+# edge there fails as `has no entry` and never proves that a read edge is compared. Each link
+# therefore carries its own case below.
 fixture() {
   local dir="$1"
   mkdir -p "$dir"/{inherit,ws,ren,tab,plain,target,triple,table,builddep,build,spread,spreadtail}
-  mkdir -p "$dir"/{override,shadowed,tblreal,inlinetail}
+  mkdir -p "$dir"/{override,shadowed,tblreal,inlinetail,tailws,quotedws}
   # The shapes are the point, not these tables: the members inherit `version` and their shared
   # dependencies, so the way those tables are written is one Cargo accepts - including the
   # spanned shapes below, where an inline table stays on one line but an array value inside it
@@ -74,6 +75,8 @@ members = [
     "shadowed",
     "tblreal",
     "inlinetail",
+    "tailws",
+    "quotedws",
 ]
 
 [workspace.package]
@@ -107,6 +110,15 @@ tbl_alias = { package = "tblreal", path = "tblreal" }
 # The same inheritance written inside an inline table: `tblreal` writes
 # `inline_alias = { workspace = true }`, the edge goes to `inlinetail`.
 inline_alias = { package = "inlinetail", path = "inlinetail" }
+# A rename inherited through a `workspace = true` pair that is written on the last line of a
+# spanned `features` array: `inlinetail` writes `tail_alias = { features = [ ... ], workspace =
+# true }`, so the edge goes to `tailws`.
+tail_alias = { package = "tailws", path = "tailws" }
+# A rename under a name a member also declares itself, next to a `features` array whose element is
+# the string "workspace = true": `tailws` writes `quotedws` with its own `path`, so the edge goes
+# to the member `quotedws` and this `package = "outsider"` is not it - reading that quoted element
+# as an inheritance marker would apply the rename and drop the edge.
+quotedws = { package = "outsider", path = "outsider" }
 EOF
   # A rename the root applies: the member's manifest only names the alias it inherits.
   cat >"$dir/inherit/Cargo.toml" <<'EOF'
@@ -249,9 +261,34 @@ version.workspace = true
 [dependencies]
 inline_alias = { workspace = true }
 EOF
+  # The inheritance written after a spanned `features` array: the inline table stays on one line,
+  # only the array value does, and `workspace = true` closes both on the last line.
   cat >"$dir/inlinetail/Cargo.toml" <<'EOF'
 [package]
 name = "inlinetail"
+version.workspace = true
+
+[dependencies]
+tail_alias = { features = [
+    "x",
+], workspace = true }
+EOF
+  # The dependency declared with its own `path`, next to a `features` array that contains the
+  # string "workspace = true": that element must not be read as an inheritance marker (the root
+  # renames this very key to the non-member `outsider`), so the edge goes to `quotedws`.
+  cat >"$dir/tailws/Cargo.toml" <<'EOF'
+[package]
+name = "tailws"
+version.workspace = true
+
+[dependencies]
+quotedws = { path = "../quotedws", features = [
+    "workspace = true",
+] }
+EOF
+  cat >"$dir/quotedws/Cargo.toml" <<'EOF'
+[package]
+name = "quotedws"
 version.workspace = true
 EOF
 }
@@ -261,7 +298,7 @@ EOF
 # has to reproduce that closure from the manifests. Each value is a space-separated list of
 # member names (trailing space included), which is why it is left unquoted where it is written.
 order=(inherit ws ren tab plain target triple table builddep build spread spreadtail
-       override shadowed tblreal inlinetail)
+       override shadowed tblreal inlinetail tailws quotedws)
 declare -A deny_of=()
 reset_deny() {
   local i j
@@ -392,6 +429,10 @@ run_case deny shadowed-denies-tblreal shadowed tblreal 1 \
   "layer shadowed denies tblreal, which it depends on" || status=1
 run_case deny tblreal-denies-inlinetail tblreal inlinetail 1 \
   "layer tblreal denies inlinetail, which it depends on" || status=1
+run_case deny inlinetail-denies-tailws inlinetail tailws 1 \
+  "layer inlinetail denies tailws, which it depends on" || status=1
+run_case deny tailws-denies-quotedws tailws quotedws 1 \
+  "layer tailws denies quotedws, which it depends on" || status=1
 run_case omit build-omits-ws build ws 1 \
   "layer build has no entry for workspace member ws" || status=1
 

@@ -133,8 +133,11 @@ is_member() {
 #   alias = { package = "name", ... }  the edge goes to `name`, not to the local alias
 #   alias = { ..., features = [        an inline table stays on one line, but an array value
 #       "x",                           inside it may span lines (the root's `sqlx` is written
-#   ] }                                that way): the continuation lines belong to `alias`
-#                                      and are not dependency names of their own
+#   ], workspace = true }              that way): the continuation lines belong to `alias`
+#                                      and are not dependency names of their own, and a
+#                                      `workspace = true` pair on one of them (after the array
+#                                      closes) still marks `alias` as inherited - a quoted
+#                                      "workspace = true" element of the array does not
 #   [dependencies.alias] + package = "name"     the same rename, written as a table
 #
 # A `name.workspace = true` line inherits the root's `[workspace.dependencies]` entry, and a
@@ -289,8 +292,9 @@ dep_reader_awk="$(cat <<'AWK'
     # `] }` on a later line - the table itself is on one line, only an array value in it spans
     # lines) is held in `row_key`/`row_pkg`/`row_inherit` instead of printed at its first line:
     # the continuation lines belong to it, and a `package = "..."` or a `workspace = true` among
-    # them still says where the edge goes. Read as rows of their own they would invent
-    # dependencies called `package`, `path`, `version`, ...
+    # them still says where the edge goes (`], workspace = true }` is one line Cargo accepts, the
+    # `workspace = true` pair simply arrives after the array closes). Read as rows of their own
+    # they would invent dependencies called `package`, `path`, `version`, ...
     function flush_row() {
       if (row_key != "") emit_row(row_key, (row_pkg != "" ? row_pkg : row_key), row_inherit)
       row_key = ""
@@ -336,6 +340,37 @@ dep_reader_awk="$(cat <<'AWK'
       if (rest ~ /^[[:space:]]*\.[[:space:]]*workspace[[:space:]]*=[[:space:]]*true/) return 1
       if (rest ~ /=[[:space:]]*\{/ && \
           rest ~ /[{,[:space:]]workspace[[:space:]]*=[[:space:]]*true/) return 1
+      return 0
+    }
+    # Whether a continuation line - one of the lines an array value spans - still says the
+    # dependency inherits from the root: `], workspace = true }` closes the array and the inline
+    # table's remaining pair in one line, so it is a shape Cargo accepts, not a stray line. Two
+    # bounds make it a key, not a coincidence:
+    #   - the `workspace` stands at a key position, i.e. after the start of the line, a `{` or a
+    #     `,`; a `workspace = true` nested anywhere else is not this table's pair;
+    #   - it stands outside quotes: a `features` array may hold the string "workspace = true", and
+    #     reading that element as inheritance would run the root's rename over a dependency the
+    #     member declares itself - the same silent lost edge this reader exists to avoid.
+    function inherits_in_continuation(line,   i, c, quote, prev, rest) {
+      quote = ""
+      prev = ""
+      for (i = 1; i <= length(line); i++) {
+        c = substr(line, i, 1)
+        if (quote != "") {
+          if (c == quote) quote = ""
+          continue
+        }
+        if (c == "\"" || c == sq) {
+          quote = c
+          prev = c
+          continue
+        }
+        if (c == " " || c == "\t") continue
+        rest = substr(line, i)
+        if ((prev == "" || prev == "{" || prev == ",") &&
+            rest ~ /^workspace[[:space:]]*=[[:space:]]*true([[:space:],}]|$)/) return 1
+        prev = c
+      }
       return 0
     }
     # The value of a `package = "..."` rename on the line, or "". Only a `package` that
@@ -394,14 +429,14 @@ dep_reader_awk="$(cat <<'AWK'
       line = uncomment($0)
       # A continuation line of a row whose inline table is still open (an array value spans
       # lines) is not a dependency row: the only thing it can still say about the edge is
-      # `package = "..."` or `workspace = true`.
+      # `package = "..."` or `workspace = true`, and both are read wherever on such a line they
+      # stand as a key (see `inherits_in_continuation` for the quote handling).
       if (row_open > 0) {
         if (row_pkg == "") {
           pkg = package_name(line)
           if (pkg != "") row_pkg = pkg
         }
-        if (!row_inherit && line ~ /^[[:space:]]*workspace[[:space:]]*=[[:space:]]*true/)
-          row_inherit = 1
+        if (!row_inherit && inherits_in_continuation(line)) row_inherit = 1
         row_open += bracket_delta(line)
         if (row_open <= 0) flush_row()
         next
