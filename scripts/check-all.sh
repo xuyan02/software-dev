@@ -17,9 +17,14 @@ STANDALONE=(
   projects/foundry/capsules/browser-capsule
 )
 
+# A dependency change is a two-file change: the manifest and `Cargo.lock`. `--locked`
+# makes cargo fail instead of silently rewriting the lock during a gate run, so a member
+# that gains a dependency without the regenerated lock fails here rather than being
+# "fixed" by CI and forgotten. `cargo fmt` does not resolve dependencies and takes no
+# such flag.
 cargo fmt --all -- --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked
 # deny.toml (licenses, advisories, dependency directions) is policy, not
 # documentation: it only holds if a gate reads it. `cargo deny check` cannot see
 # a member the file never mentions, so the coverage of the layer lists is
@@ -44,8 +49,8 @@ for dir in "${STANDALONE[@]}"; do
   (
     cd "$dir"
     cargo fmt --all -- --check
-    cargo clippy --workspace --all-targets -- -D warnings
-    cargo test --workspace
+    cargo clippy --workspace --all-targets --locked -- -D warnings
+    cargo test --workspace --locked
     # Same policy as the root: these crates ship, and their dependency trees
     # are not part of the root lock file, so `cargo deny check` above never
     # looks at them.

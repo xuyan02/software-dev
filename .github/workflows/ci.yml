@@ -11,6 +11,12 @@ on:
 permissions:
   contents: read
 
+# One run per ref: a push that supersedes an in-flight run cancels it, so the queue
+# holds the newest commit per branch instead of every commit pushed to a busy one.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 env:
   CARGO_TERM_COLOR: always
 
@@ -26,6 +32,10 @@ jobs:
   # promoted to a member stayed in the matrix. One caller, one definition.
   check:
     runs-on: ubuntu-latest
+    # `scripts/check-all.sh` builds, tests and runs two `cargo deny` passes over the whole
+    # workspace; a hung step (a database wait, a lock) must fail the job instead of holding
+    # the runner for the default six hours.
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       # The toolchain is pinned in `rust-toolchain.toml` (version, components and
@@ -47,6 +57,7 @@ jobs:
   # commands when it finishes.
   editor:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     defaults:
       run:
         working-directory: projects/foundry/web/workflow-editor

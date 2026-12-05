@@ -10,6 +10,11 @@ allow = [
     "BSD-2-Clause",
     "BSD-3-Clause",
     "ISC",
+    # `webpki-roots` (the Mozilla trust anchors behind `rustls`) is MPL-2.0, and it
+    # reaches this tree both from `reqwest`'s `rustls-tls` (the linux capsule) and
+    # from `sqlx`'s `tls-rustls-ring`; the root workspace dependency alone cannot
+    # remove it. MPL-2.0 is a file-level weak copyleft and is allowed deliberately.
+    "MPL-2.0",
     "Unicode-3.0",
     "Zlib",
 ]
@@ -66,6 +71,7 @@ crates = [
       { name = "foundry-shared" },
       { name = "foundry-web" },
       { name = "foundry-worker" },
+      { name = "graph-lang" },
       { name = "linux-capsule" },
       { name = "template-core" },
       { name = "xtask" },
@@ -91,6 +97,7 @@ crates = [
       { name = "foundry-shared" },
       { name = "foundry-web" },
       { name = "foundry-worker" },
+      { name = "graph-lang" },
       { name = "linux-capsule" },
       { name = "template-core" },
       { name = "xtask" },
@@ -124,6 +131,7 @@ crates = [
       { name = "foundry-shared" },
       { name = "foundry-web" },
       { name = "foundry-worker" },
+      { name = "graph-lang" },
       { name = "linux-capsule" },
       { name = "template-core" },
       { name = "xtask" },
