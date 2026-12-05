@@ -82,13 +82,11 @@ layers = [
       { name = "template-core" },
       { name = "xtask" },
   ] },
-  # `arche-core` is the storage/engine library; the CLI and the server are the
-  # composition roots around it. It depends on nothing else in the workspace, so
-  # it denies every other member - the same granularity as the two layers above.
-  # A short list here would leave the reversed edge (a member it may not see
-  # being added as its dependency) unnoticed, which is the hole this file exists
-  # to close; `scripts/check-deny-coverage.sh` now requires every layer to name
-  # every member.
+  # `arche-core` depends on nothing else in the workspace, so it denies every
+  # other member - the same granularity as the two layers above. A short list
+  # here would leave the reversed edge (a member it may not see being added as
+  # its dependency) unnoticed, which is the hole this file exists to close; the
+  # coverage check requires every layer to name every member.
   { name = "arche-core", deny = [
       { name = "__project__" },
       { name = "arche" },

@@ -7,11 +7,13 @@ cd "$ROOT"
 # Workspaces that are deliberately not members of the root workspace: each one
 # carries `[workspace]` in its own Cargo.toml (see docs/projects.md). Because
 # `--workspace` below never reaches them, their fmt/clippy/test and their
-# licence/advisory/dependency check has to be run here explicitly, or nothing
-# in any gate would look at them. Every directory listed here must carry a
-# `[workspace]` of its own; a member crate does not belong in this list (the
-# root `--workspace` above already covers it, and `cargo` would climb up to the
-# root workspace and re-run everything).
+# licenses, advisories and duplicate-version check has to be run here
+# explicitly, or nothing in any gate would look at them. Dependency direction is
+# deliberately not checked for them: `deny-layers.toml` names the root
+# workspace's members only, and these two are not members. Every directory
+# listed here must carry a `[workspace]` of its own; a member crate does not
+# belong in this list (the root `--workspace` above already covers it, and
+# `cargo` would climb up to the root workspace and re-run everything).
 STANDALONE=(
   projects/foundry/capsules/android-capsule
   projects/foundry/capsules/browser-capsule
