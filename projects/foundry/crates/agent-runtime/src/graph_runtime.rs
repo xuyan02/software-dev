@@ -77,16 +77,6 @@ impl gl::runtime::ToolRuntime for FoundryToolRuntime {
     }
 }
 
-/// Keep one log line bounded; tool arguments can carry whole patches.
-fn truncate(text: &str, max_chars: usize) -> String {
-    if text.chars().count() <= max_chars {
-        return text.to_owned();
-    }
-    let mut truncated: String = text.chars().take(max_chars).collect();
-    truncated.push('…');
-    truncated
-}
-
 struct FoundryTool {
     name: String,
     tool: Arc<dyn crate::Tool>,
@@ -111,7 +101,7 @@ impl gl::llm::Tool for FoundryTool {
         // Both graph-lang tool paths (the LLM loop and Lua's `tool`) end here,
         // so this is the one place that can log every call an agent makes.
         let started = std::time::Instant::now();
-        let arguments_summary = truncate(&arguments.to_string(), 120);
+        let arguments_log = arguments.to_string();
         let output = self
             .tool
             .call(
@@ -130,7 +120,7 @@ impl gl::llm::Tool for FoundryTool {
                 target: "foundry_agent_runtime::tool",
                 "{} {} {}ms ok {}B",
                 self.name,
-                arguments_summary,
+                arguments_log,
                 elapsed_ms,
                 output.content.len()
             ),
@@ -138,17 +128,17 @@ impl gl::llm::Tool for FoundryTool {
                 target: "foundry_agent_runtime::tool",
                 "{} {} {}ms failed: {}",
                 self.name,
-                arguments_summary,
+                arguments_log,
                 elapsed_ms,
-                truncate(&output.content, 200)
+                output.content
             ),
             Err(error) => tracing::warn!(
                 target: "foundry_agent_runtime::tool",
                 "{} {} {}ms failed: {}",
                 self.name,
-                arguments_summary,
+                arguments_log,
                 elapsed_ms,
-                truncate(&error.message, 200)
+                error.message
             ),
         }
         let output = output.map_err(|error| gl::llm::ToolError::new(error.code, error.message))?;
