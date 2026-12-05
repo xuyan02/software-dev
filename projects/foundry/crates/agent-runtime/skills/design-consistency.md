@@ -224,7 +224,7 @@ arche push
 ```
 
 3. 用 `merge_request` 工具 `get_for_task` 读取最终 MR 的 title/source_branch/target_branch；评论清理不产生新提交，MR head 保持当前分支提交。
-4. 用 `merge_request` 工具 `merge` 合并最终 MR。
+4. 用 `merge_request` 工具 `merge` 合并最终 MR（传第 3 步读到的 `merge_request_id`）。
 5. 成功由 merge 接口发送 `merge:merge`。
 6. 冲突发送 `merge:conflict`。
 7. 其他失败发送 `merge:failed`。
@@ -291,7 +291,7 @@ arche push
 ### merge（merger）
 
 1. 用 `merge_request` 工具 `get_for_task` 找到本组 MR；
-2. 用 `merge` action 合入集成分支；
+2. 用 `merge` action 合入集成分支（传第 1 步读到的 `merge_request_id`）；
 3. 组 MR 的目标是临时集成分支，**允许携带评论**，不要在组 merge 前删除评论；
 4. 冲突发送 `merge:conflict`；
 5. 其他失败发送 `merge:failed`。

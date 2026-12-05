@@ -1953,7 +1953,14 @@ mod tests {
 
     /// The `merge_request` action names the skills pass in `action` are not tool
     /// names; they are asserted against the registered tool's schema so a
-    /// renamed action fails here too.
+    /// renamed action fails here too, together with the fields the skills rely
+    /// on for each action.
+    ///
+    /// The `merge` action used to be missing from this list, so renaming or
+    /// deleting it still left the test green while `design_consistency_maintenance`
+    /// failed at run time. The `*_for_task` actions intentionally do not require
+    /// `task_id`: the tool falls back to the running task, and
+    /// `foundry_merge_request`'s tests exercise those two calls against a stub.
     #[test]
     fn the_merge_request_actions_the_instructions_use_are_in_the_schema() {
         let client = Arc::new(FoundryClient::new(
@@ -1973,12 +1980,41 @@ mod tests {
             .iter()
             .filter_map(serde_json::Value::as_str)
             .collect();
-        for action in ["create_for_task", "get_for_task", "delete_branch"] {
+        // Every action `skills/design-consistency.md` calls, with the fields the
+        // skill's call passes. `merge` and `delete_branch` used to be asserted
+        // without their required field, which is how a renamed field could pass.
+        let actions_and_fields = [
+            (
+                "create_for_task",
+                vec!["title", "source_branch", "target_branch"],
+            ),
+            ("get_for_task", vec![]),
+            ("merge", vec!["merge_request_id"]),
+            ("delete_branch", vec!["branch"]),
+        ];
+        for (action, fields) in actions_and_fields {
             assert!(
                 actions.contains(&action),
                 "skills call merge_request {action}; the tool declares {actions:?}"
             );
+            for field in fields {
+                assert!(
+                    schema["properties"].get(field).is_some(),
+                    "skills call merge_request {action} with {field}, which the schema does not declare"
+                );
+            }
         }
+        assert!(
+            schema["properties"].get("task_id").is_some(),
+            "an explicit task_id overrides the running task, so the schema has to keep it"
+        );
+        let required: Vec<&str> = schema["required"]
+            .as_array()
+            .expect("the merge_request tool declares its required fields")
+            .iter()
+            .filter_map(serde_json::Value::as_str)
+            .collect();
+        assert_eq!(required, vec!["action"], "task_id stays optional");
     }
 
     /// The capsule-backed tools follow the capsule the graph declares: `shell`
