@@ -92,9 +92,6 @@ pub(crate) const CODE_FULL_REVIEW_TOOLS: &[&str] = &[
     "task_operation",
     "code",
     "project",
-    "issue_get",
-    "issue_comment",
     "issue_create",
-    "issue_list",
     "task_get",
 ];
