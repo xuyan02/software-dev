@@ -3,7 +3,9 @@
 # Check that `deny.toml` names, in every layer, exactly the workspace members that layer
 # may not see.
 #
-# usage: check-deny-coverage.sh [workspace-dir]
+# usage: no argument checks this repository, one argument is the workspace directory to check
+# instead, and `-h` / `--help` prints that contract and exits 0; the `usage()` function below is
+# the one copy of the text.
 #
 # The workspace to check is the repository root, or the directory named on the command line: both
 # `Cargo.toml` (the members, and the renames the root applies under `[workspace.dependencies]`) and
@@ -30,28 +32,56 @@
 # is what `cargo deny check` checks against, and why a direct dependency alone is not enough.
 # Cargo accepts several shapes for those edges (a `[target.'cfg(unix)'.dependencies]` table, a
 # `[dependencies.<name>]` table, quoted keys, spaces inside the header, a `package = "..."`
-# rename, ...) and the reader below reads the shapes listed here; a shape outside this list is
-# still lost silently (see the reader's own note below), so those shapes are pinned by
-# `scripts/check-deny-coverage-selftest.sh` (run by `scripts/check-all.sh` too).
+# rename, ...). Which of those shapes the reader below reads, and what a shape outside that list
+# costs, is stated once in the reader's own note; `scripts/check-deny-coverage-selftest.sh` (run
+# by `scripts/check-all.sh` too) pins each shape on it.
 #
 # `scripts/new-project.sh` writes each new package name into every layer's list, so a
 # generated project starts out denied where the others are.
 set -euo pipefail
 
-# The workspace directory: the repository root unless one is named on the command line (see
-# the `usage:` line at the top); `Cargo.toml` and `deny.toml` are both read from it.
-ROOT="${1:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
-if [[ ! -d "$ROOT" ]]; then
-  echo "error: $ROOT is not a directory" >&2
+# The one place the contract is spelled out: the workspace directory is the only argument, and an
+# argument that is not understood is a different error from a directory that does not exist, so the
+# two are not merged.
+usage() {
+  echo "usage: check-deny-coverage.sh [workspace-dir]" >&2
+  echo "  workspace-dir  the workspace to check, holding Cargo.toml and deny.toml" >&2
+  echo "                 (default: this repository)" >&2
+}
+
+if (( $# > 1 )); then
+  usage
+  exit 2
+fi
+
+case "${1:-}" in
+  -h | --help)
+    usage
+    exit 0
+    ;;
+  -*)
+    usage
+    exit 2
+    ;;
+  "")
+    WORKSPACE="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+    ;;
+  *)
+    WORKSPACE="$1"
+    ;;
+esac
+
+if [[ ! -d "$WORKSPACE" ]]; then
+  echo "error: $WORKSPACE is not a directory" >&2
   exit 1
 fi
 # Absolute before the `cd`: the root `Cargo.toml` is read again below (for the renames the root
-# applies), and `$ROOT/Cargo.toml` after the `cd` would resolve a relative `$ROOT` against
-# `$ROOT` itself - `check-deny-coverage.sh repo` would read `repo/repo/Cargo.toml`. The missing
+# applies), and `$WORKSPACE/Cargo.toml` after the `cd` would resolve a relative `$WORKSPACE`
+# against itself - `check-deny-coverage.sh repo` would read `repo/repo/Cargo.toml`. The missing
 # file only reaches stderr from inside a process substitution, so the renames would be empty and
 # every edge written as an inherited alias silently dropped.
-ROOT="$(cd "$ROOT" && pwd)"
-cd "$ROOT"
+WORKSPACE="$(cd "$WORKSPACE" && pwd)"
+cd "$WORKSPACE"
 
 members="$(
   awk '
@@ -111,16 +141,16 @@ is_member() {
 # metadata reader would need those invented before the fixture could be read at all. If `jq`
 # ever becomes a gate dependency, the trade can be revisited.
 #
-# The list below is more than the shape fix alone, in two steps. The shape fix is the `target.*`
-# tables - whose scope is a quoted key, which is why quoted keys are handled at all - and the
-# table-form dependencies. The rest is what this repository's manifests already use, or are one
-# edit away from using: `image_lib = { package = "image", ... }` in the root is a rename
-# that `projects/foundry/crates/agent-runtime` inherits with `image_lib.workspace = true`, so the
-# root's renames must be read and applied to inherited names - the alias is not the package Cargo
-# resolves. And the root's `sqlx` is an inline table whose `features` array spans lines - the one
-# shape here where a line-at-a-time reader would take the continuation lines for dependency keys -
-# so the next entry written that way (a rename included) would be misread. Spaces inside a header
-# and `package = ...` inside a table body are hardening of those two mechanisms, not a new claim.
+# The shapes it reads are the list below. Two mechanisms carry most of them: a header whose scope
+# is a quoted key (the `target.*` tables) and a dependency written as a table of its own. The rest
+# is what a manifest in this repository writes today: the root's
+# `image_lib = { package = "image", ... }` is a rename that
+# `projects/foundry/crates/agent-runtime` inherits with `image_lib.workspace = true`, so the
+# root's renames are read and applied to inherited names - the alias is not the package Cargo
+# resolves; and the root's `sqlx` is an inline table whose `features` array spans lines, the one
+# shape where a line-at-a-time reader would take the continuation lines for dependency keys.
+# Spaces inside a header and `package = ...` inside a table body are those same two header and
+# rename mechanisms, read explicitly.
 #
 #   [dependencies]                     name.workspace = true / name = { path = ... }
 #   [dev-dependencies] / [build-dependencies]   the same, other kinds
@@ -147,14 +177,14 @@ is_member() {
 # itself (`path = ...`, a version, `package = ...`) names its own target: the root's alias of the
 # same spelling is a different dependency, and Cargo resolves the member's own line.
 #
-# The list is also the whole claim: the self-test pins the shapes the fixture writes, and a legal
-# shape that is not on it is still lost silently - `scripts/check-all.sh`'s "a parse hole fails
-# here instead of leaving the lists green" holds for the enumerated shapes only. So adding a
-# shape to a manifest is a three-part change, not a reader tweak: a link for it in the fixture
-# chain and its own `deny` case in `scripts/check-deny-coverage-selftest.sh` (the chain link
-# alone fails as `has no entry`, which does not prove the edge was compared), the reader change,
-# and, when the shape renames a package, a `[workspace.dependencies]` entry in the fixture's root
-# manifest for the inherited form. Anything less leaves the next shape as silent as this one was.
+# The list is also the boundary: a legal shape that is not on it is still lost silently, so
+# `scripts/check-all.sh`'s "a parse hole fails here instead of leaving the lists green" holds for
+# the enumerated shapes only, and `scripts/check-deny-coverage-selftest.sh` pins each of them. So
+# adding a shape to a manifest is a three-part change, not a reader tweak: a link for it in the
+# fixture chain and its own `deny` case in that self-test (the chain link alone fails as
+# `has no entry`, which does not prove the edge was compared), the reader change, and, when the
+# shape renames a package, a `[workspace.dependencies]` entry in the fixture's root manifest for
+# the inherited form.
 #
 # So the header is split on `.` outside quotes (the target scopes are quoted keys that may
 # themselves contain dots), each segment is stripped of spaces and quotes, and a segment named
@@ -504,7 +534,7 @@ workspace_renames() {
 declare -A workspace_rename_of=()
 while IFS=$'\t' read -r alias pkg; do
   [[ -n "$alias" ]] && workspace_rename_of["$alias"]="$pkg"
-done < <(workspace_renames "$ROOT/Cargo.toml")
+done < <(workspace_renames "$WORKSPACE/Cargo.toml")
 
 # Transitive closure of workspace-internal dependencies: the members this package can reach,
 # sorted one per line.
