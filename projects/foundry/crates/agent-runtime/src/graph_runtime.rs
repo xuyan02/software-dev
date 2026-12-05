@@ -24,7 +24,13 @@ pub fn tools_for_graph(tools: &crate::ToolRegistry) -> Rc<gl::llm::ToolRegistry>
             continue;
         };
 
-        if registry.register(Rc::new(FoundryTool(tool))).is_err() {
+        if registry
+            .register(Rc::new(FoundryTool {
+                name: name.clone(),
+                tool,
+            }))
+            .is_err()
+        {
             tracing::warn!(tool = %name, "duplicate graph-lang tool");
         }
     }
@@ -71,12 +77,25 @@ impl gl::runtime::ToolRuntime for FoundryToolRuntime {
     }
 }
 
-struct FoundryTool(Arc<dyn crate::Tool>);
+/// Keep one log line bounded; tool arguments can carry whole patches.
+fn truncate(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_owned();
+    }
+    let mut truncated: String = text.chars().take(max_chars).collect();
+    truncated.push('…');
+    truncated
+}
+
+struct FoundryTool {
+    name: String,
+    tool: Arc<dyn crate::Tool>,
+}
 
 #[async_trait(?Send)]
 impl gl::llm::Tool for FoundryTool {
     fn definition(&self) -> gl::llm::ToolDefinition {
-        let definition = self.0.definition();
+        let definition = self.tool.definition();
         gl::llm::ToolDefinition {
             name: definition.name,
             description: definition.description,
@@ -89,8 +108,17 @@ impl gl::llm::Tool for FoundryTool {
         arguments: Value,
         context: &gl::llm::ToolContext,
     ) -> Result<gl::llm::ToolOutput, gl::llm::ToolError> {
+        // Both graph-lang tool paths (the LLM loop and Lua's `tool`) end here,
+        // so this is the one place that can log every call an agent makes.
+        let started = std::time::Instant::now();
+        tracing::info!(
+            target: "foundry_agent_runtime::tool",
+            tool = %self.name,
+            arguments = %truncate(&arguments.to_string(), 400),
+            "tool call started"
+        );
         let output = self
-            .0
+            .tool
             .call(
                 arguments,
                 &crate::ToolContext {
@@ -100,8 +128,32 @@ impl gl::llm::Tool for FoundryTool {
                     project_id: context.project_id.clone(),
                 },
             )
-            .await
-            .map_err(|error| gl::llm::ToolError::new(error.code, error.message))?;
+            .await;
+        let elapsed_ms = started.elapsed().as_millis() as u64;
+        match &output {
+            Ok(output) if !output.is_error => tracing::info!(
+                target: "foundry_agent_runtime::tool",
+                tool = %self.name,
+                elapsed_ms,
+                result_bytes = output.content.len(),
+                "tool call finished"
+            ),
+            Ok(output) => tracing::warn!(
+                target: "foundry_agent_runtime::tool",
+                tool = %self.name,
+                elapsed_ms,
+                error = %truncate(&output.content, 400),
+                "tool call failed"
+            ),
+            Err(error) => tracing::warn!(
+                target: "foundry_agent_runtime::tool",
+                tool = %self.name,
+                elapsed_ms,
+                error = %truncate(&error.message, 400),
+                "tool call failed"
+            ),
+        }
+        let output = output.map_err(|error| gl::llm::ToolError::new(error.code, error.message))?;
 
         Ok(gl::llm::ToolOutput {
             content: output.content,
