@@ -64,7 +64,7 @@
         {
           "name": "synthesized",
           "display_name": "检查汇总完成",
-          "description": "本轮检查发现已去重、归并并转成后续 Issue。失败的审计子任务（failed，或被人放弃的 abandoned）留在子任务列表里，不在本轮处置：它们由维护者在本轮结束后 abandon；本轮已是 Completed，retry 它们不会再影响本轮结果，也不会重开一轮。",
+          "description": "本轮检查发现已去重、归并并转成后续 Issue。失败的审计会把本轮结果置为 failed。",
           "roles": ["synthesizer"],
           "action": "synthesized = true"
         }

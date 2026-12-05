@@ -404,7 +404,24 @@ pinned 版本保留。
 3. `code_audit`：代码检查；
 4. `test_audit`：日常测试。
 
-四个子任务全部结束后进入 `synthesis` 阶段，由汇总智能体（`daily_check:synthesizer`，提示词与 `feedback_cycle` 共用 `FEEDBACK_SYNTHESIS_PROMPT`）读取所有子任务评论，去重、归并并把后续工作分流到需求池/交互池/视觉池/架构设计池/详细设计池/开发池/测试池（七个池：requirements、interaction、visual、architecture_design、detailed_design、development、tests）。`audits` 的出口只等活跃审计子任务结束，不要求 `count_failed_children(...) == 0`：任一审计失败（`failed`，或 `completed` 且 result 不是 `completed`，例如 `abandoned`）都会把 `failed` 计数带到 `synthesis`，由它把本轮结果写成 `failed`，不会把任务停在无人可操作的阶段。失败的审计子任务留在子任务列表里，不在本轮处置：本轮以 `failed` 结束时完成闸门允许带着 `failed` 子任务收尾，此后父任务已 `Completed`，它的 `child.state_changed` 会在运行期的终态短路处被丢弃，`retry` 该子任务不会改变本轮结果、也不会重开一轮；触发器只按本轮任务的状态判断是否开新一轮，同样不看这些子任务。所以它们必须由维护者在轮次结束后 `abandon`——`failed` 不是终态，不处置就会一直留在任务列表里。`feedback_cycle` 的 `audits`/`synthesis` 是同一套定义，处置方式相同。`feedback_cycle` 仍是包含产品试用审计的五维反馈流程。
+四个子任务全部结束后进入 `synthesis` 阶段，由汇总智能体（`daily_check:synthesizer`，提示词与 `feedback_cycle`
+共用 `FEEDBACK_SYNTHESIS_PROMPT`）读取所有子任务评论，去重、归并并把后续工作分流到需求池/交互池/视觉池/
+架构设计池/详细设计池/开发池/测试池（七个池：requirements、interaction、visual、architecture_design、
+detailed_design、development、tests）。
+
+`audits` 的出口只等活跃审计子任务结束，不要求 `count_failed_children(...) == 0`：任一审计失败（`failed`，
+或 `completed` 且 result 不是 `completed`，例如 `abandoned`）都会把 `failed` 计数带到 `synthesis`，由它把
+本轮结果写成 `failed`，不会把任务停在无人可操作的阶段。
+
+失败的审计子任务留在子任务列表里，不在本轮处置：本轮以 `failed` 结束时完成闸门允许带着 `failed` 子任务
+收尾，此后父任务已 `Completed`，它的 `child.state_changed` 会在运行期的终态短路处被丢弃，`retry` 该子任务
+不会改变本轮结果、也不会重开一轮；触发器只按本轮任务的状态判断是否开新一轮，同样不看这些子任务。
+`failed` 的审计子任务因此必须由维护者在轮次结束后 `abandon`——`failed` 不是终态，不处置就会一直留在任务
+列表里。`completed` 且 result 不是 `completed` 的审计（例如 `abandoned`）按失败计入本轮结果，但它在结束
+前就已经被处置过，不需要再 `abandon`。
+
+`feedback_cycle` 的 `audits`/`synthesis` 是同一套定义，处置方式相同。`feedback_cycle` 仍是包含产品试用审计
+的五维反馈流程。
 
 触发器在创建任务前检查自己上一轮的任务：只要该任务还不是 `Completed`（包括 `Pending`、`InProgress` 和待重试的 `Failed`），本轮就跳过，避免同一触发器重叠运行。
 

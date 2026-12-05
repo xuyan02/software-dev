@@ -1886,14 +1886,18 @@ fn autonomous_abandoned_iteration_fails_the_stage_instead_of_starting_another_ro
 
 #[test]
 fn autonomous_child_success_advances_to_the_next_stage() {
-    // Every stage handler but `development` ended the success branch with an extra
+    // Every stage handler ended its success branch with an extra
     // `if <failure results> {} else { outcome = 'failed' }`, so a child that completed with
     // `completed`/`approved`/`released` was rewritten to `outcome = 'failed'` right after
     // `outcome = 'approved'` and the lifecycle stopped in its first stage. The success branch
     // is the one that has to win, and only a result the stage does not recognise (an
-    // `abandoned` one, say) may fall through to `failed`. `development` had no such rewrite;
-    // the abandoned-iteration test above covers it. The table holds the stages whose child
-    // succeeds with `completed`/`approved`; `release` is not in it because its child
+    // `abandoned` one, say) may fall through to `failed`. `development` carried a variant of
+    // the same bug: it ended with `else if <failure results> {} else { next = true }`, so an
+    // `abandoned` round fell through to `next` and started another iteration instead of
+    // failing the stage. It now runs the same single judgement as the other stages (`next`
+    // and its self-transition are gone), which makes the success path in this table and the
+    // abandoned-iteration test above cover it between them. The table holds the stages whose
+    // child succeeds with `completed`/`approved`; `release` is not in it because its child
     // (`release`) succeeds with `released` and has its own test below, and `running` is the
     // last stage, so it has no successor (`next_stage` would panic on it).
     for (stage, child_workflow) in [
