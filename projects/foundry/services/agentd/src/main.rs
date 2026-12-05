@@ -1729,9 +1729,10 @@ mod tests {
         "style_inspection",
     ];
 
-    /// Exact tool names without an underscore, which the shape rule below could
-    /// not recognise on its own. A new single-word tool has to be added here.
-    const TOOL_NAMES: &[&str] = &["project", "code", "shell"];
+    /// Single-word tool names that the shape rule below could not recognise on
+    /// its own. It is an exception list, not the registry: a new single-word
+    /// tool has to be added here, and a multi-word one needs no entry.
+    const SINGLE_WORD_TOOL_NAMES: &[&str] = &["project", "code", "shell"];
 
     fn markdown_files(dir: &Path, files: &mut Vec<PathBuf>) {
         for entry in
@@ -1748,19 +1749,20 @@ mod tests {
 
     /// Whether an inline span could be a tool name: a lowercase ASCII
     /// identifier that contains an underscore, or a single-word name from
-    /// `TOOL_NAMES` (`project`/`code`/`shell`). The rule is deliberately broad -
+    /// `SINGLE_WORD_TOOL_NAMES` (`project`/`code`/`shell`). The rule is deliberately broad -
     /// `tasks_list`, `tasks_ready_list`, `read_file`, `write_file`,
     /// `edit_file`, `service_start` and `desktop_screenshot` all match it -
     /// because a referenced tool name the scan ignores is the failure the
     /// registry test exists to catch: `read_file` used to pass only because the
     /// scan filtered on prefixes. Non-tools that match it are listed in
-    /// `NOT_TOOLS`; a new single-word tool name has to be added to `TOOL_NAMES`.
+    /// `NOT_TOOLS`; a new single-word tool name has to be added to
+    /// `SINGLE_WORD_TOOL_NAMES`.
     fn has_tool_name_shape(name: &str) -> bool {
         let identifier = name.starts_with(|c: char| c.is_ascii_lowercase())
             && name
                 .chars()
                 .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_');
-        identifier && (name.contains('_') || TOOL_NAMES.contains(&name))
+        identifier && (name.contains('_') || SINGLE_WORD_TOOL_NAMES.contains(&name))
     }
 
     /// The tool a `code` span names, if it names one.
@@ -2066,8 +2068,9 @@ mod tests {
                 assert_eq!(
                     registered.contains(name),
                     has_shell,
-                    "{}: {name} registered but the graph declares capsule shell = {has_shell}",
-                    graph.display()
+                    "{}: registry has {name} = {}, graph declares capsule shell = {has_shell}",
+                    graph.display(),
+                    registered.contains(name)
                 );
             }
             for name in [
@@ -2079,8 +2082,9 @@ mod tests {
                 assert_eq!(
                     registered.contains(name),
                     has_shell || has_service,
-                    "{}: {name} registered but the graph declares capsule shell = {has_shell},                      capsule service = {has_service}",
-                    graph.display()
+                    "{}: registry has {name} = {}, graph declares capsule shell = {has_shell}, capsule service = {has_service}",
+                    graph.display(),
+                    registered.contains(name)
                 );
             }
         }

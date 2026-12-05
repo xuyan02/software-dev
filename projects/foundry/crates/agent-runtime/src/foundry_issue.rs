@@ -344,67 +344,49 @@ impl Tool for IssueTriageBatchTool {
     }
 }
 
-/// Declares the "list the Issues waiting in the development pool" tool.
+/// The "list the Issues waiting in the development pool" tool.
 ///
-/// A pool batch tool has an empty input schema and answers with the Issues the server still
-/// reports as waiting in that pool. It exists because the development iteration's planner
-/// prompt names it as its first call, and it is the only pool tool any shipped instruction
-/// names: no graph under `agents/`, no `skills/*.md` and no `agents/prompts/*.md` mentions
-/// `requirements_pool_batch`, `architecture_design_pool_batch` or the five other pool tools.
-///
-/// Those pools are still Issue states, and the iteration workflows that would run them are
-/// still in the catalog (`DISABLED_WORKFLOWS` does not list
-/// `requirements_iteration`/`architecture_design_iteration`/...), but none of their roles has
-/// a graph: `graph_file_for_role` resolves `agents/<workflow>/<role>.graph` and `agents/` only
-/// holds `code_develop`, `code_review_l*_full`, `development_iteration` and `triage`. A pool
-/// tool no runnable role can call is not a capability, so only the development pool is kept.
-macro_rules! pool_batch_tool {
-    ($tool:ident, $name:literal, $pool:literal, $description:literal) => {
-        pub struct $tool {
-            client: Arc<FoundryClient>,
-        }
-
-        impl $tool {
-            pub fn new(client: Arc<FoundryClient>) -> Self {
-                Self { client }
-            }
-        }
-
-        #[async_trait]
-        impl Tool for $tool {
-            fn definition(&self) -> ToolSpec {
-                ToolSpec {
-                    name: $name.to_string(),
-                    description: $description.to_string(),
-                    input_schema: json!({ "type": "object", "properties": {} }),
-                }
-            }
-
-            async fn call(
-                &self,
-                _arguments: Value,
-                _context: &ToolContext,
-            ) -> Result<ToolOutput, ToolError> {
-                pooled_issues(&self.client, $pool).await
-            }
-        }
-    };
+/// It has an empty input schema and answers with the Issues the server still reports as
+/// waiting in that pool. It exists because the development iteration's planner prompt names
+/// it as its first call, and it is the only pool tool any shipped instruction names.
+pub struct DevelopmentPoolBatchTool {
+    client: Arc<FoundryClient>,
 }
 
-pool_batch_tool!(
-    DevelopmentPoolBatchTool,
-    "development_pool_batch",
-    "development",
-    "Return every Issue waiting in the development pool. \
-     Call this once when planning a development iteration."
-);
+impl DevelopmentPoolBatchTool {
+    pub fn new(client: Arc<FoundryClient>) -> Self {
+        Self { client }
+    }
+}
+
+#[async_trait]
+impl Tool for DevelopmentPoolBatchTool {
+    fn definition(&self) -> ToolSpec {
+        ToolSpec {
+            name: "development_pool_batch".to_string(),
+            description: "Return every Issue waiting in the development pool. \
+                 Call this once when planning a development iteration."
+                .to_string(),
+            input_schema: json!({ "type": "object", "properties": {} }),
+        }
+    }
+
+    async fn call(
+        &self,
+        _arguments: Value,
+        _context: &ToolContext,
+    ) -> Result<ToolOutput, ToolError> {
+        pooled_issues(&self.client, "development").await
+    }
+}
 
 /// Answers one pool tool: the Issues in `pool` that are still waiting to be picked up.
 ///
 /// The pool filter is the server's query (`FoundryClient::list_pooled_issues`), so one call
 /// costs one bounded request instead of downloading the project's whole Issue list and
-/// filtering it here. The development iteration's planner is the only prompt that names a
-/// pool tool, so `development_pool_batch` is the only one declared.
+/// filtering it here. Only the development pool has a tool: its iteration's planner is the
+/// only shipped instruction that names one, and no other pool's roles have a graph under
+/// `agents/`, so their pool tools were deleted rather than left unreachable.
 async fn pooled_issues(client: &FoundryClient, pool: &str) -> Result<ToolOutput, ToolError> {
     let issues = client
         .list_pooled_issues(pool)

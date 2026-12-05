@@ -26,11 +26,12 @@ pub struct AgentDefinition {
     /// Tool names recorded with the definition. The runtime ignores the list.
     ///
     /// The agent runtime does not filter on this list yet: `agentd::build_tools`
-    /// registers every implemented tool (the shell-backed ones only when the
-    /// role's graph declares the shell capsule), and the role's prompt is what
-    /// keeps an agent to the tools it needs. The field is recorded so a filter
-    /// can be added without a migration, but until then it must not be read as
-    /// a permission boundary.
+    /// registers every tool a shipped instruction names, plus the capsule-backed
+    /// ones when the role's graph declares the capsule (`shell`/`read_image`
+    /// follow `capsule shell`; the `service_*` tools follow `capsule shell` or
+    /// `capsule service`), and the role's prompt is what keeps an agent to the
+    /// tools it needs. The field is recorded so a filter can be added without a
+    /// migration, but until then it must not be read as a permission boundary.
     pub tools: Vec<String>,
     /// Recorded with the definition; the runtime does not read it.
     ///
