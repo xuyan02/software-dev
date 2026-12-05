@@ -1,9 +1,10 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use super::ast::{ENDED_STAGE, EventKind, RESULT_VARIABLE, WorkflowBody};
 use crate::script::{
-    EventAccess, EventData, RuntimeContext, ScriptIssue, VariableValue, compile_action,
-    compile_condition, eval_condition, run_action,
+    CompiledAction, CompiledExpression, EventAccess, EventData, RuntimeContext, ScriptIssue,
+    VariableValue, compile_action, compile_condition, eval_condition, run_action,
 };
 use crate::{
     TaskError, TaskEvent, TaskResult, TaskState, TaskWorkflow, WorkflowContext, WorkflowStage,
@@ -13,22 +14,113 @@ use crate::{
 ///
 /// The interpreter is trusted code: a definition can only produce the effects
 /// exposed by [`WorkflowContext`], never arbitrary I/O or state mutation.
+///
+/// The scripts are compiled once, when the workflow is built: a published version is
+/// immutable and one `DefinitionWorkflow` serves every event of every task pinned to it
+/// (the catalog keeps it for the version's lifetime), so compiling in
+/// [`Self::new`] costs one compilation per script instead of one per event.
 #[derive(Debug, Clone)]
 pub struct DefinitionWorkflow {
     id: String,
     body: WorkflowBody,
+    scripts: Arc<CompiledBody>,
 }
 
 impl DefinitionWorkflow {
     pub fn new(id: impl Into<String>, body: WorkflowBody) -> Self {
+        let scripts = Arc::new(CompiledBody::new(&body));
         Self {
             id: id.into(),
             body,
+            scripts,
         }
     }
 
     pub fn body_ref(&self) -> &WorkflowBody {
         &self.body
+    }
+}
+
+/// Every script of a body, compiled against the stage it runs in.
+///
+/// The three groups are parallel to the AST's own lists (`WorkflowStage::events`,
+/// `operations`, `transitions`), so a slot is identified by the position the definition
+/// already gives it and a new script cannot be added without a slot.
+#[derive(Debug, Clone)]
+struct CompiledBody {
+    stages: BTreeMap<String, CompiledStage>,
+}
+
+#[derive(Debug, Clone)]
+struct CompiledStage {
+    events: Vec<Result<CompiledAction, Vec<ScriptIssue>>>,
+    operations: Vec<Result<CompiledAction, Vec<ScriptIssue>>>,
+    transitions: Vec<CompiledTransition>,
+}
+
+#[derive(Debug, Clone)]
+struct CompiledTransition {
+    on: Result<CompiledExpression, Vec<ScriptIssue>>,
+    action: Option<Result<CompiledAction, Vec<ScriptIssue>>>,
+}
+
+impl CompiledBody {
+    fn new(body: &WorkflowBody) -> Self {
+        let known = references_are_not_checked;
+        let mut stages = BTreeMap::new();
+        for stage in &body.stages {
+            let scope = body.script_scope(stage);
+            let events = stage
+                .events
+                .iter()
+                .map(|event| {
+                    let scope = scope.scope(&known, EventAccess::Event(event.event.field_set()));
+                    compile_action(&event.action, &scope)
+                })
+                .collect();
+            let operations = stage
+                .operations
+                .iter()
+                .map(|operation| {
+                    let scope = scope.scope(&known, EventAccess::Operation);
+                    compile_action(&operation.action, &scope)
+                })
+                .collect();
+            let transitions = stage
+                .transitions
+                .iter()
+                .map(|transition| {
+                    let on = {
+                        let scope = scope.scope(&known, EventAccess::Condition);
+                        compile_condition(&transition.on, &scope)
+                    };
+                    // A transition may hand over to an action; an empty one is not a script
+                    // and must not be compiled as a syntax error.
+                    let action = (!transition.action.trim().is_empty()).then(|| {
+                        let scope = scope.scope(&known, EventAccess::Condition);
+                        compile_action(&transition.action, &scope)
+                    });
+                    CompiledTransition { on, action }
+                })
+                .collect();
+            stages.insert(
+                stage.name.clone(),
+                CompiledStage {
+                    events,
+                    operations,
+                    transitions,
+                },
+            );
+        }
+        Self { stages }
+    }
+
+    /// The compiled slots of `stage`. `CompiledBody::new` builds one entry per declared
+    /// stage, so a stage reached through the body always has one.
+    fn stage(&self, stage: &WorkflowStage) -> Result<&CompiledStage, TaskError> {
+        self.stages
+            .get(&stage.name)
+            .ok_or_else(|| TaskError::UnknownStage(stage.name.clone()))
     }
 }
 
@@ -58,19 +150,12 @@ impl TaskWorkflow for DefinitionWorkflow {
                 let Some(stage) = self.stage(initial) else {
                     return Err(TaskError::UnknownStage(initial.to_string()));
                 };
-                if let Some(action) = event_action(stage, EventKind::TaskCreated) {
-                    run_script(
-                        ctx,
-                        &self.body,
-                        stage,
-                        action,
-                        EventAccess::Event(EventKind::TaskCreated.field_set()),
-                        None,
-                        reborrow(&mut conn),
-                    )
-                    .await?;
+                if let Some(action) = compiled_event(&self.scripts, stage, EventKind::TaskCreated)?
+                {
+                    run_script(ctx, &self.body, stage, action, None, reborrow(&mut conn)).await?;
                 }
-                evaluate_transitions(ctx, &self.body, stage, reborrow(&mut conn)).await?;
+                evaluate_transitions(ctx, &self.body, &self.scripts, stage, reborrow(&mut conn))
+                    .await?;
             }
             TaskEvent::Operation {
                 operation,
@@ -88,19 +173,20 @@ impl TaskWorkflow for DefinitionWorkflow {
                 let spec = stage
                     .operations
                     .iter()
-                    .find(|spec| spec.name == operation.as_str())
+                    .position(|spec| spec.name == operation.as_str())
                     .ok_or_else(|| TaskError::InvalidOperation(operation.to_string()))?;
+                let action = compiled(&self.scripts.stage(stage)?.operations[spec])?;
                 run_script(
                     ctx,
                     &self.body,
                     stage,
-                    &spec.action,
-                    EventAccess::Operation,
+                    action,
                     Some(EventData::Operation { actor: actor_id }),
                     reborrow(&mut conn),
                 )
                 .await?;
-                evaluate_transitions(ctx, &self.body, stage, reborrow(&mut conn)).await?;
+                evaluate_transitions(ctx, &self.body, &self.scripts, stage, reborrow(&mut conn))
+                    .await?;
             }
             TaskEvent::ActorBound { .. } => {
                 ctx.refresh_active_actors()?;
@@ -169,7 +255,8 @@ impl TaskWorkflow for DefinitionWorkflow {
                 let Some(stage) = self.stage(name.as_str()) else {
                     return Ok(());
                 };
-                evaluate_transitions(ctx, &self.body, stage, reborrow(&mut conn)).await?;
+                evaluate_transitions(ctx, &self.body, &self.scripts, stage, reborrow(&mut conn))
+                    .await?;
             }
         }
         Ok(())
@@ -190,20 +277,11 @@ impl DefinitionWorkflow {
         let Some(stage) = self.stage(name.as_str()) else {
             return Ok(());
         };
-        let Some(action) = event_action(stage, kind) else {
+        let Some(action) = compiled_event(&self.scripts, stage, kind)? else {
             return Ok(());
         };
-        run_script(
-            ctx,
-            &self.body,
-            stage,
-            action,
-            EventAccess::Event(kind.field_set()),
-            event,
-            reborrow(&mut conn),
-        )
-        .await?;
-        evaluate_transitions(ctx, &self.body, stage, reborrow(&mut conn)).await
+        run_script(ctx, &self.body, stage, action, event, reborrow(&mut conn)).await?;
+        evaluate_transitions(ctx, &self.body, &self.scripts, stage, reborrow(&mut conn)).await
     }
 }
 
@@ -214,12 +292,22 @@ fn reborrow<'a>(
     conn.as_mut().map(|conn| &mut **conn)
 }
 
-fn event_action(stage: &WorkflowStage, kind: EventKind) -> Option<&str> {
-    stage
-        .events
-        .iter()
-        .find(|event| event.event == kind)
-        .map(|event| event.action.as_str())
+/// The compiled action of `stage`'s handler for `kind`, when the stage declares one.
+fn compiled_event<'a>(
+    scripts: &'a CompiledBody,
+    stage: &WorkflowStage,
+    kind: EventKind,
+) -> Result<Option<&'a CompiledAction>, TaskError> {
+    let Some(index) = stage.events.iter().position(|event| event.event == kind) else {
+        return Ok(None);
+    };
+    compiled(&scripts.stage(stage)?.events[index]).map(Some)
+}
+
+/// A script slot's compiled form, or the compile errors the definition carries.
+fn compiled<T>(slot: &Result<T, Vec<ScriptIssue>>) -> Result<&T, TaskError> {
+    slot.as_ref()
+        .map_err(|issues| compile_error(issues.clone()))
 }
 
 fn merged_values(ctx: &WorkflowContext<'_>) -> BTreeMap<String, VariableValue> {
@@ -233,24 +321,29 @@ fn merged_values(ctx: &WorkflowContext<'_>) -> BTreeMap<String, VariableValue> {
 /// Write script results back to the scope each variable belongs to. Writes to
 /// stage variables survive until the task leaves the stage; writes to task
 /// variables survive stage changes.
+///
+/// Only the names the script actually writes are copied back (`CompiledAction::writes` is the
+/// set the checker produced), so running a script costs its own writes rather than one clone of
+/// every task and stage variable in the definition.
 fn store_values(
     ctx: &mut WorkflowContext<'_>,
     body: &WorkflowBody,
     stage: &WorkflowStage,
     values: &BTreeMap<String, VariableValue>,
+    writes: &BTreeSet<String>,
 ) {
-    let mut task_values = ctx.task_variables().clone();
-    let mut stage_values = ctx.stage_variables().clone();
-    for (name, value) in values {
+    for name in writes {
+        let Some(value) = values.get(name) else {
+            continue;
+        };
         if name == RESULT_VARIABLE || body.vars.contains_key(name) {
-            task_values.insert(name.clone(), value.clone());
+            ctx.task_variables_mut().insert(name.clone(), value.clone());
         }
         if stage.vars.contains_key(name) {
-            stage_values.insert(name.clone(), value.clone());
+            ctx.stage_variables_mut()
+                .insert(name.clone(), value.clone());
         }
     }
-    *ctx.task_variables_mut() = task_values;
-    *ctx.stage_variables_mut() = stage_values;
 }
 
 /// The runtime does not resolve workflow references.
@@ -269,18 +362,10 @@ async fn run_script(
     ctx: &mut WorkflowContext<'_>,
     body: &WorkflowBody,
     stage: &WorkflowStage,
-    source: &str,
-    access: EventAccess,
+    compiled: &CompiledAction,
     event: Option<EventData<'_>>,
     mut conn: Option<&mut sqlx::PgConnection>,
 ) -> Result<(), TaskError> {
-    let known = references_are_not_checked;
-    let script_names = body.script_scope(stage);
-    let compiled = {
-        let scope = script_names.scope(&known, access);
-        compile_action(source, &scope).map_err(compile_error)?
-    };
-
     let mut values = merged_values(ctx);
     // The children this mutation already created. The action appends the ones its
     // `create_issue(task_workflow = ...)` statements create as they run, so the counts and titles
@@ -298,9 +383,9 @@ async fn run_script(
             conn: reborrow(&mut conn),
             event,
         };
-        run_action(&compiled, &mut values, &mut context).await
+        run_action(compiled, &mut values, &mut context).await
     };
-    store_values(ctx, body, stage, &values);
+    store_values(ctx, body, stage, &values, &compiled.writes);
     let issues = result.map_err(|error| TaskError::Workflow(error.to_string()))?;
     for issue in issues {
         ctx.create_issue(issue)?;
@@ -311,21 +396,18 @@ async fn run_script(
 async fn evaluate_transitions(
     ctx: &mut WorkflowContext<'_>,
     body: &WorkflowBody,
+    scripts: &CompiledBody,
     stage: &WorkflowStage,
     mut conn: Option<&mut sqlx::PgConnection>,
 ) -> Result<(), TaskError> {
-    let known = references_are_not_checked;
-    let script_names = body.script_scope(stage);
+    let compiled_stage = scripts.stage(stage)?;
     let values = merged_values(ctx);
     let mut matched: Option<usize> = None;
     // A condition creates no children, but it counts the same list an action sees - the mutation's
     // created children - so it is seeded the same way (`run_script`).
     let mut created_children = ctx.created_children().to_vec();
-    for (index, transition) in stage.transitions.iter().enumerate() {
-        let compiled = {
-            let scope = script_names.scope(&known, EventAccess::Condition);
-            compile_condition(&transition.on, &scope).map_err(compile_error)?
-        };
+    for index in 0..stage.transitions.len() {
+        let condition = compiled(&compiled_stage.transitions[index].on)?;
         let active = |role: &str| ctx.active_actors(role);
         let mut context = RuntimeContext {
             task_id: ctx.task().id,
@@ -337,7 +419,7 @@ async fn evaluate_transitions(
             conn: reborrow(&mut conn),
             event: None,
         };
-        let is_match = eval_condition(&compiled, &values, &mut context)
+        let is_match = eval_condition(condition, &values, &mut context)
             .await
             .map_err(|error| TaskError::Workflow(error.to_string()))?;
         if is_match {
@@ -350,17 +432,9 @@ async fn evaluate_transitions(
         return Ok(());
     };
     let transition = &stage.transitions[index];
-    if !transition.action.trim().is_empty() {
-        run_script(
-            ctx,
-            body,
-            stage,
-            &transition.action,
-            EventAccess::Condition,
-            None,
-            reborrow(&mut conn),
-        )
-        .await?;
+    if let Some(action) = &compiled_stage.transitions[index].action {
+        let action = compiled(action)?;
+        run_script(ctx, body, stage, action, None, reborrow(&mut conn)).await?;
     }
     if transition.to == ENDED_STAGE {
         let result = match ctx.task_variables().get(RESULT_VARIABLE) {
@@ -382,4 +456,122 @@ fn compile_error(issues: Vec<ScriptIssue>) -> TaskError {
             .collect::<Vec<_>>()
             .join("; "),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn body(json: &str) -> WorkflowBody {
+        serde_json::from_str(json).unwrap()
+    }
+
+    /// Every script the definition declares has a compiled slot next to the AST entry that
+    /// names it. Pinned here because the interpreter now runs the compiled form: a script
+    /// that has no slot would be silently skipped at runtime.
+    #[test]
+    fn every_script_of_a_stage_is_compiled_into_its_slot() {
+        let workflow = DefinitionWorkflow::new(
+            "compiled",
+            body(
+                r#"{
+                    "schema_version": 1,
+                    "roles": [{"name": "worker", "kind": "agent", "assignment": "custom"}],
+                    "initial_stage": "work",
+                    "stages": [{
+                        "name": "work",
+                        "active_roles": ["worker"],
+                        "events": [{"event": "child.created", "action": "result = 'child'"}],
+                        "operations": [{
+                            "name": "go",
+                            "display_name": "Go",
+                            "description": "Start working.",
+                            "roles": ["worker"],
+                            "action": "result = 'go'"
+                        }],
+                        "transitions": [{
+                            "on": "result == 'go'",
+                            "to": "ended",
+                            "action": "result = 'done'"
+                        }]
+                    }]
+                }"#,
+            ),
+        );
+        let stage = workflow.body.stage("work").unwrap();
+        let slots = workflow.scripts.stage(stage).unwrap();
+        assert_eq!(slots.events.len(), stage.events.len());
+        assert_eq!(slots.operations.len(), stage.operations.len());
+        assert_eq!(slots.transitions.len(), stage.transitions.len());
+        assert!(slots.events[0].is_ok());
+        assert!(slots.operations[0].is_ok());
+        assert!(slots.transitions[0].on.is_ok());
+        assert!(
+            slots.transitions[0]
+                .action
+                .as_ref()
+                .is_some_and(|action| action.is_ok())
+        );
+    }
+
+    /// A slot that does not compile keeps its errors until the script runs, which is where the
+    /// definition used to be compiled. The lookup must hand back the same failure.
+    #[test]
+    fn a_script_that_does_not_compile_is_reported_when_it_runs() {
+        let workflow = DefinitionWorkflow::new(
+            "broken",
+            body(
+                r#"{
+                    "schema_version": 1,
+                    "roles": [{"name": "worker", "kind": "agent", "assignment": "custom"}],
+                    "initial_stage": "work",
+                    "stages": [{
+                        "name": "work",
+                        "active_roles": ["worker"],
+                        "operations": [{
+                            "name": "go",
+                            "display_name": "Go",
+                            "description": "Start working.",
+                            "roles": ["worker"],
+                            "action": "result ="
+                        }],
+                        "transitions": []
+                    }]
+                }"#,
+            ),
+        );
+        let stage = workflow.body.stage("work").unwrap();
+        let slots = workflow.scripts.stage(stage).unwrap();
+        let error = compiled(&slots.operations[0]).err().unwrap();
+        assert!(
+            matches!(&error, TaskError::Workflow(message) if message.starts_with("script_syntax_error")),
+            "{error:?}"
+        );
+    }
+
+    /// An empty transition action is not a script: it must not become a syntax error now that
+    /// compilation happens once, up front.
+    #[test]
+    fn an_empty_transition_action_is_not_compiled() {
+        let workflow = DefinitionWorkflow::new(
+            "empty-action",
+            body(
+                r#"{
+                    "schema_version": 1,
+                    "roles": [{"name": "worker", "kind": "agent", "assignment": "custom"}],
+                    "initial_stage": "work",
+                    "stages": [{
+                        "name": "work",
+                        "active_roles": ["worker"],
+                        "operations": [],
+                        "transitions": [{"on": "true", "to": "ended", "action": ""}]
+                    }]
+                }"#,
+            ),
+        );
+        let stage = workflow.body.stage("work").unwrap();
+        let slots = workflow.scripts.stage(stage).unwrap();
+        assert!(slots.transitions[0].action.is_none());
+        assert!(slots.transitions[0].on.is_ok());
+    }
 }
