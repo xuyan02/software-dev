@@ -252,9 +252,9 @@ impl InMemoryStore {
         // The reply rows are copied out under one read guard, and their authors are resolved
         // after it is dropped: the author lookup takes `accounts`, and holding
         // `code_comment_replies` while taking it would be the reverse of the order
-        // `insert_reply` takes the same two locks in, which is how two concurrent writers
-        // deadlock. `accounts` first, then `code_comments`, then `code_comment_replies` is the
-        // order the comment writers use.
+        // `insert_reply` takes the same two locks in, which is how a reply write and a
+        // thread read deadlock. `accounts` first, then `code_comments`, then
+        // `code_comment_replies` is the order `insert_comment` / `insert_reply` take them in.
         let mut stored: Vec<CodeCommentReplyDAO> = self
             .code_comment_replies
             .read()
@@ -619,8 +619,8 @@ mod tests {
     /// `code_comment_replies`; `thread_view` used to hold `code_comment_replies` while it
     /// took `accounts` for each reply author - the reverse of the order, so a reply being
     /// written and a thread being read at the same time could each wait for the lock the
-    /// other held and never finish. The two writes never meet in a single-threaded test, so
-    /// this one runs them on four threads and fails if they do not all finish.
+    /// other held and never finish. The write and the read never meet in a single-threaded
+    /// test, so this one runs them on four threads and fails if they do not all finish.
     #[test]
     fn concurrent_reply_writes_and_thread_reads_do_not_deadlock() {
         let runtime = tokio::runtime::Builder::new_current_thread()
