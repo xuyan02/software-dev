@@ -25,8 +25,8 @@ cargo test --workspace
 # a member the file never mentions, so the coverage of the layer lists is
 # checked separately. The manifest shapes that check reads (target-specific
 # tables, table-form dependencies) are pinned by its self-test first, so a
-# parse hole fails here instead of leaving the lists green; the self-test needs
-# `bash`, `awk` and the usual coreutils (`mktemp`/`cp`/`mkdir`/`cat`/`rm`).
+# parse hole fails here instead of leaving the lists green; the self-test's
+# header lists what it and the check it runs need.
 scripts/check-deny-coverage-selftest.sh
 scripts/check-deny-coverage.sh
 cargo deny check

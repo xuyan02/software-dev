@@ -16,8 +16,11 @@
 # member's absence from a list a decision rather than a hole.
 #
 # The fixture is a temporary directory with hand-written manifests: no dependency is resolved,
-# no lock file is read, and no tool beyond `bash` and the usual coreutils (`mktemp`, `cp`,
-# `mkdir`, `cat`, `rm`) runs. It is removed on exit.
+# no lock file is read. This script itself runs only `bash` and the usual coreutils (`mktemp`,
+# `cp`, `mkdir`, `cat`, `rm`), and the check it calls adds `awk` - so running the pair needs
+# `bash`, `awk` and those coreutils. This header is the one place that lists the requirement;
+# `scripts/check-all.sh` points here instead of repeating a list that can drift. The fixture is
+# removed on exit.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -171,8 +174,7 @@ write_deny_toml() {
     echo "crates = ["
     for layer in "${order[@]}"; do
       echo "  { name = \"$layer\", deny = ["
-      # Unquoted on purpose: the value is a space-separated list of member names.
-      # shellcheck disable=SC2086
+      # Unquoted on purpose (see `deny_of`): the value is a space-separated list of names.
       for entry in ${deny_of[$layer]}; do
         echo "      { name = \"$entry\" },"
       done
@@ -199,39 +201,34 @@ expect() {
   echo "ok: $label"
 }
 
-# One case: a fresh copy of the fixture, the default deny lists of the chain with `layer`'s
-# list also naming `denied` (when given), then one run of the check expected to exit `want_rc`
-# and to print `want_text` when it is not empty.
-case_run() {
-  local label="$1" layer="$2" denied="$3" want_rc="$4" want_text="$5"
-  local dir out rc=0
+# One case: a fresh copy of the fixture with the chain's default deny lists, then one run of the
+# check expected to exit `want_rc` and to print `want_text` when it is not empty. `mode` says how
+# `layer`'s list is changed first: `deny` adds `entry` to it (the edge must then be reported as
+# `layer ... denies ...`), `omit` drops `entry` from it (the member must then be reported as
+# `layer ... has no entry for workspace member ...`). An empty `layer` leaves the lists untouched.
+run_case() {
+  local mode="$1" label="$2" layer="$3" entry="$4" want_rc="$5" want_text="$6"
+  local dir out rc=0 e kept=""
   dir="$tmp/$label"
   cp -R "$tmp/base" "$dir"
   reset_deny
   if [[ -n "$layer" ]]; then
-    deny_of["$layer"]+="$denied "
+    case "$mode" in
+      deny) deny_of["$layer"]+="$entry " ;;
+      omit)
+        # Unquoted on purpose (see `deny_of`): the value is a space-separated list of names.
+        for e in ${deny_of[$layer]}; do
+          [[ "$e" == "$entry" ]] && continue
+          kept+="$e "
+        done
+        deny_of["$layer"]="$kept"
+        ;;
+      *)
+        echo "FAIL: $label: unknown mode: $mode" >&2
+        return 1
+        ;;
+    esac
   fi
-  write_deny_toml "$dir/deny.toml"
-  out="$("$CHECK" "$dir" 2>&1)" || rc=$?
-  expect "$label" "$out" "$rc" "$want_rc" "$want_text"
-}
-
-# The other half of the rule: a layer must also *name* every member it cannot reach. Here one
-# entry is removed from `layer`'s list of the default chain, so the check has to report the
-# member it says nothing about - the behaviour that stops an unnamed member from being a hole.
-case_run_missing() {
-  local label="$1" layer="$2" dropped="$3" want_rc="$4" want_text="$5"
-  local dir out rc=0 entry kept=""
-  dir="$tmp/$label"
-  cp -R "$tmp/base" "$dir"
-  reset_deny
-  # Unquoted on purpose: the value is a space-separated list of member names.
-  # shellcheck disable=SC2086
-  for entry in ${deny_of[$layer]}; do
-    [[ "$entry" == "$dropped" ]] && continue
-    kept+="$entry "
-  done
-  deny_of["$layer"]="$kept"
   write_deny_toml "$dir/deny.toml"
   out="$("$CHECK" "$dir" 2>&1)" || rc=$?
   expect "$label" "$out" "$rc" "$want_rc" "$want_text"
@@ -240,25 +237,25 @@ case_run_missing() {
 fixture "$tmp/base"
 status=0
 
-case_run covered "" "" 0 \
+run_case deny covered "" "" 0 \
   "every layer names every workspace member it cannot see" || status=1
-case_run ws-denies-ren ws ren 1 \
+run_case deny ws-denies-ren ws ren 1 \
   "layer ws denies ren, which it depends on" || status=1
-case_run ren-denies-tab ren tab 1 \
+run_case deny ren-denies-tab ren tab 1 \
   "layer ren denies tab, which it depends on" || status=1
-case_run tab-denies-plain tab plain 1 \
+run_case deny tab-denies-plain tab plain 1 \
   "layer tab denies plain, which it depends on" || status=1
-case_run plain-denies-target plain target 1 \
+run_case deny plain-denies-target plain target 1 \
   "layer plain denies target, which it depends on" || status=1
-case_run target-denies-triple target triple 1 \
+run_case deny target-denies-triple target triple 1 \
   "layer target denies triple, which it depends on" || status=1
-case_run triple-denies-table triple table 1 \
+run_case deny triple-denies-table triple table 1 \
   "layer triple denies table, which it depends on" || status=1
-case_run table-denies-builddep table builddep 1 \
+run_case deny table-denies-builddep table builddep 1 \
   "layer table denies builddep, which it depends on" || status=1
-case_run builddep-denies-build builddep build 1 \
+run_case deny builddep-denies-build builddep build 1 \
   "layer builddep denies build, which it depends on" || status=1
-case_run_missing build-omits-ws build ws 1 \
+run_case omit build-omits-ws build ws 1 \
   "layer build has no entry for workspace member ws" || status=1
 
 if (( status != 0 )); then
