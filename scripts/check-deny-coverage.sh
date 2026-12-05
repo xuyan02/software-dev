@@ -201,10 +201,10 @@ dep_reader_awk="$(cat <<'AWK'
     }
     # A table-form dependency name is held in `pending` - and the `pending_inherit` flag with
     # it - instead of printed as soon as the header is read: the header comes before the lines
-    # of the table itself, so a `package = "..."` line inside that table would arrive after the
-    # name was printed. Deferring the print to the end of the table (the next header, or END)
-    # is what lets that line replace the local alias with the real package; see the
-    # `pending != ""` rule below.
+    # of the table itself, so a `package = "..."` or a `workspace = true` line inside that
+    # table would arrive after the name was printed. Deferring the print to the end of the
+    # table (the next header, or END) is what lets such a line say where the edge goes; see
+    # the `pending != ""` rules below.
     function flush_pending() {
       if (pending == "") return
       if (mode == "renames") {
@@ -348,8 +348,9 @@ dep_reader_awk="$(cat <<'AWK'
         if (i == count) {
           in_deps = 1
         } else {
-          # Not printed here: the lines of the table follow, and a `package = ...` in them
-          # may still rename this alias, so the name is only flushed at the end of the table.
+          # Not printed here: the lines of the table follow, and a `package = ...` or a
+          # `workspace = true` in them still says where the edge goes, so the name is only
+          # flushed at the end of the table.
           pending = seg[i + 1]
           pending_alias = pending
           pending_in_workspace = in_workspace
