@@ -17,7 +17,7 @@ use foundry_domain::{
 use serde_json::{Value, json};
 use sqlx::postgres::PgPool;
 use sqlx::{Postgres, Transaction};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -91,6 +91,7 @@ impl TaskRepository for PostgresStore {
         events: &[DomainEvent],
     ) -> Result<(), RepoError> {
         let mut tx = self.pool.begin().await.map_err(backend)?;
+        check_task_references(&mut tx, task, dependencies).await?;
         insert_task(&mut tx, task).await?;
         for dependency in dependencies {
             insert_dependency(&mut tx, task.id, *dependency).await?;
@@ -1534,6 +1535,63 @@ pub(crate) async fn insert_task(
     .execute(&mut **tx)
     .await
     .map_err(map_write_error)?;
+    Ok(())
+}
+
+/// Answers the question the composite keys of 0086 ask, before the row is written.
+///
+/// `tasks.parent_id` and `task_dependencies.depends_on_task_id` are keyed to `(id,
+/// project_id)`, so one `foreign_key_violation` on those keys covers two answers the memory
+/// adapter tells apart: a task that is not there (`NotFound`) and one of another project
+/// (`Invalid`, `MemoryTasks::write_task`). Both columns are still covered by their older
+/// single-column key from 0006 as well, so a missing task violates two constraints and
+/// Postgres reports whichever trigger fires first - the constraint name alone cannot say
+/// which of the two answers applies. The rows are looked up here instead, in the order
+/// `write_task` checks them (parent, then dependencies), so every adapter answers the same
+/// write the same way and the keys only decide the race - a task deleted between this read
+/// and the insert.
+async fn check_task_references(
+    tx: &mut Transaction<'_, Postgres>,
+    task: &TaskDAO,
+    dependencies: &[Uuid],
+) -> Result<(), RepoError> {
+    let mut referenced: Vec<Uuid> = dependencies.to_vec();
+    referenced.extend(task.parent_id);
+    if referenced.is_empty() {
+        return Ok(());
+    }
+    referenced.sort_unstable();
+    referenced.dedup();
+    let rows: Vec<(Uuid, Uuid)> =
+        sqlx::query_as("select id, project_id from tasks where id = any($1)")
+            .bind(referenced.as_slice())
+            .fetch_all(&mut **tx)
+            .await
+            .map_err(backend)?;
+    let project_of: HashMap<Uuid, Uuid> = rows.into_iter().collect();
+
+    if let Some(parent_id) = task.parent_id {
+        match project_of.get(&parent_id) {
+            None => return Err(RepoError::NotFound),
+            Some(project_id) if *project_id != task.project_id => {
+                return Err(RepoError::Invalid(
+                    "the parent task belongs to another project".to_owned(),
+                ));
+            }
+            Some(_) => {}
+        }
+    }
+    for dependency in dependencies {
+        match project_of.get(dependency) {
+            None => return Err(RepoError::NotFound),
+            Some(project_id) if *project_id != task.project_id => {
+                return Err(RepoError::Invalid(
+                    "a dependency belongs to another project".to_owned(),
+                ));
+            }
+            Some(_) => {}
+        }
+    }
     Ok(())
 }
 

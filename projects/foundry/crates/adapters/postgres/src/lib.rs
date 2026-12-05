@@ -298,8 +298,23 @@ fn map_write_error(error: sqlx::Error) -> RepoError {
         // which re-checks the same rows - answered it as a missing row: a review comment
         // whose author or task is gone, a task under a deleted project, and every other
         // write that points at a row it does not own.
+        //
+        // 0086's `(id, project_id)` keys are the one exception: they are violated by a task
+        // of another project as well as by a missing one, and the memory adapter calls the
+        // first `Invalid` (`MemoryTasks::write_task`). `TaskRepository::insert` looks the
+        // parent and the dependencies up before it writes, so on that path only a task
+        // deleted between the read and the insert still lands here - the keys mean "not a
+        // task of this project", which is `Invalid`.
         if database.code().as_deref() == Some("23503") {
-            return RepoError::NotFound;
+            return match database.constraint() {
+                Some("tasks_parent_same_project") => {
+                    RepoError::Invalid("the parent task belongs to another project".to_owned())
+                }
+                Some("task_dependencies_dep_same_project") => {
+                    RepoError::Invalid("a dependency belongs to another project".to_owned())
+                }
+                _ => RepoError::NotFound,
+            };
         }
     }
     backend(error)

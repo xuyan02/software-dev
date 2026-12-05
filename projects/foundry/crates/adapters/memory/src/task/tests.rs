@@ -425,6 +425,38 @@ async fn a_task_cannot_hang_off_a_parent_in_another_project() {
     assert!(!store.tasks.read().unwrap().tasks.contains_key(&child.id));
 }
 
+/// The other half of the same 0086 key: a parent or a dependency that is not a task at all.
+///
+/// Postgres cannot tell the two apart from the constraint alone - the composite key is
+/// violated by a missing task as well as by one of another project, and the single-column key
+/// of 0006 fires for the missing case too - so `TaskRepository::insert` looks the rows up
+/// before it writes and answers this half `NotFound`, the same answer this store gives.
+#[tokio::test]
+async fn a_missing_parent_or_dependency_is_not_found() {
+    let (store, mine) = store_with_project().await;
+
+    let child = running_task(mine.id, Some(Uuid::now_v7()), "code_develop", "work");
+    let error = store
+        .insert_task(&child, &[], &[])
+        .expect_err("a parent that is not a task is not a parent");
+    assert!(matches!(error, RepoError::NotFound), "{error:?}");
+    assert!(!store.tasks.read().unwrap().tasks.contains_key(&child.id));
+
+    let dependent = running_task(mine.id, None, "code_develop", "work");
+    let error = store
+        .insert_task(&dependent, &[Uuid::now_v7()], &[])
+        .expect_err("a dependency that is not a task is not a dependency");
+    assert!(matches!(error, RepoError::NotFound), "{error:?}");
+    assert!(
+        !store
+            .tasks
+            .read()
+            .unwrap()
+            .tasks
+            .contains_key(&dependent.id)
+    );
+}
+
 /// A dependency cannot point at a task of another project - the same 0086 key, on the other
 /// column of the `task_dependencies` row.
 #[tokio::test]

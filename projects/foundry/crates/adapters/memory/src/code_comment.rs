@@ -193,6 +193,15 @@ impl CodeCommentRepository for InMemoryStore {
         actor_id: Uuid,
         at: OffsetDateTime,
     ) -> Result<(), RepoError> {
+        // `code_comments.resolved_by` and `closed_by` are `references accounts (id)` too
+        // (`0088_code_comments.sql`): Postgres refuses a state change whose actor is gone,
+        // and `map_write_error` answers that key with `NotFound`. The write path re-checks
+        // the same row, `accounts` first and then `code_comments`, the order `insert_comment`
+        // takes the two locks in.
+        let accounts = self.accounts.read().expect("lock poisoned");
+        if !accounts.contains_key(&actor_id) {
+            return Err(RepoError::NotFound);
+        }
         let mut comments = self.code_comments.write().expect("lock poisoned");
         let comment = comments.get_mut(&id).ok_or(RepoError::NotFound)?;
         comment.state = state;
@@ -452,6 +461,52 @@ mod tests {
 
         let result = CodeCommentRepository::insert_reply(&store, &reply).await;
         assert!(matches!(result, Err(RepoError::Duplicate(_))));
+    }
+
+    /// `code_comments.resolved_by` / `closed_by` are `references accounts (id)` as well
+    /// (`0088_code_comments.sql`): Postgres refuses a state change whose actor is gone and
+    /// `map_write_error` answers that key with `NotFound`. This store wrote the dangling id
+    /// and reported success - a comment that `list_threads` then resolved through an account
+    /// nobody could find again.
+    #[tokio::test]
+    async fn save_state_rejects_an_unknown_actor() {
+        let (store, project, task, author) = store_with_task().await;
+        let comment = draft_comment(&project, &task, &author);
+        CodeCommentRepository::insert_comment(&store, &comment)
+            .await
+            .unwrap();
+        let now = OffsetDateTime::now_utc();
+
+        let result = CodeCommentRepository::save_state(
+            &store,
+            comment.id,
+            CodeCommentState::Resolved,
+            Uuid::now_v7(),
+            now,
+        )
+        .await;
+        assert!(matches!(result, Err(RepoError::NotFound)));
+        let stored = CodeCommentRepository::get_comment(&store, comment.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.state, CodeCommentState::Open);
+        assert!(stored.resolved_by.is_none());
+
+        CodeCommentRepository::save_state(
+            &store,
+            comment.id,
+            CodeCommentState::Resolved,
+            author.id,
+            now,
+        )
+        .await
+        .unwrap();
+        let stored = CodeCommentRepository::get_comment(&store, comment.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.resolved_by, Some(author.id));
     }
 
     /// `insert_reply` now takes `accounts`, then `code_comments`, then

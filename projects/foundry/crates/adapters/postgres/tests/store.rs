@@ -894,6 +894,27 @@ async fn code_comment_writes_reject_missing_rows_and_duplicate_ids() {
         CodeCommentRepository::insert_reply(&store, &orphan).await,
         Err(RepoError::NotFound)
     ));
+
+    // `code_comments.resolved_by` / `closed_by` reference `accounts` as well, and the memory
+    // adapter's `save_state_rejects_an_unknown_actor` pins the same answer: a state change
+    // whose actor is gone is refused, and the comment keeps the state it had.
+    assert!(matches!(
+        CodeCommentRepository::save_state(
+            &store,
+            comment.id,
+            CodeCommentState::Resolved,
+            Uuid::now_v7(),
+            now
+        )
+        .await,
+        Err(RepoError::NotFound)
+    ));
+    let stored = CodeCommentRepository::get_comment(&store, comment.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.state, CodeCommentState::Open);
+    assert!(stored.resolved_by.is_none());
 }
 
 /// The memory adapter's `duplicate_issue_id_is_a_duplicate` and
@@ -1033,4 +1054,137 @@ async fn add_comment_rejects_a_duplicate_id() {
         .unwrap();
     assert_eq!(stored.len(), 1, "the refused write must not add a row");
     assert_eq!(stored[0].body, "first comment");
+}
+
+/// The memory adapter's `a_task_cannot_hang_off_a_parent_in_another_project`,
+/// `a_dependency_in_another_project_is_refused` and `a_missing_parent_or_dependency_is_not_found`:
+/// 0086 keys `tasks.parent_id` and `task_dependencies.depends_on_task_id` to `(id,
+/// project_id)`, and the two adapters have to answer the same write with the same error - a
+/// task of another project is `Invalid`, one that is not there `NotFound`.
+#[tokio::test]
+async fn task_parent_and_dependencies_are_checked_against_the_project() {
+    let Some(store) = test_store().await else {
+        eprintln!("TEST_DATABASE_URL is unset; skipping Postgres integration test");
+        return;
+    };
+
+    let owner = account("task-reference-owner");
+    AccountRepository::insert(&store, &owner, &[])
+        .await
+        .unwrap();
+    let mine = Project::new(
+        format!("Mine {}", suffix()),
+        None,
+        "git@example.com:test/mine.git",
+        owner.id,
+    )
+    .unwrap();
+    let theirs = Project::new(
+        format!("Theirs {}", suffix()),
+        None,
+        "git@example.com:test/theirs.git",
+        owner.id,
+    )
+    .unwrap();
+    ProjectRepository::insert(&store, &mine).await.unwrap();
+    ProjectRepository::insert(&store, &theirs).await.unwrap();
+
+    let foreign = TaskDAO::new(
+        theirs.id,
+        None,
+        WorkflowId::new("project"),
+        1,
+        "Their goal",
+        OffsetDateTime::now_utc(),
+    );
+    TaskRepository::insert(&store, &foreign, &[], &[])
+        .await
+        .unwrap();
+
+    let child = TaskDAO::new(
+        mine.id,
+        Some(foreign.id),
+        WorkflowId::new("project"),
+        1,
+        "Child of another project",
+        OffsetDateTime::now_utc(),
+    );
+    assert!(matches!(
+        TaskRepository::insert(&store, &child, &[], &[]).await,
+        Err(RepoError::Invalid(_))
+    ));
+
+    let dependent = TaskDAO::new(
+        mine.id,
+        None,
+        WorkflowId::new("project"),
+        1,
+        "Dependent on another project",
+        OffsetDateTime::now_utc(),
+    );
+    assert!(matches!(
+        TaskRepository::insert(&store, &dependent, &[foreign.id], &[]).await,
+        Err(RepoError::Invalid(_))
+    ));
+
+    let missing_parent = TaskDAO::new(
+        mine.id,
+        Some(Uuid::now_v7()),
+        WorkflowId::new("project"),
+        1,
+        "Child of no task",
+        OffsetDateTime::now_utc(),
+    );
+    assert!(matches!(
+        TaskRepository::insert(&store, &missing_parent, &[], &[]).await,
+        Err(RepoError::NotFound)
+    ));
+
+    let missing_dependency = TaskDAO::new(
+        mine.id,
+        None,
+        WorkflowId::new("project"),
+        1,
+        "Dependent on no task",
+        OffsetDateTime::now_utc(),
+    );
+    assert!(matches!(
+        TaskRepository::insert(&store, &missing_dependency, &[Uuid::now_v7()], &[]).await,
+        Err(RepoError::NotFound)
+    ));
+
+    // The same writes inside one project still go through.
+    let parent = TaskDAO::new(
+        mine.id,
+        None,
+        WorkflowId::new("project"),
+        1,
+        "Parent in the project",
+        OffsetDateTime::now_utc(),
+    );
+    TaskRepository::insert(&store, &parent, &[], &[])
+        .await
+        .unwrap();
+    let child = TaskDAO::new(
+        mine.id,
+        Some(parent.id),
+        WorkflowId::new("project"),
+        1,
+        "Child in the project",
+        OffsetDateTime::now_utc(),
+    );
+    TaskRepository::insert(&store, &child, &[], &[])
+        .await
+        .unwrap();
+    let dependent = TaskDAO::new(
+        mine.id,
+        None,
+        WorkflowId::new("project"),
+        1,
+        "Dependent in the project",
+        OffsetDateTime::now_utc(),
+    );
+    TaskRepository::insert(&store, &dependent, &[parent.id], &[])
+        .await
+        .unwrap();
 }
