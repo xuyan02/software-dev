@@ -5,15 +5,22 @@
 # authoritative declaration of the rule and of why it is separate from `deny.toml`; this
 # script keeps the declaration in step with the graph and decides nothing beyond that.
 #
-# "In step" is a two-way condition:
+# "In step" means:
 #
-#   1. every member is named by some layer, and every name is a member - a package no list
-#      mentions is a package no list makes a decision about;
-#   2. every layer names every member it cannot reach, and no member it can reach - a listed
-#      member that became reachable is a change of direction, not a stale line;
+#   1. every layer names every member it cannot reach, and no member it can reach - a listed
+#      member that became reachable is a change of direction, not a stale line. Per layer,
+#      naming a member is the same decision as not being able to reach it, so a member is
+#      accounted for by every layer that cannot see it;
+#   2. every name in a list is a member;
 #   3. no layer names itself.
 #
-# The point of the two-way condition is that a graph change cannot pass silently. A new edge
+# One case this leaves alone on purpose: a member reachable from *every* declared layer is
+# named by none of them, and that is in step - no layer has a decision to make about a
+# member it may see. So "named by some layer" is not a condition of its own and is not
+# checked; only the layers that exist are compared, because the set of layers is itself a
+# declaration this script does not make.
+#
+# The point of the two-way comparison is that a graph change cannot pass silently. A new edge
 # out of a layer puts the file out of step and fails here, and the only way back to green is
 # to edit the declaration on purpose - so the diff of any direction change carries the policy
 # edit the review has to see. Whether the new direction is allowed is not something this

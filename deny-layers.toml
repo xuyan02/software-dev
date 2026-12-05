@@ -26,13 +26,13 @@
 # on purpose, so the declaration edit is part of the diff; whether the new direction
 # is acceptable is the review's call (ADR 0001 decision 2).
 #
-# Every package the root `Cargo.toml` lists as a member must be named in *every* layer
-# below: a member that appears nowhere is a hole in the rule (no edge into it is checked),
-# and a layer that lists only a few of the members it cannot see is the same hole for the
-# rest - the reversed edge into a layer that forgot to name it goes unnoticed. So each
-# layer declares a decision for every member except itself, and never names itself; the
-# coverage check fails on a missing entry, a name that is not a member, or a layer that
-# names itself.
+# Every layer below declares a decision for every other member of the root `Cargo.toml`: it
+# names the members it cannot see, and leaves unlisted the ones it can. A layer that lists
+# only a few of the members it cannot see is a hole in the rule - the reversed edge into
+# that layer goes unnoticed - so the coverage check fails on a missing entry, on a name that
+# is not a member, and on a layer that names itself. A member that every declared layer can
+# reach is named by none of them: no layer has a decision to make about something it may
+# see, and that is in step.
 #
 # The shape of this file is part of that contract, because the coverage check reads it line
 # by line: one layer per line as `{ name = "<member>", deny = [`, then one

@@ -10,9 +10,11 @@
 # `--locked` is part of the alias, not only of the commands xtask runs: the
 # outer `cargo run` resolves dependencies for xtask itself before the task
 # starts, so without it that first step alone can rewrite `Cargo.lock` and then
-# hand a green answer to a gate that reads the lock it just wrote - the hole
-# this repository closed for `fmt`/`lint`/`test`/`check` inside xtask. With it a
-# stale lock fails before any task runs: `cargo xtask <anything>` answers
+# hand a green answer to a gate that reads the lock it just wrote. The commands
+# xtask runs itself (`lint`, `test`) and the clippy/test steps of
+# `scripts/check-all.sh` pass the same flag for the same reason; `fmt` resolves
+# no dependencies and takes no such flag. With the alias locked, a stale lock
+# fails before any task runs: `cargo xtask <anything>` answers
 # `the lock file ... needs to be updated but --locked was passed`.
 [alias]
 xtask = "run --locked -p xtask --"
