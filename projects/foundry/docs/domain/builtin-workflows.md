@@ -106,10 +106,13 @@ RFC 0008 的完整生命周期还包括需求基线、变更请求、事故响�
 不再创建组。本流程不在 `dispatch` 里声明 `create_child`：分组是按扫
 描结果动态切分、定义期无法枚举的，而 `code_summary_group` 已停用、外部 `spawn_children` 会拒绝，所以新建
 任务走不到组分支。新建任务的实际路径因此是 `groups_created` →（`scanned` 为真、没有组子任务）`structure_survey`
-→ `structure_synthesis` → … → `merge` → `cleanup`。`waiting` 只服务于 pin 到旧版本、已经带着
-`code_summary_group` 子任务的历史任务，以及重试重新进入 `dispatch` 时仍有在飞组任务的情况：前者的
-`groups_created` 之后存在组子任务就进 `waiting` 等它们结束，后者只要有活跃组就直接进 `waiting`，不再重扫
-一遍。历史任务的组子任务串行执行，依次经过 summary、文风审查、内容审查、合入集成分支和删除组分支。
+→ `structure_synthesis` → … → `merge` → `cleanup`。`waiting` 只服务于还有在飞（`pending`/`in_progress`）
+组子任务的轮次：`dispatch` 的第一条出口就是 `count_active_children('code_summary_group') > 0 → waiting`，重试
+重新进入 `dispatch` 时仍有在飞组任务也走它，此时不重扫一遍。扫描完成（`scanned`）且已经没有活跃组时不再
+经过 `waiting`，而在 `dispatch` 里一次判完：有 `failed` 或 `abandoned` 的组 → `waiting_failed`（action 写
+`result = 'failed'`，`retry_to: waiting`），否则 → `structure_survey`。这样组已经全部结束的轮次不会停在
+`waiting`——它只等 `child.state_changed`，而已结束的组再也不会发这个事件，轮次会卡在一个既无角色也无操作的
+阶段。历史任务的组子任务串行执行，依次经过 summary、文风审查、内容审查、合入集成分支和删除组分支。
 
 `scanned` 变量和上面这条不依赖子任务的出口是本版本新发布的语义，只对拿到本版本的任务生效：pin 到更早版本
 的任务继续跑旧 AST，旧版 `groups_created` 的 action 为空、出口只有 `count_children('code_summary_group') > 0`，

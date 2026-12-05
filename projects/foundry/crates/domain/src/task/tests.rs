@@ -3501,6 +3501,92 @@ fn a_scanned_round_with_groups_waits_for_them() {
     assert_eq!(advanced.task.state, TaskState::InProgress);
 }
 
+#[test]
+fn a_scanned_round_whose_groups_already_finished_reaches_the_structure_survey() {
+    // `dispatch` used to leave for `waiting` on `scanned and count_children(...) > 0`, so a
+    // scanned round whose group children had already finished entered `waiting` with nothing
+    // left to report. `waiting` only wakes on `child.state_changed` and none of the exited
+    // groups will ever change state again, so its "all groups finished" exit was never
+    // evaluated and the round parked in a stage with no role and no operation - the same dead
+    // end this task removes from the other stages. This is the documented pin-migration path:
+    // the pinned `dispatch` never recorded `scanned`, its groups completed while it sat there,
+    // and the scanner then sends `groups_created`. Only a group still in flight is a reason to
+    // wait; a finished batch is decided on the spot.
+    let workflow = builtin("design_consistency_maintenance");
+    let scanner = Uuid::now_v7();
+    let parent = with_vars(
+        &workflow,
+        task(
+            "design_consistency_maintenance",
+            TaskState::InProgress,
+            Some("dispatch"),
+        ),
+    );
+    let task_id = parent.id;
+    let state = aggregate(
+        parent,
+        vec![actor(task_id, "scanner", scanner, true)],
+        vec![],
+        vec![
+            group(Uuid::now_v7(), TaskState::Completed, "merged"),
+            group(Uuid::now_v7(), TaskState::Completed, "merged"),
+        ],
+    );
+    let advanced = operation(&workflow, state, "groups_created", scanner);
+    assert_eq!(advanced.task.stage.as_deref(), Some("structure_survey"));
+    assert_eq!(advanced.task.state, TaskState::InProgress);
+    assert!(advanced.task.result.is_none());
+}
+
+#[test]
+fn a_scanned_round_whose_group_ended_badly_stops_in_its_failure_stage() {
+    // The same shape from the other side: with every group finished, `dispatch` used to send
+    // the round to `waiting` as well, where the failure exit was never evaluated because no
+    // further `child.state_changed` arrives. The scan is the last event of the stage, so it
+    // routes the bad endings itself - a failed or abandoned group is a round that cannot
+    // report success, and it stops in `waiting_failed` (`retry_to: waiting`), where the
+    // maintainer sees the round is retryable instead of a stage nobody can operate.
+    let workflow = builtin("design_consistency_maintenance");
+    let scanner = Uuid::now_v7();
+    for ending in [
+        (TaskState::Failed, "failed"),
+        (TaskState::Completed, "abandoned"),
+    ] {
+        let parent = with_vars(
+            &workflow,
+            task(
+                "design_consistency_maintenance",
+                TaskState::InProgress,
+                Some("dispatch"),
+            ),
+        );
+        let task_id = parent.id;
+        let state = aggregate(
+            parent,
+            vec![actor(task_id, "scanner", scanner, true)],
+            vec![],
+            vec![
+                group(Uuid::now_v7(), TaskState::Completed, "merged"),
+                group(Uuid::now_v7(), ending.0, ending.1),
+            ],
+        );
+        let advanced = operation(&workflow, state, "groups_created", scanner);
+        assert_eq!(
+            advanced.task.stage.as_deref(),
+            Some("waiting_failed"),
+            "{ending:?} should stop the round in its failure stage"
+        );
+        assert_eq!(advanced.task.state, TaskState::Failed);
+        // `waiting`'s own failure exit writes the result the round reports; the scan takes the
+        // same exit, so the failed batch is recorded and `retry` clears it (`result` is only
+        // projected onto the task when a round reaches `ended`).
+        assert_eq!(
+            advanced.task.task_variables.get(crate::RESULT_VARIABLE),
+            Some(&VariableValue::String("failed".to_string()))
+        );
+    }
+}
+
 fn group_reported(
     workflow: &dyn TaskWorkflow,
     state: TaskAggregate,

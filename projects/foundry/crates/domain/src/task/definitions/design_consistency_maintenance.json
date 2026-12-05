@@ -33,7 +33,7 @@
         {
           "name": "groups_created",
           "display_name": "扫描完成",
-          "description": "基础同步和变化扫描完成；本版本不创建分组，存在分组子任务时先等待它们结束。",
+          "description": "基础同步和变化扫描完成；本版本不创建分组，还有在飞的分组子任务时才等待它们结束。",
           "roles": [
             "scanner"
           ],
@@ -60,12 +60,13 @@
       ],
       "transitions": [
         {
-          "on": "scanned and count_children('code_summary_group') > 0",
+          "on": "count_active_children('code_summary_group') > 0",
           "to": "waiting"
         },
         {
-          "on": "count_active_children('code_summary_group') > 0",
-          "to": "waiting"
+          "on": "scanned and (count_failed_children('code_summary_group') > 0 or count_abandoned_children('code_summary_group') > 0)",
+          "action": "result = 'failed'",
+          "to": "waiting_failed"
         },
         {
           "on": "scanned",
