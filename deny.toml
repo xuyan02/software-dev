@@ -25,8 +25,9 @@ allow = [
 ]
 
 [bans]
-# No `version` key in this section, unlike `[licenses]` and `[advisories]`: cargo-deny 0.22
-# (the release pinned in `ci.yml`) removed it from `[bans]` and rejects it as an unknown key.
+# No `version` key in this section, unlike `[licenses]` and `[advisories]`: cargo-deny
+# 0.22.3 (the release pinned in `ci.yml` and `bootstrap.sh`) treats an unknown key here
+# as a hard error, so this section stays without one.
 multiple-versions = "warn"
 
 # The dependency direction of each layer is not expressed here: `[bans] deny` entries are
