@@ -1617,7 +1617,7 @@ async fn finish_review(
             "failed"
         } else {
             match client
-                .code_comments(task.task_id, None, Some("open"), Some("mine"))
+                .code_comments(task.task_id, None, None, Some("open"), Some("mine"))
                 .await
             {
                 Ok(comments) => {

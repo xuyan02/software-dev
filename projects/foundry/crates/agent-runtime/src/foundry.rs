@@ -222,6 +222,7 @@ impl FoundryClient {
         &self,
         task_id: Uuid,
         path: Option<&str>,
+        branch: Option<&str>,
         state: Option<&str>,
         scope: Option<&str>,
     ) -> Result<Value, FoundryError> {
@@ -234,12 +235,34 @@ impl FoundryClient {
             url.push_str(&format!("{separator}path={}", encode_component(path)));
             separator = '&';
         }
+        if let Some(branch) = branch.filter(|value| !value.is_empty()) {
+            url.push_str(&format!("{separator}branch={}", encode_component(branch)));
+            separator = '&';
+        }
         if let Some(state) = state.filter(|value| !value.is_empty()) {
             url.push_str(&format!("{separator}state={}", encode_component(state)));
             separator = '&';
         }
         if let Some(scope) = scope.filter(|value| !value.is_empty()) {
             url.push_str(&format!("{separator}scope={}", encode_component(scope)));
+        }
+        self.get(&url).await
+    }
+
+    /// Open comments on one branch of the whole project, across tasks.
+    pub async fn project_code_comments(
+        &self,
+        branch: &str,
+        state: Option<&str>,
+    ) -> Result<Value, FoundryError> {
+        let mut url = format!(
+            "{}/api/v1/projects/{}/code/comments?branch={}",
+            self.base_url.trim_end_matches('/'),
+            self.project_id,
+            encode_component(branch)
+        );
+        if let Some(state) = state.filter(|value| !value.is_empty()) {
+            url.push_str(&format!("&state={}", encode_component(state)));
         }
         self.get(&url).await
     }
@@ -251,6 +274,7 @@ impl FoundryClient {
         line: u32,
         body: &str,
         reference: Option<&str>,
+        branch: Option<&str>,
     ) -> Result<Value, FoundryError> {
         self.post(
             &format!(
@@ -262,6 +286,7 @@ impl FoundryClient {
                 "line": line,
                 "body": body,
                 "revision": reference,
+                "branch": branch,
             }),
             None,
         )

@@ -390,6 +390,10 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/tasks/{id}/code/file", get(routes::code_file))
         .route("/api/v1/tasks/{id}/code/diff", get(routes::code_diff))
         .route("/api/v1/tasks/{id}/code/comments", get(routes::list_code_comments).post(routes::create_code_comment))
+        .route(
+            "/api/v1/projects/{id}/code/comments",
+            get(routes::list_project_code_comments),
+        )
         .route("/api/v1/tasks/{id}/code/comments/{comment_id}/replies", post(routes::reply_code_comment))
         .route("/api/v1/tasks/{id}/code/comments/{comment_id}/resolve", post(routes::resolve_code_comment))
         .route("/api/v1/tasks/{id}/code/comments/{comment_id}/close", post(routes::close_code_comment))

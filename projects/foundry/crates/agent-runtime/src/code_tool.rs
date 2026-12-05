@@ -48,6 +48,7 @@ impl Tool for CodeTool {
                     },
                     "path": { "type": "string" },
                     "revision": { "type": "string" },
+                    "branch": { "type": "string", "description": "Branch to view or anchor comments on; defaults to the task's MR branch or the project's main branch." },
                     "recursive": { "type": "boolean" },
                     "from": { "type": "string" },
                     "to": { "type": "string" },
@@ -120,14 +121,30 @@ impl Tool for CodeTool {
                     .await
             }
             "comments" => {
-                self.client
-                    .code_comments(
-                        task_id,
-                        arguments.get("path").and_then(Value::as_str),
-                        arguments.get("state").and_then(Value::as_str),
-                        arguments.get("scope").and_then(Value::as_str),
-                    )
-                    .await
+                // With a branch, comments belong to that branch across the
+                // project. Without one, they belong to the current task.
+                if let Some(branch) = arguments
+                    .get("branch")
+                    .and_then(Value::as_str)
+                    .filter(|branch| !branch.is_empty())
+                {
+                    self.client
+                        .project_code_comments(
+                            branch,
+                            arguments.get("state").and_then(Value::as_str),
+                        )
+                        .await
+                } else {
+                    self.client
+                        .code_comments(
+                            task_id,
+                            arguments.get("path").and_then(Value::as_str),
+                            None,
+                            arguments.get("state").and_then(Value::as_str),
+                            arguments.get("scope").and_then(Value::as_str),
+                        )
+                        .await
+                }
             }
             "comment" => {
                 self.client
@@ -142,6 +159,7 @@ impl Tool for CodeTool {
                             })? as u32,
                         required(&arguments, "body")?,
                         arguments.get("revision").and_then(Value::as_str),
+                        arguments.get("branch").and_then(Value::as_str),
                     )
                     .await
             }

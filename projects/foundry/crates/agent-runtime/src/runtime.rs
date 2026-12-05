@@ -13,7 +13,6 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
-use uuid::Uuid;
 
 /// The graph file for a role, relative to the agent graph directory.
 pub fn graph_file_for_role(role: &str) -> Option<&'static str> {
@@ -165,16 +164,23 @@ impl AgentRuntime {
             .client
             .as_ref()
             .ok_or_else(|| RunError::Graph("inspector has no Foundry client".to_owned()))?;
-        let task_id = Uuid::parse_str(&request.task_id)
-            .map_err(|error| RunError::Graph(format!("invalid task id: {error}")))?;
-
         loop {
             let issues = client
                 .list_pooled_issues("development")
                 .await
                 .map_err(|error| RunError::Graph(error.to_string()))?;
+            let project = client
+                .get_project()
+                .await
+                .map_err(|error| RunError::Graph(error.to_string()))?;
+            let project = project.get("project").unwrap_or(&project);
+            let branch = project
+                .get("git_branch")
+                .and_then(serde_json::Value::as_str)
+                .filter(|branch| !branch.is_empty())
+                .ok_or_else(|| RunError::Graph("project has no git_branch".to_owned()))?;
             let comments = client
-                .code_comments(task_id, None, Some("open"), Some("all"))
+                .project_code_comments(branch, Some("open"))
                 .await
                 .map_err(|error| RunError::Graph(error.to_string()))?;
 

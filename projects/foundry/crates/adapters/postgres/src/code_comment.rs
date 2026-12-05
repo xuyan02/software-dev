@@ -11,7 +11,7 @@ use sqlx::Row;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-const COMMENT_COLUMNS: &str = "c.id, c.project_id, c.task_id, c.path, c.line, c.commit, \
+const COMMENT_COLUMNS: &str = "c.id, c.project_id, c.task_id, c.branch, c.path, c.line, c.commit, \
      c.body, c.author_id, c.author_kind, c.state, c.outdated, c.created_at, c.updated_at, \
      c.resolved_by, c.resolved_at, c.closed_by, c.closed_at, \
      a.handle, a.display_name, a.kind";
@@ -22,8 +22,8 @@ impl CodeCommentRepository for PostgresStore {
         sqlx::query(
             "insert into code_comments \
              (id, project_id, task_id, path, line, commit, body, author_id, author_kind, \
-              state, created_at, updated_at, resolved_by, resolved_at, closed_by, closed_at, outdated) \
-             values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)",
+              state, created_at, updated_at, resolved_by, resolved_at, closed_by, closed_at, outdated, branch) \
+             values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)",
         )
         .bind(comment.id)
         .bind(comment.project_id)
@@ -42,6 +42,7 @@ impl CodeCommentRepository for PostgresStore {
         .bind(comment.closed_by)
         .bind(comment.closed_at)
         .bind(comment.outdated)
+        .bind(&comment.branch)
         .execute(self.pool())
         .await
         .map_err(map_write_error)?;
@@ -68,7 +69,7 @@ impl CodeCommentRepository for PostgresStore {
 
     async fn get_comment(&self, id: Uuid) -> Result<Option<CodeCommentDAO>, RepoError> {
         let row = sqlx::query(
-            "select id, project_id, task_id, path, line, commit, body, author_id, author_kind, \
+            "select id, project_id, task_id, branch, path, line, commit, body, author_id, author_kind, \
              state, outdated, created_at, updated_at, resolved_by, resolved_at, closed_by, closed_at \
              from code_comments where id = $1",
         )
@@ -84,6 +85,7 @@ impl CodeCommentRepository for PostgresStore {
         task_id: Uuid,
         viewer_id: Uuid,
         path: Option<&str>,
+        branch: Option<&str>,
         state: Option<CodeCommentState>,
         scope: CodeCommentScope,
     ) -> Result<Vec<CodeComment>, RepoError> {
@@ -92,23 +94,54 @@ impl CodeCommentRepository for PostgresStore {
              join accounts a on a.id = c.author_id \
              where c.task_id = $1 \
                and ($2::text is null or c.path = $2) \
-               and ($3::text is null or c.state = $3) \
+               and ($3::text is null or c.branch = $3) \
+               and ($4::text is null or c.state = $4) \
                and ( \
-                 $4::text = 'all' \
-                 or ($4::text = 'mine' and c.author_id = $5) \
-                 or ($4::text = 'related' and ( \
-                   c.author_id = $5 or c.resolved_by = $5 or c.closed_by = $5 \
+                 $5::text = 'all' \
+                 or ($5::text = 'mine' and c.author_id = $6) \
+                 or ($5::text = 'related' and ( \
+                   c.author_id = $6 or c.resolved_by = $6 or c.closed_by = $6 \
                    or exists (select 1 from code_comment_replies r \
-                              where r.comment_id = c.id and r.author_id = $5) \
+                              where r.comment_id = c.id and r.author_id = $6) \
                  )) \
                ) \
              order by c.created_at"
         ))
         .bind(task_id)
         .bind(path)
+        .bind(branch)
         .bind(state.map(|state| state.as_str()))
         .bind(scope.as_str())
         .bind(viewer_id)
+        .fetch_all(self.pool())
+        .await
+        .map_err(backend)?;
+        let mut threads = Vec::with_capacity(rows.len());
+        for row in rows {
+            threads.push(self.thread_from_row(row).await?);
+        }
+        Ok(threads)
+    }
+
+    async fn list_project_threads(
+        &self,
+        project_id: Uuid,
+        branch: &str,
+        path: Option<&str>,
+        state: Option<CodeCommentState>,
+    ) -> Result<Vec<CodeComment>, RepoError> {
+        let rows = sqlx::query(&format!(
+            "select {COMMENT_COLUMNS} from code_comments c \
+             join accounts a on a.id = c.author_id \
+             where c.project_id = $1 and c.branch = $2 \
+               and ($3::text is null or c.path = $3) \
+               and ($4::text is null or c.state = $4) \
+             order by c.created_at"
+        ))
+        .bind(project_id)
+        .bind(branch)
+        .bind(path)
+        .bind(state.map(|state| state.as_str()))
         .fetch_all(self.pool())
         .await
         .map_err(backend)?;
@@ -198,6 +231,7 @@ impl PostgresStore {
             id: comment.id,
             project_id: comment.project_id,
             task_id: comment.task_id,
+            branch: comment.branch,
             path: comment.path,
             line: comment.line,
             commit: comment.commit,
@@ -256,6 +290,7 @@ fn comment_dao_fields(row: &sqlx::postgres::PgRow) -> Result<CodeCommentDAO, Rep
         id: row.try_get("id").map_err(backend)?,
         project_id: row.try_get("project_id").map_err(backend)?,
         task_id: row.try_get("task_id").map_err(backend)?,
+        branch: row.try_get("branch").map_err(backend)?,
         path: row.try_get("path").map_err(backend)?,
         line: row.try_get::<i32, _>("line").map_err(backend)?.max(1) as u32,
         commit: row.try_get("commit").map_err(backend)?,

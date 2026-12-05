@@ -43,6 +43,7 @@ impl CodeCommentRepository for InMemoryStore {
         task_id: Uuid,
         viewer_id: Uuid,
         path: Option<&str>,
+        branch: Option<&str>,
         state: Option<CodeCommentState>,
         scope: CodeCommentScope,
     ) -> Result<Vec<CodeComment>, RepoError> {
@@ -60,6 +61,7 @@ impl CodeCommentRepository for InMemoryStore {
             .values()
             .filter(|comment| comment.task_id == task_id)
             .filter(|comment| path.is_none_or(|path| comment.path == path))
+            .filter(|comment| branch.is_none_or(|branch| comment.branch == branch))
             .filter(|comment| state.is_none_or(|state| comment.state == state))
             .filter(|comment| match scope {
                 CodeCommentScope::All => true,
@@ -73,6 +75,30 @@ impl CodeCommentRepository for InMemoryStore {
                         })
                 }
             })
+            .cloned()
+            .collect();
+        comments.sort_by_key(|comment| comment.created_at);
+        comments
+            .into_iter()
+            .map(|comment| self.thread_view(comment))
+            .collect()
+    }
+
+    async fn list_project_threads(
+        &self,
+        project_id: Uuid,
+        branch: &str,
+        path: Option<&str>,
+        state: Option<CodeCommentState>,
+    ) -> Result<Vec<CodeComment>, RepoError> {
+        let mut comments: Vec<CodeCommentDAO> = self
+            .code_comments
+            .read()
+            .expect("lock poisoned")
+            .values()
+            .filter(|comment| comment.project_id == project_id && comment.branch == branch)
+            .filter(|comment| path.is_none_or(|path| comment.path == path))
+            .filter(|comment| state.is_none_or(|state| comment.state == state))
             .cloned()
             .collect();
         comments.sort_by_key(|comment| comment.created_at);
@@ -168,6 +194,7 @@ impl InMemoryStore {
             id: comment.id,
             project_id: comment.project_id,
             task_id: comment.task_id,
+            branch: comment.branch,
             path: comment.path,
             line: comment.line,
             commit: comment.commit,

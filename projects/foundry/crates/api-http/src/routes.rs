@@ -5434,6 +5434,8 @@ pub struct CodeCommentsQuery {
     #[serde(default)]
     pub path: Option<String>,
     #[serde(default)]
+    pub branch: Option<String>,
+    #[serde(default)]
     pub state: Option<String>,
     #[serde(default)]
     pub scope: Option<String>,
@@ -5446,6 +5448,10 @@ pub struct CreateCodeCommentRequest {
     pub body: String,
     #[serde(default, alias = "ref")]
     pub revision: Option<String>,
+    /// Branch the comment belongs to. Defaults to the task's open MR branch,
+    /// then to the project's main branch.
+    #[serde(default)]
+    pub branch: Option<String>,
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -5617,7 +5623,54 @@ pub async fn list_code_comments(
     Ok(Json(
         state
             .code_comments
-            .list(task_id, session.account.id, query.path, state_filter, scope)
+            .list(
+                task_id,
+                session.account.id,
+                query.path,
+                query.branch,
+                state_filter,
+                scope,
+            )
+            .await?,
+    ))
+}
+
+pub async fn list_project_code_comments(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(project_id): Path<Uuid>,
+    Query(query): Query<CodeCommentsQuery>,
+) -> Result<Json<Vec<foundry_domain::CodeComment>>, ApiError> {
+    let session = auth::api_account(&state, &headers).await?;
+    state.projects.get(session.actor(), project_id).await?;
+    let branch = query
+        .branch
+        .as_deref()
+        .map(str::trim)
+        .filter(|branch| !branch.is_empty())
+        .ok_or_else(|| {
+            ApiError::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "code_comment_branch",
+                "branch is required",
+            )
+        })?;
+    let state_filter = match query.state.as_deref() {
+        Some(value) => Some(
+            foundry_domain::CodeCommentState::parse(value).ok_or_else(|| {
+                ApiError::new(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "code_comment_state",
+                    format!("unknown code comment state {value}"),
+                )
+            })?,
+        ),
+        None => None,
+    };
+    Ok(Json(
+        state
+            .code_comments
+            .list_project(project_id, branch, query.path, state_filter)
             .await?,
     ))
 }
@@ -5640,6 +5693,17 @@ pub async fn create_code_comment(
         .resolve_commit(session.project.id, &reference)
         .await
         .map_err(code_error)?;
+    let branch = match body.branch.as_deref().map(str::trim) {
+        Some(branch) if !branch.is_empty() => branch.to_owned(),
+        _ => match state
+            .git_merge_requests
+            .find_open_for_task(session.project.id, task_id)
+            .await
+        {
+            Ok(Some(merge_request)) => merge_request.source_branch,
+            _ => session.project.git_branch.clone(),
+        },
+    };
     let comment = state
         .code_comments
         .create(
@@ -5647,6 +5711,7 @@ pub async fn create_code_comment(
             session.account.kind.as_str(),
             session.project.id,
             task_id,
+            branch,
             body.path,
             body.line,
             commit,
@@ -5733,6 +5798,7 @@ async fn ensure_code_comment(
         .list(
             task_id,
             viewer_id,
+            None,
             None,
             None,
             foundry_domain::CodeCommentScope::All,
@@ -5830,6 +5896,7 @@ async fn open_review_paths(
         .list(
             task_id,
             account_id,
+            None,
             None,
             Some(foundry_domain::CodeCommentState::Open),
             foundry_domain::CodeCommentScope::Mine,

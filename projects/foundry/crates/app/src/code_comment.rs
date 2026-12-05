@@ -24,8 +24,17 @@ pub trait CodeCommentRepository: Send + Sync {
         task_id: Uuid,
         viewer_id: Uuid,
         path: Option<&str>,
+        branch: Option<&str>,
         state: Option<CodeCommentState>,
         scope: CodeCommentScope,
+    ) -> Result<Vec<CodeComment>, RepoError>;
+    /// Threads on one branch of a project, across all tasks.
+    async fn list_project_threads(
+        &self,
+        project_id: Uuid,
+        branch: &str,
+        path: Option<&str>,
+        state: Option<CodeCommentState>,
     ) -> Result<Vec<CodeComment>, RepoError>;
     async fn get_thread(&self, id: Uuid) -> Result<Option<CodeComment>, RepoError>;
     /// Move a comment to a new path/line/commit, or mark it outdated.
@@ -54,15 +63,25 @@ pub trait CodeCommentUseCases: Send + Sync {
         task_id: Uuid,
         viewer_id: Uuid,
         path: Option<String>,
+        branch: Option<String>,
         state: Option<CodeCommentState>,
         scope: CodeCommentScope,
     ) -> Result<Vec<CodeComment>, ServiceError>;
+    async fn list_project(
+        &self,
+        project_id: Uuid,
+        branch: &str,
+        path: Option<String>,
+        state: Option<CodeCommentState>,
+    ) -> Result<Vec<CodeComment>, ServiceError>;
+    #[allow(clippy::too_many_arguments)]
     async fn create(
         &self,
         author_id: Uuid,
         author_kind: &str,
         project_id: Uuid,
         task_id: Uuid,
+        branch: String,
         path: String,
         line: u32,
         commit: String,
@@ -118,9 +137,44 @@ where
         task_id: Uuid,
         viewer_id: Uuid,
         path: Option<String>,
+        branch: Option<String>,
         state: Option<CodeCommentState>,
         scope: CodeCommentScope,
     ) -> Result<Vec<CodeComment>, ServiceError> {
+        let path = path
+            .as_deref()
+            .map(str::trim)
+            .filter(|path| !path.is_empty());
+        let branch = branch
+            .as_deref()
+            .map(str::trim)
+            .filter(|branch| !branch.is_empty());
+        if let Some(path) = path
+            && !valid_path(path)
+        {
+            return Err(ServiceError::Validation(format!(
+                "invalid comment path: {path}"
+            )));
+        }
+        Ok(self
+            .comments
+            .list_threads(task_id, viewer_id, path, branch, state, scope)
+            .await?)
+    }
+
+    async fn list_project(
+        &self,
+        project_id: Uuid,
+        branch: &str,
+        path: Option<String>,
+        state: Option<CodeCommentState>,
+    ) -> Result<Vec<CodeComment>, ServiceError> {
+        let branch = branch.trim();
+        if branch.is_empty() {
+            return Err(ServiceError::Validation(
+                "comment branch is required".to_string(),
+            ));
+        }
         let path = path
             .as_deref()
             .map(str::trim)
@@ -134,7 +188,7 @@ where
         }
         Ok(self
             .comments
-            .list_threads(task_id, viewer_id, path, state, scope)
+            .list_project_threads(project_id, branch, path, state)
             .await?)
     }
 
@@ -144,11 +198,18 @@ where
         author_kind: &str,
         project_id: Uuid,
         task_id: Uuid,
+        branch: String,
         path: String,
         line: u32,
         commit: String,
         body: String,
     ) -> Result<CodeComment, ServiceError> {
+        let branch = branch.trim().to_string();
+        if branch.is_empty() {
+            return Err(ServiceError::Validation(
+                "comment branch is required".to_string(),
+            ));
+        }
         let path = path.trim().to_string();
         let body = body.trim().to_string();
         if !valid_path(&path) {
@@ -176,6 +237,7 @@ where
             id: Uuid::now_v7(),
             project_id,
             task_id,
+            branch,
             path,
             line,
             commit: commit.trim().to_string(),

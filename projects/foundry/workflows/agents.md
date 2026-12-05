@@ -109,9 +109,11 @@ Behavior:
    - create one Issue per unfinished part with `issue_create`;
    - record the child task, the missing requirement and the evidence;
    - do not mark the original Issue resolved.
-4. For passed parts:
-   - resolve the task-scoped code comments that were actually fixed;
-   - transition the related Issues to `resolved` when the whole Issue is done.
+4. For passed parts, the checker owns the closing steps:
+   - resolve the main-branch code comments that were actually fixed;
+   - transition or close the related Issues when the whole Issue is done.
+   Development tasks may comment on Issues, but they do not close them or
+   resolve main-branch comments.
 5. Send `verify:ready` when every child passed, otherwise `verify:blocked`.
 6. Do not modify code and do not create development tasks.
 
@@ -130,9 +132,11 @@ findings become Issues; they are not written as this MR's blocking comments.
 
 - `shell`, `code`, `task_get`, `task_description`, `task_comment`,
   `task_history`, `task_allowed_operations`, `task_operation`.
-- Read open task comments, implement the plan, run build/tests, commit and push,
-  refresh the MR diff, reply to fixed comments and resolve them, then send
-  `develop:completed`.
+- Read the task MR's open comments, implement the plan, run build/tests, commit
+  and push, refresh the MR diff, reply to fixed comments and resolve them, then
+  send `develop:completed`.
+- May comment on related Issues, but does not close them or resolve
+  main-branch comments; the development-iteration checker does that.
 
 ### `code_develop:reviewer_l1`
 

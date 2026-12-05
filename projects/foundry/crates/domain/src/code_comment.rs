@@ -74,6 +74,8 @@ pub struct CodeCommentDAO {
     pub id: Uuid,
     pub project_id: Uuid,
     pub task_id: Uuid,
+    /// Branch the comment was written against.
+    pub branch: String,
     pub path: String,
     pub line: u32,
     pub commit: String,
@@ -125,6 +127,8 @@ pub struct CodeComment {
     pub id: Uuid,
     pub project_id: Uuid,
     pub task_id: Uuid,
+    /// Branch the comment was written against.
+    pub branch: String,
     /// Repository-relative path the comment is attached to.
     pub path: String,
     /// 1-based line number.
