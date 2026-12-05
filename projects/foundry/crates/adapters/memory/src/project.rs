@@ -119,14 +119,21 @@ impl ProjectRepository for InMemoryStore {
         // project's threads stayed readable (`get_thread`/`list_project_threads` only need the
         // comment row) and its scores stayed in the store for the life of the process, since
         // `retain_file_quality_scores` only prunes by blob and no other path reclaims them.
+        //
+        // `code_comments` has a second cascade: its own `task_id` references `tasks (id)`, and
+        // the task and the comment's project are independent keys (a comment may sit on a task
+        // of another project), so the comments of the tasks deleted here go too - both when
+        // they are filed under this project and when they are not.
         let removed_comments: Vec<Uuid> = {
             let mut comments = self.code_comments.write().expect("lock poisoned");
             let removed = comments
                 .values()
-                .filter(|comment| comment.project_id == id)
+                .filter(|comment| comment.project_id == id || task_ids.contains(&comment.task_id))
                 .map(|comment| comment.id)
                 .collect::<Vec<_>>();
-            comments.retain(|_, comment| comment.project_id != id);
+            comments.retain(|_, comment| {
+                comment.project_id != id && !task_ids.contains(&comment.task_id)
+            });
             removed
         };
         self.code_comment_replies

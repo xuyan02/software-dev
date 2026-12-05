@@ -34,27 +34,32 @@ impl CodeCommentRepository for InMemoryStore {
         // `code_comments` too). The author is the other half: a thread whose account is
         // missing is skipped by the read paths instead (the accounts join of `thread_view`).
         //
+        // The project and the task are two independent keys, though. 0088 declares
+        // `project_id references projects (id)` and `task_id references tasks (id)`
+        // separately and never ties the task's own `project_id` to the comment's, so Postgres
+        // stores a comment filed under one project that sits on a task of another. This
+        // adapter must not be stricter than that: `CodeCommentService::create` passes both ids
+        // through unchanged, so refusing the pair here would answer 409 where Postgres answers
+        // 200 - and would hide a mismatch Postgres keeps.
+        //
         // The id is a primary key there too: a second `insert_comment` with an id that is
         // already stored must not silently replace the comment (body, author, audit columns)
         // of the first one, so it is refused as `Duplicate`, the same error the Postgres
         // adapter maps SQLSTATE 23505 to.
+        //
+        // A missing row is refused as `RepoError::NotFound` (404) here, while Postgres answers
+        // the same write with `Backend` (500) for the moment: `map_write_error` maps SQLSTATE
+        // 23505 only, so 23503 falls through to `backend()`. Issue
+        // 01a247c8-589d-75f5-aa88-10d6c829d5b4 tracks the 23503 -> `NotFound` mapping that
+        // makes both adapters answer 404; until it lands, this note is the honest contract.
         let projects = self.projects.read().expect("lock poisoned");
         let tasks = self.tasks.read().expect("lock poisoned");
         let mut comments = self.code_comments.write().expect("lock poisoned");
         if !projects.contains_key(&comment.project_id) {
             return Err(RepoError::NotFound);
         }
-        match tasks.project_of(comment.task_id) {
-            None => return Err(RepoError::NotFound),
-            // `code_comments.task_id` is the task the comment is about; the task and the
-            // project of the comment are one row pair, as `task_id references tasks (id)` and
-            // the task's own `project_id` keep them in Postgres.
-            Some(project_id) if project_id != comment.project_id => {
-                return Err(RepoError::Invalid(
-                    "the comment's task belongs to another project".to_string(),
-                ));
-            }
-            Some(_) => {}
+        if !tasks.contains(comment.task_id) {
+            return Err(RepoError::NotFound);
         }
         if self.account_by_id(comment.author_id).is_none() {
             return Err(RepoError::NotFound);
@@ -71,7 +76,9 @@ impl CodeCommentRepository for InMemoryStore {
         // cascade` and `author_id ... references accounts (id)`: a reply to a comment that is
         // not there is a row no read path can reach (`thread_view` collects replies by their
         // comment), so it is refused instead of stored. The id is a primary key as well; a
-        // second reply with the same id is `Duplicate`, not an overwrite.
+        // second reply with the same id is `Duplicate`, not an overwrite. A missing comment or
+        // author is `NotFound` here and `Backend` (500) in Postgres for the moment - see the
+        // 23503 note in `insert_comment` above.
         let comments = self.code_comments.read().expect("lock poisoned");
         let mut replies = self.code_comment_replies.write().expect("lock poisoned");
         if !comments.contains_key(&reply.comment_id) {
@@ -397,30 +404,6 @@ mod tests {
             Err(RepoError::NotFound)
         ));
 
-        let other_project =
-            Project::new("Other", None, "git@example.com:test/other.git", author.id).unwrap();
-        ProjectRepository::insert(&store, &other_project)
-            .await
-            .unwrap();
-        let other_task = TaskDAO::new(
-            other_project.id,
-            None,
-            WorkflowId::new("development_iteration"),
-            1,
-            "other iteration".to_string(),
-            OffsetDateTime::now_utc(),
-        );
-        // Store the other project's task, then comment on it from this project.
-        {
-            let (projects, mut tasks) = store.lock_project_tasks();
-            InMemoryStore::write_task(&projects, &mut tasks, &other_task, &[], &[]).unwrap();
-        }
-        let cross_project = comment(project.id, other_task.id, author.id, "wrong project");
-        assert!(matches!(
-            store.insert_comment(&cross_project).await,
-            Err(RepoError::Invalid(_))
-        ));
-
         assert!(
             store.code_comments.read().unwrap().is_empty(),
             "a comment that named a missing project, task or author was stored"
@@ -534,6 +517,77 @@ mod tests {
                 .len(),
             1,
             "the project listing does not hold exactly the kept comment"
+        );
+    }
+
+    /// The comment's project and its task are two separate foreign keys, as in Postgres.
+    ///
+    /// `migrations/0088_code_comments.sql` declares `project_id references projects (id)` and
+    /// `task_id references tasks (id)` independently, and nothing ties the task's own
+    /// `project_id` to the comment's: Postgres stores a comment filed under one project that
+    /// sits on a task of another. Refusing that pair here made this adapter stricter than the
+    /// one it mirrors (`CodeCommentService::create` passes both ids straight through, so
+    /// memory answered 409 where Postgres answered 200). What the task key does carry is the
+    /// cascade: deleting the project the task lives in takes the comment too.
+    #[tokio::test]
+    async fn a_comment_on_a_task_of_another_project_is_stored_and_cascades_with_that_task() {
+        let (store, project, _task, author) = store_with_task().await;
+        let other_project =
+            Project::new("Other", None, "git@example.com:test/other.git", author.id).unwrap();
+        ProjectRepository::insert(&store, &other_project)
+            .await
+            .unwrap();
+        let other_task = TaskDAO::new(
+            other_project.id,
+            None,
+            WorkflowId::new("development_iteration"),
+            1,
+            "other iteration".to_string(),
+            OffsetDateTime::now_utc(),
+        );
+        {
+            let (projects, mut tasks) = store.lock_project_tasks();
+            InMemoryStore::write_task(&projects, &mut tasks, &other_task, &[], &[]).unwrap();
+        }
+
+        // A comment of `project` on a task of `other_project`: both rows exist, so Postgres
+        // stores it and this adapter has to store it as well.
+        let cross_project = comment(
+            project.id,
+            other_task.id,
+            author.id,
+            "another project's task",
+        );
+        store
+            .insert_comment(&cross_project)
+            .await
+            .expect("a comment on another project's task is a pair Postgres accepts");
+        assert!(
+            store.get_thread(cross_project.id).await.unwrap().is_some(),
+            "the stored comment is not readable"
+        );
+
+        // `code_comments.task_id ... references tasks (id) on delete cascade`: deleting the
+        // project the task lives in drops the comment, although the comment's own project
+        // stays.
+        ProjectRepository::delete(&store, other_project.id, other_project.version)
+            .await
+            .expect("the other project is deleted");
+        assert!(
+            store.get_thread(cross_project.id).await.unwrap().is_none(),
+            "a comment on a deleted task stayed readable"
+        );
+        assert!(
+            store.projects.read().unwrap().contains_key(&project.id),
+            "deleting the other project also deleted this one"
+        );
+        assert!(
+            store
+                .list_project_threads(project.id, "code/task-1", None, None)
+                .await
+                .unwrap()
+                .is_empty(),
+            "the comment of the deleted task is still listed under its own project"
         );
     }
 }

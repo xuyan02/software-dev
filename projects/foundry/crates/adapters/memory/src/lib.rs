@@ -18,10 +18,13 @@
 //! of its aggregate - which rows a write re-checks and in which lock order - so
 //! changing one aggregate is not read through the others.
 //!
-//! The error classes are the Postgres adapter's as well: a write that stores an id
-//! that is already there is `RepoError::Duplicate` (Postgres maps SQLSTATE 23505 to
-//! it, and the service layer answers 409), never `RepoError::Backend`, and a write
-//! that names a row that is not there is refused the way the foreign key would.
+//! The duplicate-key error class is the Postgres adapter's as well: a write that
+//! stores an id that is already there is `RepoError::Duplicate` (Postgres maps SQLSTATE
+//! 23505 to it, and the service layer answers 409), never `RepoError::Backend`. A
+//! write that names a row that is not there is refused the way the foreign key would,
+//! as `RepoError::NotFound`; Postgres answers the same write with `Backend` (500) for
+//! the moment, because `map_write_error` maps 23505 only. Issue
+//! 01a247c8-589d-75f5-aa88-10d6c829d5b4 tracks the 23503 mapping that aligns the two.
 
 use foundry_domain::{Account, Issue, Project, ProjectQuality, ProjectQualityHistory, Session};
 use std::collections::HashMap;
