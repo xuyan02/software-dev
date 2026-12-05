@@ -145,6 +145,19 @@ impl LlmResponse {
 }
 
 #[async_trait]
+/// The one request/response contract every model backend answers.
+///
+/// Retrying is part of the contract, not of a provider's wire format: a `429`
+/// must be retried with a bounded budget (`crate::retry::MAX_RATE_LIMIT_RETRIES`),
+/// a `Retry-After` must be honoured but clamped (`crate::retry::rate_limit_delay`),
+/// and a transient failure (5xx, network error, undecodable body) must back off
+/// (`crate::retry::sleep_backoff`) instead of ending the run. The helpers live in
+/// [`crate::retry`] so every implementation - a real provider, a scripted model,
+/// a decorator that logs or meters - can share the same policy, and so the
+/// policy has one owner.
+///
+/// `complete` itself answers one request; a failure it returns is either
+/// terminal for the provider or has exhausted the retry budget above.
 pub trait ModelGateway: Send + Sync {
     async fn complete(&self, request: LlmRequest) -> Result<LlmResponse, ModelError>;
 

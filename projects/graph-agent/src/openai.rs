@@ -2,8 +2,13 @@
 //!
 //! Covers OpenAI, DeepSeek, Ollama, vLLM and any other server exposing
 //! `/chat/completions` with function calling.
+//!
+//! This module owns the wire format only: the retry/backoff policy every
+//! gateway shares lives in [`crate::retry`], and the DSML markup some providers
+//! put tool calls in lives in [`crate::dsml`].
 
 use crate::llm::{escape_control_characters, truncate_for_error};
+use crate::retry::{MAX_RATE_LIMIT_RETRIES, rate_limit_delay, sleep_backoff};
 use crate::{
     LlmMessage, LlmRequest, LlmResponse, LlmRole, LlmToolCall, ModelError, ModelGateway,
     ToolDefinition, Usage,
@@ -11,26 +16,7 @@ use crate::{
 use async_trait::async_trait;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::collections::hash_map::DefaultHasher;
-use std::hash::{Hash, Hasher};
 use std::time::Duration;
-
-/// How many times a `429` is retried before it is reported as a failure.
-///
-/// A rate limit is not a terminal answer, but it is not unbounded work either: thirty
-/// retries with exponential backoff cover minutes of waiting, and after that a 429 is a
-/// permanent condition the provider is stating (`insufficient_quota`, a limiter that is
-/// misconfigured) rather than a wait.
-const MAX_RATE_LIMIT_RETRIES: u32 = 30;
-
-/// Longest single wait a `429` may ask for.
-///
-/// `Retry-After` is the provider's number, and providers give it in units of
-/// quota windows - `3600` is an ordinary answer. Thirty retries of that is
-/// about thirty hours, which is "the run never ends" again, so the wait is
-/// capped: a longer window is indistinguishable from `insufficient_quota`
-/// arriving, and the retry budget above is what bounds the whole call.
-const MAX_RATE_LIMIT_DELAY: Duration = Duration::from_secs(60);
 
 /// Which vendor extensions the endpoint speaks on top of the shared
 /// chat-completions format.
@@ -253,12 +239,10 @@ impl ModelGateway for OpenAiCompatibleModel {
                                 "HTTP {status} after {MAX_RATE_LIMIT_RETRIES} retries: {body}"
                             )));
                         }
-                        let delay = retry_after_delay(response.headers())
-                            .unwrap_or_else(|| backoff(rate_limit_attempt))
-                            // `Retry-After: 0` is a legal answer, and `sleep(0)` turns the
-                            // loop into a busy retry against a provider that is refusing.
-                            .max(Duration::from_millis(250))
-                            .min(MAX_RATE_LIMIT_DELAY);
+                        // `Retry-After` when the provider sent one, exponential backoff
+                        // otherwise, clamped so neither a zero nor a quota-window value can
+                        // busy-retry or stall the run.
+                        let delay = rate_limit_delay(rate_limit_attempt, response.headers());
                         let body = response.text().await.unwrap_or_default();
                         tracing::warn!(
                             attempt = rate_limit_attempt + 1,
@@ -306,26 +290,6 @@ impl ModelGateway for OpenAiCompatibleModel {
             }
         }
     }
-}
-
-fn backoff(attempt: u32) -> Duration {
-    let millis = 250u64.saturating_mul(1u64 << attempt.min(7)).min(60_000);
-    Duration::from_millis(millis)
-}
-
-fn retry_after_delay(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
-    headers
-        .get(reqwest::header::RETRY_AFTER)?
-        .to_str()
-        .ok()?
-        .trim()
-        .parse::<u64>()
-        .ok()
-        .map(Duration::from_secs)
-}
-
-async fn sleep_backoff(attempt: u32) {
-    tokio::time::sleep(backoff(attempt)).await;
 }
 
 fn request_body(config: &OpenAiCompatibleConfig, request: &LlmRequest) -> Value {
@@ -527,7 +491,7 @@ fn parse_response(text: &str, model: &str) -> Result<LlmResponse, ModelError> {
     }
     let mut content = choice.message.content.unwrap_or_default();
     if tool_calls.is_empty()
-        && let Some((parsed, remaining)) = parse_dsml_tool_calls(&content)
+        && let Some((parsed, remaining)) = crate::dsml::parse_tool_calls(&content)
     {
         tool_calls = parsed;
         content = remaining;
@@ -560,111 +524,6 @@ fn parse_response(text: &str, model: &str) -> Result<LlmResponse, ModelError> {
             })
             .unwrap_or_default(),
     })
-}
-
-/// Some providers return tool calls as DSML markup in the assistant content
-/// instead of the structured `tool_calls` field. Parse the markup so the node
-/// can execute the calls instead of trying to parse it as JSON.
-fn parse_dsml_tool_calls(content: &str) -> Option<(Vec<LlmToolCall>, String)> {
-    if !content.contains("DSML") || !content.contains("invoke") {
-        return None;
-    }
-    let marker = content.find("DSML")?;
-    let start = content[..marker].rfind('<').unwrap_or(marker);
-    let mut hasher = DefaultHasher::new();
-    content.hash(&mut hasher);
-    let seed = hasher.finish();
-    let mut calls = Vec::new();
-    let mut search_from = start;
-    while let Some(relative) = content[search_from..].find("invoke") {
-        let at = search_from + relative;
-        let tag = &content[at..];
-        let Some(name) = dsml_tag_attribute(tag, "name") else {
-            search_from = at + "invoke".len();
-            continue;
-        };
-        let Some(open_end) = tag.find('>') else {
-            break;
-        };
-        let body_start = at + open_end + 1;
-        let body_end = dsml_closing_tag(&content[body_start..], "invoke")
-            .map(|offset| body_start + offset)
-            .unwrap_or(content.len());
-        let arguments = dsml_parameters(&content[body_start..body_end]);
-        let index = calls.len();
-        calls.push(LlmToolCall {
-            id: format!("call_dsml_{seed:x}_{index}"),
-            name,
-            arguments,
-            argument_error: None,
-        });
-        // `body_end` falls back to `content.len()` when the closing tag is
-        // missing (a reply truncated by `max_tokens`, or prose that merely
-        // mentions the markup), so this must stay inside the string: the loop
-        // slices `content[search_from..]` and an index past the end panics.
-        search_from = body_end.saturating_add(1).min(content.len());
-        if calls.len() >= 64 {
-            break;
-        }
-    }
-    if calls.is_empty() {
-        None
-    } else {
-        Some((calls, content[..start].trim().to_owned()))
-    }
-}
-
-fn dsml_tag_attribute(tag: &str, name: &str) -> Option<String> {
-    let end = tag.find('>')?;
-    let head = &tag[..end];
-    let needle = format!("{name}=\"");
-    let start = head.find(&needle)? + needle.len();
-    let rest = &head[start..];
-    let end = rest.find('"')?;
-    Some(rest[..end].to_owned())
-}
-
-fn dsml_closing_tag(input: &str, name: &str) -> Option<usize> {
-    let mut from = 0;
-    while let Some(relative) = input[from..].find("</") {
-        let at = from + relative;
-        let head: String = input[at..].chars().take(80).collect();
-        if head.contains(name) {
-            return Some(at);
-        }
-        from = at + 2;
-    }
-    None
-}
-
-fn dsml_parameters(body: &str) -> Value {
-    let mut map = serde_json::Map::new();
-    let mut from = 0;
-    while let Some(relative) = body[from..].find("parameter") {
-        let at = from + relative;
-        let tag = &body[at..];
-        let Some(name) = dsml_tag_attribute(tag, "name") else {
-            from = at + "parameter".len();
-            continue;
-        };
-        let Some(open_end) = tag.find('>') else {
-            break;
-        };
-        let value_start = at + open_end + 1;
-        let value_end = dsml_closing_tag(&body[value_start..], "parameter")
-            .map(|offset| value_start + offset)
-            .unwrap_or(body.len());
-        let raw = &body[value_start..value_end];
-        let is_string = dsml_tag_attribute(tag, "string").as_deref() == Some("true");
-        let value = if is_string {
-            Value::String(raw.to_owned())
-        } else {
-            serde_json::from_str(raw.trim()).unwrap_or_else(|_| Value::String(raw.to_owned()))
-        };
-        map.insert(name, value);
-        from = value_end.saturating_add(1).min(body.len());
-    }
-    Value::Object(map)
 }
 
 #[cfg(test)]
