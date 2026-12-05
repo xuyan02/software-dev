@@ -8,8 +8,8 @@
 # passes. Cargo writes the same edge in several shapes (`[dependencies]`,
 # `[target.'cfg(unix)'.dependencies]`, `[dependencies.<name>]`, a rename inherited from the root's
 # `[workspace.dependencies]`, ...), so each shape is pinned here against a fixture workspace: a
-# shape the parser loses makes a case below stop failing (a denied edge is then taken as legal) or
-# makes the covered case fail.
+# shape the parser loses breaks the chain, so that link's case below and the covered case both
+# fail (the check then reports `has no entry` instead of `denies`).
 #
 # Both halves of the rule are pinned here: an edge the parser reads must be compared against the
 # layer lists (`layer ... denies ...`), and a layer that names no member it cannot reach must be
