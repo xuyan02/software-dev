@@ -16,8 +16,9 @@ allow = [
     # linux capsule), so no single dependency edit removes it from the tree.
     # CDLA-Permissive-2.0 is a permissive data license (it grants the data outright
     # and only asks that modifications be stated), so allowing it is deliberate.
-    # Add `MPL-2.0` here (and drop this line) if a crate ever declares it; nothing in the
-    # tree did when this list was written.
+    # The list is explicit, not "whatever the tree needs": no crate declared MPL-2.0 when
+    # this list was written, so MPL-2.0 is absent, and a crate that starts declaring it
+    # needs its own entry in this list with its own justification next to it.
     "CDLA-Permissive-2.0",
     "Unicode-3.0",
     "Zlib",

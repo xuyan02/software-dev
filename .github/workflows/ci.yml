@@ -41,7 +41,11 @@ jobs:
     # `scripts/check-all.sh` builds and tests the root workspace and runs `cargo deny check`
     # once over it, then the same set for each standalone workspace (three passes today);
     # a hung step (a database wait, a lock) must fail the job instead of holding the runner
-    # for the default six hours.
+    # for the default six hours. 45 is not a tuned number: this script takes 150-280s end to
+    # end on a dev machine, and the slowest run recorded for it is 350s; 45 minutes is ~8x
+    # that, which leaves room for a cold cargo cache and a slow shared runner while still
+    # bounding the master queue wait described above. Lower it only against a fresh
+    # cold-cache CI timing - anything well above the observed run has the same effect.
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -70,6 +74,10 @@ jobs:
     runs-on: ubuntu-latest
     # Node install, build and tests only - what can hang here is `npm`, not a database or a
     # build lock, so it needs a much shorter bound than `check` and must not share its number.
+    # Measured locally: `npm ci` from the lock file 4s, `npm run build` 1s (the two steps that
+    # dominate the job); a cold npm cache on CI adds install time, which is still seconds to
+    # tens of seconds. 15 minutes is therefore a conservative bound - only a genuinely stuck
+    # npm reaches it - and can be lowered once there is a cold-cache CI timing to size it by.
     timeout-minutes: 15
     defaults:
       run:

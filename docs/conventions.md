@@ -28,7 +28,7 @@
 ## Rust 工程
 
 - 共享依赖版本写在根 `[workspace.dependencies]`，成员 crate 用 `.workspace = true`。
-- 根 `rust-toolchain.toml` 固定工具链；`rustfmt.toml`、`clippy.toml`、`deny.toml`（cargo-deny 的 license/公告/重复版本策略）、`deny-layers.toml`（各层依赖方向）也在根目录。
+- 根 `rust-toolchain.toml` 固定工具链；`rustfmt.toml`、`clippy.toml`、`deny.toml`（cargo-deny 的 `licenses` / `advisories` / `multiple-versions` 策略）、`deny-layers.toml`（各层依赖方向）也在根目录。
 - 采用六边形架构：`domain` 是最内层，只依赖 `domain` 自己（按规则需要可以使用 I/O、async 运行时或 Web 框架，见 ADR 0001 的 2026-11-29 修订）；`app` 定义用例和端口，只依赖 `domain`；`adapters` 实现端口；`api-*` 是入站适配器。依赖方向以 `deny-layers.toml` 为权威声明：`scripts/check-deny-coverage.sh` 只保证该声明与 `cargo metadata` 报出的 workspace 内依赖图一致（缺项、多余的条目、层点名自己都失败），因此改依赖方向必须显式改这份声明，diff 里会带上策略改动；方向本身是否合规由评审判定，不是门禁的一步（`cargo-deny` 的 `[bans]` 只能全 workspace 禁用某个 crate，表达不了「某层不得依赖某包」）。
 - 所有公开 API 的 DTO 与领域类型分离，避免把持久化或传输格式泄漏进 domain。
 - 错误用 `thiserror` 定义，边界层再转成用户可见的错误。
@@ -58,7 +58,7 @@ cargo 悄悄改写。所以生成完成后直接 `scripts/check-all.sh` 就是�
 target 与可选依赖），改名（`gl = { package = "graph-lang" }`，包括从 `[workspace.dependencies]` 继承的
 改名）按真实包名计入——手写解析 manifest 会漏掉这些合法写法，规则就有一个门禁看不见的洞。读这份 JSON 需要
 `python3`（CI 的 ubuntu runner 自带，`scripts/bootstrap.sh` 会检查）。`deny.toml` 本身只放 cargo-deny
-能接受的策略（license/公告/重复版本）。
+能接受的策略（`licenses` / `advisories` / `multiple-versions`）。
 
 ## 分支与提交
 
@@ -80,7 +80,7 @@ cargo test --workspace --locked
 锁」的方式让这次变绿；`cargo fmt` 不解析依赖，没有这个参数。）
 
 或 `./scripts/check-all.sh`：门禁只有这一份定义。它依次执行上面三条、`scripts/check-deny-coverage.sh`
-（每一层是否为每个 member 作出取舍）、`cargo deny check`（license/公告/重复版本策略，见
+（每一层是否为每个 member 作出取舍）、`cargo deny check`（`licenses` / `advisories` / `multiple-versions` 策略，见
 `deny.toml`）与 `scripts/check-migrations.sh`（已应用的迁移不可变，见下），再对独立 workspace（见
 `docs/projects.md`）各跑一遍 fmt/clippy/test **与
 `cargo deny check`**——它们的依赖树不在根 `Cargo.lock` 里，根目录那次 deny 看不到它们；独立
