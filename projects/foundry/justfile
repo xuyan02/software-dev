@@ -5,10 +5,11 @@ default: check
 fmt:
     cargo fmt --all
 
-# No recipe here rewrites the tree: `fmt-check` verifies formatting instead of applying it, and
-# `lint`/`test` read `Cargo.lock` with `--locked` (same flags as `scripts/check-all.sh:24-31`), so a
-# member whose manifest gained a dependency without the regenerated lock fails instead of being
-# "fixed" by the run that was meant to check it.
+# No recipe that answers a check rewrites the tree; `fmt` is the one exception, it formats in place.
+# `fmt-check` verifies formatting instead of applying it, and `lint`/`test` read `Cargo.lock` with
+# `--locked` (same flags as `scripts/check-all.sh:24-31`), so a member whose manifest gained a
+# dependency without the regenerated lock fails instead of being "fixed" by the run that was meant
+# to check it.
 fmt-check:
     cargo fmt --all -- --check
 
@@ -21,8 +22,10 @@ test:
 # `check` is the gate, and the gate is one command: the repository's script, which is also what CI
 # and `cargo xtask check` run. It used to be `fmt-check lint test` alone, so `just check` answered
 # green while `deny.toml`'s licenses/advisories, the dependency-direction rule in `deny-layers.toml`,
-# the migration checksums, the two standalone workspaces and the editor build were never looked at -
-# the same "a check by another name is greener than the gate" problem `cargo xtask check` had.
+# the migration checksums and the two standalone workspaces were never looked at - the same "a check
+# by another name is greener than the gate" problem `cargo xtask check` had. The editor build is
+# outside this script either way: `check-all.sh` only prints its three npm commands, and CI's
+# `editor` job is what runs them.
 check:
     bash ../../scripts/check-all.sh
 
