@@ -3587,6 +3587,103 @@ fn a_scanned_round_whose_group_ended_badly_stops_in_its_failure_stage() {
     }
 }
 
+#[test]
+fn a_no_changes_round_whose_group_was_abandoned_stops_in_its_failure_stage() {
+    // The failure guard used to require `scanned`, and the `no_changes` exit sits behind it,
+    // so a round with a `completed` + `result = 'abandoned'` group ended as
+    // `result = 'no_changes'`: the project was told the design space already matches the code
+    // although that group's design never landed. This is exactly the pin-migration shape -
+    // the old `dispatch` parked with its group, the maintainer gave the group up, and the
+    // scanner then reports that the sources did not change. Both exits that report a finished
+    // round (`scanned` and `no_changes`) take the same guard now.
+    let workflow = builtin("design_consistency_maintenance");
+    let scanner = Uuid::now_v7();
+    let parent = with_vars(
+        &workflow,
+        task(
+            "design_consistency_maintenance",
+            TaskState::InProgress,
+            Some("dispatch"),
+        ),
+    );
+    let task_id = parent.id;
+    let state = aggregate(
+        parent,
+        vec![actor(task_id, "scanner", scanner, true)],
+        vec![],
+        vec![group(Uuid::now_v7(), TaskState::Completed, "abandoned")],
+    );
+    let advanced = operation(&workflow, state, "no_changes", scanner);
+    assert_eq!(advanced.task.stage.as_deref(), Some("waiting_failed"));
+    assert_eq!(advanced.task.state, TaskState::Failed);
+    assert_eq!(
+        advanced.task.task_variables.get(crate::RESULT_VARIABLE),
+        Some(&VariableValue::String("failed".to_string()))
+    );
+}
+
+#[test]
+fn a_no_changes_round_whose_group_failed_stops_in_its_failure_stage() {
+    // The same hole from the other side: with a `failed` group the round took the
+    // `no_changes` exit and tried to end as `result = 'no_changes'`, which the completion gate
+    // refuses because a `failed` child is not terminal - the scanner got an error its skill
+    // never describes and the round stayed in `dispatch`. The guard decides before that exit,
+    // so the round stops where the failed group can be retried.
+    let workflow = builtin("design_consistency_maintenance");
+    let scanner = Uuid::now_v7();
+    let parent = with_vars(
+        &workflow,
+        task(
+            "design_consistency_maintenance",
+            TaskState::InProgress,
+            Some("dispatch"),
+        ),
+    );
+    let task_id = parent.id;
+    let state = aggregate(
+        parent,
+        vec![actor(task_id, "scanner", scanner, true)],
+        vec![],
+        vec![group(Uuid::now_v7(), TaskState::Failed, "failed")],
+    );
+    let advanced = operation(&workflow, state, "no_changes", scanner);
+    assert_eq!(advanced.task.stage.as_deref(), Some("waiting_failed"));
+    assert_eq!(advanced.task.state, TaskState::Failed);
+}
+
+#[test]
+fn a_no_changes_round_with_clean_groups_still_ends_as_no_changes() {
+    // The guard only takes rounds whose groups ended badly; a round whose groups all merged is
+    // still a round with nothing to do.
+    let workflow = builtin("design_consistency_maintenance");
+    let scanner = Uuid::now_v7();
+    let parent = with_vars(
+        &workflow,
+        task(
+            "design_consistency_maintenance",
+            TaskState::InProgress,
+            Some("dispatch"),
+        ),
+    );
+    let task_id = parent.id;
+    let state = aggregate(
+        parent,
+        vec![actor(task_id, "scanner", scanner, true)],
+        vec![],
+        vec![
+            group(Uuid::now_v7(), TaskState::Completed, "merged"),
+            group(Uuid::now_v7(), TaskState::Completed, "merged"),
+        ],
+    );
+    let advanced = operation(&workflow, state, "no_changes", scanner);
+    // `ended` is the virtual stage: the round completes and keeps the stage it was in.
+    assert_eq!(advanced.task.state, TaskState::Completed);
+    assert_eq!(
+        advanced.task.result.as_ref().map(TaskResult::as_str),
+        Some("no_changes")
+    );
+}
+
 fn group_reported(
     workflow: &dyn TaskWorkflow,
     state: TaskAggregate,

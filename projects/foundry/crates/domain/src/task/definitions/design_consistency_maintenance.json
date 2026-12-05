@@ -64,7 +64,7 @@
           "to": "waiting"
         },
         {
-          "on": "scanned and (count_failed_children('code_summary_group') > 0 or count_abandoned_children('code_summary_group') > 0)",
+          "on": "(scanned or no_changes) and (count_failed_children('code_summary_group') > 0 or count_abandoned_children('code_summary_group') > 0)",
           "action": "result = 'failed'",
           "to": "waiting_failed"
         },

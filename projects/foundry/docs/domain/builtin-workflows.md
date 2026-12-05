@@ -108,11 +108,15 @@ RFC 0008 的完整生命周期还包括需求基线、变更请求、事故响�
 任务走不到组分支。新建任务的实际路径因此是 `groups_created` →（`scanned` 为真、没有组子任务）`structure_survey`
 → `structure_synthesis` → … → `merge` → `cleanup`。`waiting` 只服务于还有在飞（`pending`/`in_progress`）
 组子任务的轮次：`dispatch` 的第一条出口就是 `count_active_children('code_summary_group') > 0 → waiting`，重试
-重新进入 `dispatch` 时仍有在飞组任务也走它，此时不重扫一遍。扫描完成（`scanned`）且已经没有活跃组时不再
-经过 `waiting`，而在 `dispatch` 里一次判完：有 `failed` 或 `abandoned` 的组 → `waiting_failed`（action 写
-`result = 'failed'`，`retry_to: waiting`），否则 → `structure_survey`。这样组已经全部结束的轮次不会停在
-`waiting`——它只等 `child.state_changed`，而已结束的组再也不会发这个事件，轮次会卡在一个既无角色也无操作的
-阶段。历史任务的组子任务串行执行，依次经过 summary、文风审查、内容审查、合入集成分支和删除组分支。
+重新进入 `dispatch` 时仍有在飞组任务也走它，此时不重扫一遍。扫描完成（`scanned`）或报「没有变化」
+（`no_changes`）、且已经没有活跃组时不再经过 `waiting`，`dispatch` 在 `scanned` / `no_changes` 这两条「本轮
+结束」的出口之前先判组是否正常收尾：有 `failed` 或 `abandoned` 的组 → `waiting_failed`（action 写
+`result = 'failed'`，`retry_to: waiting`）；组都正常合入时才走 `scanned` → `structure_survey`，或
+`no_changes` → `ended` + `result = 'no_changes'`。所以 `no_changes` 只结束「没有组」或「组都正常合入」的
+轮次，不会把一个被放弃/失败的组报成「设计空间已经和代码一致」；这条判据只覆盖这两个出口，扫描还没完成时
+`dispatch` 仍然等 Scanner 的报告。这样组已经全部结束的轮次不会停在 `waiting`——它只等
+`child.state_changed`，而已结束的组再也不会发这个事件，轮次会卡在一个既无角色也无操作的阶段。历史任务的
+组子任务串行执行，依次经过 summary、文风审查、内容审查、合入集成分支和删除组分支。
 
 `scanned` 变量和上面这条不依赖子任务的出口是本版本新发布的语义，只对拿到本版本的任务生效：pin 到更早版本
 的任务继续跑旧 AST，旧版 `groups_created` 的 action 为空、出口只有 `count_children('code_summary_group') > 0`，
@@ -144,7 +148,9 @@ pin 的是没有本出口的旧版本，此时不要重扫，也不要再发 `gr
 Task 和同一 MR）之后重试本轮，`waiting` 重新判定，剩下的组继续执行、集成分支照常审查合入并清理。重试本轮
 时 `waiting` 是按组任务**当前状态**立刻求值一次的，不等事件：`waiting_failed` 期间组报告的
 `child.state_changed` 都被丢弃了，重入后如果还等事件，这一轮就再也不会被求值。所以顺序是「先重试失败的组、
-再重试本轮」——组还是 `failed` 时重试本轮，会立刻又停在 `waiting_failed`，这时再重试组即可。它不用
+再重试本轮」——组还是 `failed` 时重试本轮，会立刻又停在 `waiting_failed`，这时再重试组即可。只剩
+`abandoned` 组时没有这条恢复路径：被放弃的组是 `completed`，不能再 retry，重试本轮只会重新进入 `waiting`
+并再次判成 `waiting_failed`（原地弹回），这类轮次只能 `abandon` 整轮。它不用
 `ended` + `result = 'failed'` 结束，因为那是终态：父任务 `Completed` 之后，仍然 `pending` 的组和已经建好
 的集成分支都再没有阶段能收口（这些组也只能被人工逐个放弃）。`waiting` 的 `child.state_changed` 事件不写
 任何变量，它只是让阶段在组报告状态时重新判定 transition。
