@@ -65,7 +65,8 @@ impl CodeCommentRepository for InMemoryStore {
         // `code_comment_replies.comment_id references code_comments (id) on delete cascade`
         // and `author_id references accounts (id)`: both are re-checked under the write that
         // stores the reply, in the `accounts` -> `code_comments` -> `code_comment_replies`
-        // order `insert_comment` takes them. A reply whose comment had been deleted would
+        // order the comment writers use: `insert_comment` takes the first two, this call
+        // continues with `code_comment_replies`. A reply whose comment had been deleted would
         // otherwise stay in the store, counted by nothing (`thread_view` looks replies up by
         // comment id) and never removed. `id` is the primary key there, so a second reply with
         // the same id is a `Duplicate`.

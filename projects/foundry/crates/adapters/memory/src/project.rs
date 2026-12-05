@@ -518,10 +518,11 @@ mod tests {
     /// projects (id) on delete cascade` and `task_id references tasks (id) on delete cascade` -
     /// and `git_merge_requests` names its task `on delete set null` (`0048`, `0072`), so a
     /// request may name one project while its task belongs to another. The insert calls of both
-    /// repositories check the columns one at a time, so such rows exist. Postgres deletes the project's tasks first: the arche request goes with
-    /// the task, the git request stays without it, and the requests of the deleted project take
-    /// their threads, comments, checks and diff with them even when those rows name the kept
-    /// project - `git_review_threads`/`git_review_comments`/`git_merge_request_checks`/
+    /// repositories check the columns one at a time, so such rows exist. Postgres deletes the
+    /// project's tasks first: the arche request goes with the task, the git request stays
+    /// without it, and the requests of the deleted project take their threads, comments,
+    /// checks and diff with them even when those rows name the kept project -
+    /// `git_review_threads`/`git_review_comments`/`git_merge_request_checks`/
     /// `git_merge_request_diffs` all cascade from `merge_request_id`. Filtering on `project_id`
     /// alone left every one of them behind.
     #[tokio::test]
