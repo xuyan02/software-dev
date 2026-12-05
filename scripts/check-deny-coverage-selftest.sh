@@ -20,97 +20,145 @@ CHECK="$ROOT/scripts/check-deny-coverage.sh"
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 
+# The fixture is a chain, one manifest shape per link: `ws` -> `ren` -> `tab` -> `plain` ->
+# `target` -> `table` -> `builddep` -> `build`. A link the parser loses breaks the chain (the
+# members after it stop being reachable), so the covered case and that link's own case fail;
+# a shape the parser reads twice would make a layer deny a member it reaches and fail too.
 fixture() {
   local dir="$1"
-  mkdir -p "$dir/top" "$dir/mid" "$dir/leaf" "$dir/side"
+  mkdir -p "$dir"/{ws,ren,tab,plain,target,table,builddep,build}
   cat >"$dir/Cargo.toml" <<'EOF'
 [workspace]
 resolver = "3"
 
 members = [
-    "top",
-    "mid",
-    "leaf",
-    "side",
+    "ws",
+    "ren",
+    "tab",
+    "plain",
+    "target",
+    "table",
+    "builddep",
+    "build",
 ]
 EOF
-  # `top` depends on `side` through a plain `name.workspace = true` line and on `mid` through a
-  # target-specific table; `mid` depends on `leaf` through `[dependencies.<name>]` and on `side`
-  # through `[build-dependencies.<name>]`. Every shape the parser has to read is in this graph.
-  cat >"$dir/top/Cargo.toml" <<'EOF'
+  # Spaces inside the table header and a quoted dependency key.
+  cat >"$dir/ws/Cargo.toml" <<'EOF'
 [package]
-name = "top"
+name = "ws"
+version.workspace = true
+
+[ dependencies ]
+"ren" = { path = "../ren" }
+EOF
+  # A `package = ...` rename on the dependency's own line.
+  cat >"$dir/ren/Cargo.toml" <<'EOF'
+[package]
+name = "ren"
 version.workspace = true
 
 [dependencies]
-side.workspace = true
+alias = { package = "tab", path = "../tab" }
+EOF
+  # The same rename as a table, with spaces inside the dotted header.
+  cat >"$dir/tab/Cargo.toml" <<'EOF'
+[package]
+name = "tab"
+version.workspace = true
+
+[ dev-dependencies.tab_alias ]
+package = "plain"
+path = "../plain"
+EOF
+  # A plain `name.workspace = true` line.
+  cat >"$dir/plain/Cargo.toml" <<'EOF'
+[package]
+name = "plain"
+version.workspace = true
+
+[dependencies]
+target.workspace = true
+EOF
+  # A target-specific dependency table.
+  cat >"$dir/target/Cargo.toml" <<'EOF'
+[package]
+name = "target"
+version.workspace = true
 
 [target.'cfg(unix)'.dependencies]
-mid.workspace = true
+table.workspace = true
 EOF
-  cat >"$dir/mid/Cargo.toml" <<'EOF'
+  # The dependency as a table of its own.
+  cat >"$dir/table/Cargo.toml" <<'EOF'
 [package]
-name = "mid"
+name = "table"
 version.workspace = true
 
-[dependencies.leaf]
-path = "../leaf"
-
-[build-dependencies.side]
-path = "../side"
+[dependencies.builddep]
+path = "../builddep"
 EOF
-  cat >"$dir/leaf/Cargo.toml" <<'EOF'
+  # The same, as a build dependency.
+  cat >"$dir/builddep/Cargo.toml" <<'EOF'
 [package]
-name = "leaf"
+name = "builddep"
 version.workspace = true
+
+[build-dependencies.build]
+path = "../build"
 EOF
-  cat >"$dir/side/Cargo.toml" <<'EOF'
+  cat >"$dir/build/Cargo.toml" <<'EOF'
 [package]
-name = "side"
+name = "build"
 version.workspace = true
 EOF
 }
 
-# `top` reaches everything, `mid` reaches mid/leaf/side, `leaf` and `side` reach only
-# themselves. The two arguments are the entries of the `top` and `mid` layers; `leaf` and
-# `side` deny what they cannot see, which is fixed.
-deny_toml() {
-  local file="$1" top="$2" mid="$3"
-  cat >"$file" <<EOF
-# Fixture for scripts/check-deny-coverage-selftest.sh: one layer per member, so a missing or an
-# extra entry is the only way this file can be inconsistent.
-crates = [
-  { name = "top", deny = [
-$top
-  ] },
-  { name = "mid", deny = [
-$mid
-  ] },
-  { name = "leaf", deny = [
-      { name = "mid" },
-      { name = "side" },
-      { name = "top" },
-  ] },
-  { name = "side", deny = [
-      { name = "leaf" },
-      { name = "mid" },
-      { name = "top" },
-  ] },
-]
-EOF
+# `deny_of` holds one layer per member. The chain means a member reaches the links after it and
+# nothing before it, so each layer denies exactly the members earlier in the chain; the check
+# has to reproduce that closure from the manifests.
+order=(ws ren tab plain target table builddep build)
+declare -A deny_of=()
+reset_deny() {
+  local i j
+  deny_of=()
+  for ((i = 0; i < ${#order[@]}; i++)); do
+    deny_of[${order[i]}]=""
+    for ((j = 0; j < i; j++)); do
+      deny_of[${order[i]}]+="${order[j]} "
+    done
+  done
 }
 
-# A fresh copy of the fixture, so each case starts from the same graph and its own deny.toml.
-case_dir() {
-  local dir="$tmp/$1"
+write_deny_toml() {
+  local file="$1" layer entry
+  {
+    echo "# Fixture for scripts/check-deny-coverage-selftest.sh: one layer per member, so a"
+    echo "# missing or an extra entry is the only way this file can be inconsistent."
+    echo "crates = ["
+    for layer in "${order[@]}"; do
+      echo "  { name = \"$layer\", deny = ["
+      for entry in ${deny_of[$layer]}; do
+        echo "      { name = \"$entry\" },"
+      done
+      echo "  ] },"
+    done
+    echo "]"
+  } >"$file"
+}
+
+# One case: a fresh copy of the fixture, the default deny lists of the chain with `layer`'s
+# list also naming `denied` (when given), then one run of the check expected to exit `want_rc`
+# and to print `want_text` when it is not empty.
+case_run() {
+  local label="$1" layer="$2" denied="$3" want_rc="$4" want_text="$5"
+  local dir out rc=0
+  dir="$tmp/$label"
   cp -R "$tmp/base" "$dir"
-  printf '%s\n' "$dir"
-}
-
-# Assert one run of the check: the exit code and, when given, a substring of the output.
-expect() {
-  local label="$1" want_rc="$2" want_text="$3" dir="$4"
-  local out rc=0
+  reset_deny
+  if [[ -n "$layer" ]]; then
+    deny_of["$layer"]+="$denied "
+  fi
+  write_deny_toml "$dir/deny.toml"
   out="$("$CHECK" "$dir" 2>&1)" || rc=$?
   if [[ "$rc" -ne "$want_rc" ]]; then
     echo "FAIL: $label: expected exit $want_rc, got $rc" >&2
@@ -128,33 +176,22 @@ expect() {
 fixture "$tmp/base"
 status=0
 
-covered='      { name = "top" },'
-dir="$(case_dir covered)"
-deny_toml "$dir/deny.toml" "" "$covered"
-expect "plain, target and table dependencies are all read" 0 \
-  "every layer names every workspace member it cannot see" "$dir" || status=1
-
-dir="$(case_dir top-denies-mid)"
-deny_toml "$dir/deny.toml" '      { name = "mid" },' "$covered"
-expect "a [target.'cfg(unix)'.dependencies] edge is an edge" 1 \
-  "layer top denies mid, which it depends on" "$dir" || status=1
-
-dir="$(case_dir top-denies-side)"
-deny_toml "$dir/deny.toml" '      { name = "side" },' "$covered"
-expect "a name.workspace = true edge is an edge" 1 \
-  "layer top denies side, which it depends on" "$dir" || status=1
-
-dir="$(case_dir mid-denies-leaf)"
-deny_toml "$dir/deny.toml" "" "$covered
-      { name = \"leaf\" },"
-expect "a [dependencies.<name>] edge is an edge" 1 \
-  "layer mid denies leaf, which it depends on" "$dir" || status=1
-
-dir="$(case_dir mid-denies-side)"
-deny_toml "$dir/deny.toml" "" "$covered
-      { name = \"side\" },"
-expect "a [build-dependencies.<name>] edge is an edge" 1 \
-  "layer mid denies side, which it depends on" "$dir" || status=1
+case_run covered "" "" 0 \
+  "every layer names every workspace member it cannot see" || status=1
+case_run ws-denies-ren ws ren 1 \
+  "layer ws denies ren, which it depends on" || status=1
+case_run ren-denies-tab ren tab 1 \
+  "layer ren denies tab, which it depends on" || status=1
+case_run tab-denies-plain tab plain 1 \
+  "layer tab denies plain, which it depends on" || status=1
+case_run plain-denies-target plain target 1 \
+  "layer plain denies target, which it depends on" || status=1
+case_run target-denies-table target table 1 \
+  "layer target denies table, which it depends on" || status=1
+case_run table-denies-builddep table builddep 1 \
+  "layer table denies builddep, which it depends on" || status=1
+case_run builddep-denies-build builddep build 1 \
+  "layer builddep denies build, which it depends on" || status=1
 
 if (( status != 0 )); then
   echo "error: scripts/check-deny-coverage.sh no longer reads every manifest shape" >&2

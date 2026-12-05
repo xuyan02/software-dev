@@ -22,9 +22,10 @@
 # `dev-dependencies` and `build-dependencies` of each member, read from the manifests - which
 # is what `cargo deny check` checks against, and why a direct dependency alone is not enough.
 # Cargo accepts several shapes for those edges (a `[target.'cfg(unix)'.dependencies]` table, a
-# `[dependencies.<name>]` table, ...) and `internal_deps` reads all of them; missing one would
-# not fail this check, it would silently remove the edge from the closure, so the shapes are
-# pinned by `scripts/check-deny-coverage-selftest.sh` (run by `scripts/check-all.sh` too).
+# `[dependencies.<name>]` table, quoted keys, spaces inside the header, a `package = "..."`
+# rename, ...) and `internal_deps` reads all of them; missing one would not fail this check, it
+# would silently remove the edge from the closure, so the shapes are pinned by
+# `scripts/check-deny-coverage-selftest.sh` (run by `scripts/check-all.sh` too).
 #
 # `scripts/new-project.sh` writes each new package name into every layer's list, so a
 # generated project starts out denied where the others are.
@@ -92,15 +93,34 @@ is_member() {
 #   [target.x86_64-unknown-linux-gnu.dependencies]
 #   [dependencies.<name>]              the dependency as a table of its own
 #   [dev-dependencies.<name>] / [build-dependencies.<name>]   the same, other kinds
+#   [ dependencies ]                   spaces around the keys are ignored, as TOML allows
+#   "name" = ... / 'name' = ...        a quoted key names the same dependency
+#   alias = { package = "name", ... }  the edge goes to `name`, not to the local alias
+#   [dependencies.alias] + package = "name"     the same rename, written as a table
 #
-# So the header is split on `.` after its quotes are dropped (the target scopes are quoted
-# keys), and a segment named `dependencies` / `dev-dependencies` / `build-dependencies` starts
-# a dependency table: as the last segment the table holds `name = ...` lines, with segments
-# after it the segment itself is the dependency name.
+# So the header is split on `.` outside quotes (the target scopes are quoted keys that may
+# themselves contain dots), each segment is stripped of spaces and quotes, and a segment named
+# `dependencies` / `dev-dependencies` / `build-dependencies` starts a dependency table: as the
+# last segment the table holds the `key = ...` lines, with segments after it the next segment
+# is the dependency name. `package = "..."` names the real package behind a local alias.
 internal_deps() {
   local manifest="$1"
   [[ -n "$manifest" ]] || return 0
   awk -v sq="'" '
+    function trim(s) {
+      gsub(/^[[:space:]]+/, "", s)
+      gsub(/[[:space:]]+$/, "", s)
+      return s
+    }
+    # A key may be written bare, double-quoted or literal ('...'); all three name it.
+    function unquote(s,   first, last) {
+      s = trim(s)
+      first = substr(s, 1, 1)
+      last = substr(s, length(s), 1)
+      if (length(s) >= 2 && ((first == "\"" && last == "\"") || (first == sq && last == sq)))
+        s = substr(s, 2, length(s) - 2)
+      return s
+    }
     # A trailing # starts a comment in a table header, unless it is inside a quoted key such
     # as the target scope, so the quotes are tracked.
     function uncomment(line,   i, c, quote, out) {
@@ -123,29 +143,112 @@ internal_deps() {
       }
       return out
     }
+    # Split a table header into key segments on `.` outside quotes, so a quoted target scope
+    # keeps its dots. The segments land in SEG; the count is returned.
+    function keypath(header,   i, c, quote, cur, n) {
+      n = 1
+      cur = ""
+      quote = ""
+      for (i = 1; i <= length(header); i++) {
+        c = substr(header, i, 1)
+        if (quote != "") {
+          if (c == quote) quote = ""
+          cur = cur c
+          continue
+        }
+        if (c == "\"" || c == sq) {
+          quote = c
+          cur = cur c
+          continue
+        }
+        if (c == ".") {
+          SEG[n++] = unquote(cur)
+          cur = ""
+          continue
+        }
+        cur = cur c
+      }
+      SEG[n] = unquote(cur)
+      return n
+    }
+    function flush_pending() {
+      if (pending != "") print pending
+      pending = ""
+    }
+    # The dependency name a `key = ...` / `key.workspace = ...` line declares, or "".
+    function deps_key(line,   s, c, quote, i, key, closed) {
+      s = line
+      sub(/^[[:space:]]+/, "", s)
+      c = substr(s, 1, 1)
+      if (c == "\"" || c == sq) {
+        quote = c
+        key = ""
+        closed = 0
+        for (i = 2; i <= length(s); i++) {
+          c = substr(s, i, 1)
+          if (c == quote) {
+            closed = 1
+            break
+          }
+          key = key c
+        }
+        if (!closed) return ""
+        s = substr(s, i + 1)
+      } else if (match(s, /^[A-Za-z0-9_-]+/)) {
+        key = substr(s, 1, RLENGTH)
+        s = substr(s, RLENGTH + 1)
+      } else {
+        return ""
+      }
+      if (s !~ /^[[:space:]]*(\.|=)/) return ""
+      return key
+    }
+    # The value of a `package = "..."` rename on the line, or "".
+    function package_name(line,   pat, rest, quote, i, c, out) {
+      pat = "package[[:space:]]*=[[:space:]]*[\"" sq "]"
+      if (!match(line, pat)) return ""
+      rest = substr(line, RSTART + RLENGTH - 1)
+      quote = substr(rest, 1, 1)
+      out = ""
+      for (i = 2; i <= length(rest); i++) {
+        c = substr(rest, i, 1)
+        if (c == quote) return out
+        out = out c
+      }
+      return ""
+    }
     /^[[:space:]]*\[/ {
-      header = uncomment($0)
-      sub(/^[[:space:]]*\[/, "", header)
-      sub(/\][[:space:]]*$/, "", header)
-      gsub(/"/, "", header)
-      gsub(sq, "", header)
-      count = split(header, segment, "\\.")
+      flush_pending()
       in_deps = 0
+      header = uncomment($0)
+      sub(/^[[:space:]]*\[+/, "", header)
+      sub(/\]+[[:space:]]*$/, "", header)
+      count = keypath(header)
       for (i = 1; i <= count; i++) {
-        if (segment[i] != "dependencies" && segment[i] != "dev-dependencies" && segment[i] != "build-dependencies") continue
+        if (SEG[i] != "dependencies" && SEG[i] != "dev-dependencies" && SEG[i] != "build-dependencies") continue
         if (i == count) {
           in_deps = 1
         } else {
-          print segment[i + 1]
+          pending = SEG[i + 1]
         }
         break
       }
       next
     }
-    in_deps && /^[[:space:]]*[A-Za-z0-9_-]+[[:space:]]*(\.|=)/ {
-      match($0, /[A-Za-z0-9_-]+/)
-      print substr($0, RSTART, RLENGTH)
+    in_deps {
+      line = uncomment($0)
+      key = deps_key(line)
+      if (key == "") next
+      # A dependency may itself be named `package`; only a `package = ...` key renames one.
+      pkg = (key == "package" ? "" : package_name(line))
+      print (pkg != "" ? pkg : key)
+      next
     }
+    pending != "" && /^[[:space:]]*package[[:space:]]*=/ {
+      pkg = package_name(uncomment($0))
+      if (pkg != "") pending = pkg
+    }
+    END { flush_pending() }
   ' "$manifest"
 }
 
