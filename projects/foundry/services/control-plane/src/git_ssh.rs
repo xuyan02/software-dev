@@ -360,6 +360,12 @@ impl GitSsh {
             .arg("-C")
             .arg(&repo)
             .args([
+                // A transfer that falls below 1 KiB/s for a minute is a dead
+                // connection, not a slow one: abort instead of hanging forever.
+                "-c",
+                "http.lowSpeedLimit=1024",
+                "-c",
+                "http.lowSpeedTime=60",
                 "fetch",
                 "--progress",
                 "--prune",
@@ -368,7 +374,11 @@ impl GitSsh {
                 &refspec,
             ])
             .env("GIT_TERMINAL_PROMPT", "0")
-            .env("GIT_SSH_COMMAND", "ssh -oBatchMode=yes")
+            .env(
+                "GIT_SSH_COMMAND",
+                "ssh -oBatchMode=yes -oConnectTimeout=30 \
+                 -oServerAliveInterval=30 -oServerAliveCountMax=4",
+            )
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
@@ -408,10 +418,14 @@ impl GitSsh {
         let mut last_progress: Option<u8> = Some(0);
         let mut last_detail = "连接上游仓库".to_string();
         let mut last_write = Instant::now() - Duration::from_secs(1);
+        // A connection can stay ESTABLISHED while the peer stops sending. Git has no
+        // read timeout of its own, so without this the import hangs forever at the
+        // last reported percentage.
+        const STALL_TIMEOUT: Duration = Duration::from_secs(5 * 60);
         loop {
-            let read = match stderr.read(&mut chunk).await {
-                Ok(read) => read,
-                Err(error) => {
+            let read = match tokio::time::timeout(STALL_TIMEOUT, stderr.read(&mut chunk)).await {
+                Ok(Ok(read)) => read,
+                Ok(Err(error)) => {
                     let _ = self
                         .write_import(
                             project_id,
@@ -419,6 +433,23 @@ impl GitSsh {
                             0,
                             "读取 git 输出失败",
                             &error.to_string(),
+                        )
+                        .await;
+                    return;
+                }
+                Err(_) => {
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
+                    let _ = self
+                        .write_import(
+                            project_id,
+                            "failed",
+                            last_progress.unwrap_or(0),
+                            "上游仓库长时间没有响应",
+                            &format!(
+                                "git fetch produced no output for {}s",
+                                STALL_TIMEOUT.as_secs()
+                            ),
                         )
                         .await;
                     return;

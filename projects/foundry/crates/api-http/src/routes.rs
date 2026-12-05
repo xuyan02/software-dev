@@ -4622,22 +4622,21 @@ async fn render_workflows(
                         || foundry_domain::builtin_title(workflow.id.as_str()).is_none()
                 });
                 let now = OffsetDateTime::now_utc();
-                workflows.extend(
-                    file_workflows
-                        .into_iter()
-                        .map(|workflow| foundry_domain::WorkflowDefinition {
-                            id: WorkflowId::new(workflow.id),
-                            title: workflow.title,
-                            owner: WorkflowOwner::Platform,
-                            latest_version: Some(workflow.version),
-                            draft_revision: None,
-                            editable: false,
-                            created_at: now,
-                            updated_at: now,
-                        }),
-                );
+                workflows.extend(file_workflows.into_iter().map(|workflow| {
+                    foundry_domain::WorkflowDefinition {
+                        id: WorkflowId::new(workflow.id),
+                        title: workflow.title,
+                        owner: WorkflowOwner::Platform,
+                        latest_version: Some(workflow.version),
+                        draft_revision: None,
+                        editable: false,
+                        created_at: now,
+                        updated_at: now,
+                    }
+                }));
             }
-            workflows.sort_by(|left, right| left.title.cmp(&right.title).then(left.id.cmp(&right.id)));
+            workflows
+                .sort_by(|left, right| left.title.cmp(&right.title).then(left.id.cmp(&right.id)));
             Html(foundry_web::workflows_page(
                 &session.context,
                 &workflows,

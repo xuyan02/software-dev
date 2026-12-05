@@ -148,11 +148,9 @@ impl PostgresAgentAdmin {
                 version: task.workflow_version,
             })
             .await?
-            .ok_or_else(|| {
-                ServiceError::NotFoundNamed {
-                    kind: "workflow",
-                    id: format!("{}@{}", task.workflow, task.workflow_version),
-                }
+            .ok_or_else(|| ServiceError::NotFoundNamed {
+                kind: "workflow",
+                id: format!("{}@{}", task.workflow, task.workflow_version),
             })?;
         match definition
             .roles()

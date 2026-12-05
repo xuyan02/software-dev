@@ -33,6 +33,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::Mutex;
+use tracing::Instrument;
 use uuid::Uuid;
 
 #[derive(Debug, Parser)]
@@ -131,8 +132,9 @@ impl Config {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    foundry_shared::init_agent_tracing(
+    foundry_shared::init_agent_tracing_with_agent_files(
         "foundry_agentd=info,foundry_agent_runtime=info,graph_lang=info",
+        foundry_shared::AgentLogFiles::default_dir(),
     );
     #[cfg(target_os = "linux")]
     {
@@ -355,43 +357,49 @@ fn start_worker(
     token: String,
 ) -> Worker {
     let worker_store = Arc::clone(&store);
-    let task = tokio::spawn(async move {
-        let prepared = prepare_worker(
-            Arc::clone(&worker_store),
-            config.clone(),
-            agent_id,
-            project_id,
-            token.clone(),
-        )
-        .await;
-        let (definition, model, shell) = match prepared {
-            Ok(prepared) => prepared,
-            Err(error) => {
-                tracing::warn!(agent_id = %agent_id, %error, "agent worker failed to start");
-                // The supervisor recorded the agent as starting when it added
-                // it; this is what turns that into a visible failure.
-                let _ = worker_store
-                    .agent_process_failed(agent_id, &error.to_string())
-                    .await;
-                return;
+    // The span carries the id the per-agent log layer needs to route this
+    // worker's events away from the shared agentd stream.
+    let span = tracing::info_span!("agent", agent_id = %agent_id);
+    let task = tokio::spawn(
+        async move {
+            let prepared = prepare_worker(
+                Arc::clone(&worker_store),
+                config.clone(),
+                agent_id,
+                project_id,
+                token.clone(),
+            )
+            .await;
+            let (definition, model, shell) = match prepared {
+                Ok(prepared) => prepared,
+                Err(error) => {
+                    tracing::warn!(agent_id = %agent_id, %error, "agent worker failed to start");
+                    // The supervisor recorded the agent as starting when it added
+                    // it; this is what turns that into a visible failure.
+                    let _ = worker_store
+                        .agent_process_failed(agent_id, &error.to_string())
+                        .await;
+                    return;
+                }
+            };
+
+            let _ = worker_store.agent_process_idle(agent_id).await;
+            let result = run_agent_watcher(
+                Arc::clone(&worker_store),
+                &config,
+                &definition,
+                &token,
+                model,
+                shell,
+            )
+            .await;
+
+            if let Err(error) = result {
+                tracing::warn!(agent_id = %agent_id, %error, "agent worker stopped");
             }
-        };
-
-        let _ = worker_store.agent_process_idle(agent_id).await;
-        let result = run_agent_watcher(
-            Arc::clone(&worker_store),
-            &config,
-            &definition,
-            &token,
-            model,
-            shell,
-        )
-        .await;
-
-        if let Err(error) = result {
-            tracing::warn!(agent_id = %agent_id, %error, "agent worker stopped");
         }
-    });
+        .instrument(span),
+    );
 
     Worker { task }
 }
@@ -813,7 +821,11 @@ impl Shell for CapsuleShell {
         );
         let last_output = Arc::new(AtomicU64::new(now_millis()));
         let activity = Arc::clone(&last_output);
+        // Stream callbacks run outside the worker future, so carry the agent
+        // span into them explicitly for per-agent log routing.
+        let span = tracing::Span::current();
         let future = self.capsule.exec_streaming(command, move |_stream, line| {
+            let _entered = span.enter();
             activity.store(now_millis(), Ordering::Relaxed);
             if !line.is_empty() {
                 tracing::info!(target: "foundry_agentd::shell", "{}", redact_log_line(line));

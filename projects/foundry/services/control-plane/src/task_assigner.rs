@@ -9,8 +9,8 @@ use foundry_app::{
     AccountFilter, AccountRepository, AgentAdminUseCases, ServiceError, TaskUseCases,
 };
 use foundry_domain::{
-    Account, AccountKind, AccountRole, AccountStatus, AssignAgentToTask,
-    CreateAgentFromTemplate, OperationName, RoleKey, RoleKind, START_OPERATION,
+    Account, AccountKind, AccountRole, AccountStatus, AssignAgentToTask, CreateAgentFromTemplate,
+    OperationName, RoleKey, RoleKind, START_OPERATION,
 };
 use std::sync::Arc;
 use std::time::Duration;
@@ -57,9 +57,7 @@ async fn assign_ready_tasks(
     let actor = admin.actor();
     for task in agents.ready_tasks(actor.clone(), None).await? {
         let mut can_start = true;
-        let mut project_agents = agents
-            .agents(actor.clone(), Some(task.project_id))
-            .await?;
+        let mut project_agents = agents.agents(actor.clone(), Some(task.project_id)).await?;
 
         for role in &task.roles {
             match role.kind {

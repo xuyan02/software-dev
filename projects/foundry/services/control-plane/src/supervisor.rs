@@ -466,10 +466,6 @@ impl AgentSupervisor {
             return Err("agentd exited while the agent was being added".to_string());
         }
         self.agent_process.lock().await.insert(id, process_id);
-        // The console reads one log per agent. A shared process writes one
-        // stream, so point every hosted agent at that stream until per-agent
-        // log routing exists.
-        self.link_agent_log(id, &self.agent_logs.path(&format!("agentd-{process_id}")));
         tracing::info!(agent_id = %id, pid, "agent started in agentd");
 
         // The stop may have arrived after the marker check and before the Add.
@@ -640,22 +636,6 @@ impl AgentSupervisor {
         )
         .await;
         agents.lock().await.remove(&id);
-    }
-
-    /// Point an agent's log file at the shared agentd process log.
-    fn link_agent_log(&self, id: Uuid, target: &Path) {
-        #[cfg(unix)]
-        {
-            let path = self.agent_logs.path(&id.to_string());
-            let _ = std::fs::remove_file(&path);
-            if let Err(error) = std::os::unix::fs::symlink(target, &path) {
-                tracing::warn!(agent_id = %id, %error, "cannot link the agent log to the process log");
-            }
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = (id, target);
-        }
     }
 
     /// Stop an agentd process once no agent is placed in it.

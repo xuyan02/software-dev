@@ -624,6 +624,189 @@ pub fn init_agent_tracing(default_filter: &str) {
         .try_init();
 }
 
+/// Agentd tracing that also writes each agent's events to its own log file.
+///
+/// One agentd process hosts every agent, so its stdout is one interleaved
+/// stream. The console shows one log per agent, and this layer copies the
+/// events emitted inside an `agent_id` span to `<agent-id>.log`.
+pub fn init_agent_tracing_with_agent_files(default_filter: &str, directory: impl Into<PathBuf>) {
+    use tracing_subscriber::layer::SubscriberExt;
+    use tracing_subscriber::util::SubscriberInitExt;
+
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(default_filter));
+    let registry = tracing_subscriber::registry()
+        .with(filter)
+        .with(
+            tracing_subscriber::fmt::layer()
+                .without_time()
+                .with_level(false)
+                .with_target(false)
+                .with_file(false)
+                .with_line_number(false)
+                .with_ansi(false),
+        )
+        .with(AgentFileLayer::new(directory.into()));
+    let _ = registry.try_init();
+}
+
+/// Per-agent log files are rotated at this size; the console reads
+/// `<id>.log` and `<id>.log.1` as one history.
+const AGENT_LOG_ROTATE_BYTES: u64 = 16 * 1024 * 1024;
+
+/// The agent id carried by a worker's span.
+struct AgentSpan(String);
+
+struct AgentFileLayer {
+    directory: PathBuf,
+    files: std::sync::Mutex<std::collections::HashMap<String, std::fs::File>>,
+}
+
+impl AgentFileLayer {
+    fn new(directory: PathBuf) -> Self {
+        Self {
+            directory,
+            files: std::sync::Mutex::new(std::collections::HashMap::new()),
+        }
+    }
+
+    fn write(&self, agent_id: &str, line: &str) {
+        use std::io::Write as _;
+
+        let mut files = match self.files.lock() {
+            Ok(files) => files,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if !files.contains_key(agent_id) {
+            match open_agent_log(&self.directory, agent_id) {
+                Some(file) => {
+                    files.insert(agent_id.to_string(), file);
+                }
+                None => return,
+            }
+        }
+        if let Some(file) = files.get_mut(agent_id) {
+            let _ = file.write_all(line.as_bytes());
+        }
+    }
+}
+
+fn open_agent_log(directory: &Path, agent_id: &str) -> Option<std::fs::File> {
+    let _ = std::fs::create_dir_all(directory);
+    let path = directory.join(format!("{agent_id}.log"));
+    // The control plane used to point this path at the shared agentd log.
+    // Replace that link instead of appending into it.
+    if let Ok(metadata) = std::fs::symlink_metadata(&path)
+        && metadata.file_type().is_symlink()
+    {
+        let _ = std::fs::remove_file(&path);
+    }
+    if let Ok(metadata) = std::fs::metadata(&path)
+        && metadata.len() > AGENT_LOG_ROTATE_BYTES
+    {
+        let _ = std::fs::rename(&path, path.with_extension("log.1"));
+    }
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .ok()
+}
+
+impl<S> tracing_subscriber::layer::Layer<S> for AgentFileLayer
+where
+    S: tracing::Subscriber + for<'lookup> tracing_subscriber::registry::LookupSpan<'lookup>,
+{
+    fn on_new_span(
+        &self,
+        attributes: &tracing::span::Attributes<'_>,
+        id: &tracing::span::Id,
+        context: tracing_subscriber::layer::Context<'_, S>,
+    ) {
+        use tracing::field::{Field, Visit};
+
+        struct AgentId(Option<String>);
+
+        impl Visit for AgentId {
+            fn record_str(&mut self, field: &Field, value: &str) {
+                if field.name() == "agent_id" {
+                    self.0 = Some(value.to_string());
+                }
+            }
+
+            fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+                if field.name() == "agent_id" && self.0.is_none() {
+                    self.0 = Some(format!("{value:?}"));
+                }
+            }
+        }
+
+        let mut visitor = AgentId(None);
+        attributes.record(&mut visitor);
+        if let Some(agent_id) = visitor.0
+            && let Some(span) = context.span(id)
+        {
+            span.extensions_mut().insert(AgentSpan(agent_id));
+        }
+    }
+
+    fn on_event(
+        &self,
+        event: &tracing::Event<'_>,
+        context: tracing_subscriber::layer::Context<'_, S>,
+    ) {
+        use tracing::field::{Field, Visit};
+
+        let Some(scope) = context.event_scope(event) else {
+            return;
+        };
+        let mut agent_id = None;
+        for span in scope.from_root() {
+            if let Some(value) = span.extensions().get::<AgentSpan>() {
+                agent_id = Some(value.0.clone());
+            }
+        }
+        let Some(agent_id) = agent_id else {
+            return;
+        };
+
+        #[derive(Default)]
+        struct Line {
+            message: String,
+            fields: String,
+        }
+
+        impl Visit for Line {
+            fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+                if field.name() == "message" {
+                    let _ =
+                        std::fmt::Write::write_fmt(&mut self.message, format_args!("{value:?}"));
+                } else {
+                    if !self.fields.is_empty() {
+                        self.fields.push(' ');
+                    }
+                    let _ = std::fmt::Write::write_fmt(
+                        &mut self.fields,
+                        format_args!("{}={value:?}", field.name()),
+                    );
+                }
+            }
+        }
+
+        let mut line = Line::default();
+        event.record(&mut line);
+        let mut text = line.message;
+        if !line.fields.is_empty() {
+            if !text.is_empty() {
+                text.push(' ');
+            }
+            text.push_str(&line.fields);
+        }
+        text.push('\n');
+        self.write(&agent_id, &text);
+    }
+}
+
 /// Remove the tracing prefix from captured agent log lines.
 ///
 /// Old log files still contain `timestamp LEVEL target: message`; the viewer
@@ -1017,6 +1200,34 @@ plain output\n";
         logs.rotate_if_larger("agent", 5).unwrap();
         assert!(!path.exists());
         assert!(path.with_extension("log.1").exists());
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn routes_events_inside_an_agent_span_to_that_agents_log() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "foundry-agent-routing-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        init_agent_tracing_with_agent_files("info", dir.clone());
+
+        let agent = "01a24583-1c37-716d-a489-0f4b96f97243";
+        {
+            let span = tracing::info_span!("agent", agent_id = %agent);
+            let _entered = span.enter();
+            tracing::info!(task_id = "t1", "agent task started");
+        }
+        tracing::info!("shared line");
+
+        let text = std::fs::read_to_string(dir.join(format!("{agent}.log"))).unwrap();
+        assert!(text.contains("agent task started"), "{text}");
+        assert!(text.contains("task_id=\"t1\""), "{text}");
+        assert!(!text.contains("shared line"), "{text}");
 
         std::fs::remove_dir_all(&dir).ok();
     }

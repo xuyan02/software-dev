@@ -3089,8 +3089,11 @@ pub fn project_git_import_page(
         errorEl.textContent = status.error || "";
         errorEl.style.display = status.error ? "" : "none";
       }}
-    }} catch (_) {{}}
-    setTimeout(tick, 2000);
+    }} catch (_) {{
+      // A transient failure must not stop the page from catching up later.
+    }} finally {{
+      setTimeout(tick, 2000);
+    }}
   }}
   setTimeout(tick, 2000);
 }})();
