@@ -30,6 +30,7 @@ pub mod foundry_merge_request;
 pub mod foundry_project;
 pub mod foundry_task_tools;
 pub mod git_merge_request;
+pub mod graph_run;
 pub mod image;
 pub mod integration_test;
 pub mod interaction_merge_request;

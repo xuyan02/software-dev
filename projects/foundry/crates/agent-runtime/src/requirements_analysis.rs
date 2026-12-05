@@ -87,8 +87,8 @@ pub async fn run(
     // `work` only declares `started`/`completed`, so a failed self-check has to
     // leave a trace: `run_graph_with` writes the task comment and sends the
     // platform `failed` operation, which is what makes the round retryable.
-    crate::quality_stage::run_graph_with(
-        crate::quality_stage::GraphRun {
+    crate::graph_run::run_graph_with(
+        crate::graph_run::GraphRun {
             graph: agent.graph,
             agent_id: "requirement-analysis",
             llm_nodes: &[ANALYSIS_NODE],

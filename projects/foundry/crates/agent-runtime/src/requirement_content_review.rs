@@ -80,10 +80,10 @@ pub async fn run(
     let agent = RequirementContentReviewAgent::new(Arc::clone(&shell), system, user)
         .map_err(|error| RunError::Graph(error.to_string()))?;
     // How a graph run is assembled (filtered tools, context variables, usage
-    // logging, failure reporting) belongs to `quality_stage::run_graph_with`;
+    // logging, failure reporting) belongs to `graph_run::run_graph_with`;
     // this module only says which node and input variable it uses.
-    crate::quality_stage::run_graph_with(
-        crate::quality_stage::GraphRun {
+    crate::graph_run::run_graph_with(
+        crate::graph_run::GraphRun {
             graph: agent.graph,
             agent_id: "requirement-content-review",
             llm_nodes: &[REVIEW_NODE],
