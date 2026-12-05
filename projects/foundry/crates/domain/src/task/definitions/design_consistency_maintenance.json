@@ -33,7 +33,7 @@
         {
           "name": "groups_created",
           "display_name": "扫描完成",
-          "description": "基础同步、变化扫描和分组完成。本轮有 code_summary_group 子任务时进入 waiting 等它们结束，没有这类子任务时同样发送本操作，直接进入结构盘点。",
+          "description": "基础同步和变化扫描完成。pin 到旧版本的历史任务带着 code_summary_group 子任务时进入 waiting 等它们结束；新建任务没有这类子任务，直接进入结构盘点。",
           "roles": [
             "scanner"
           ],
@@ -51,7 +51,7 @@
         {
           "name": "failed",
           "display_name": "扫描失败",
-          "description": "扫描、基础同步或创建组任务失败。",
+          "description": "扫描或基础同步失败。",
           "roles": [
             "scanner"
           ],

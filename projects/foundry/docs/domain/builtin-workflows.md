@@ -98,10 +98,10 @@ RFC 0008 的完整生命周期还包括需求基线、变更请求、事故响�
 （`trigger_workflow_options`）也不再列出它，`TaskService::create_task`/`spawn_children` 同样拒绝；它只为历史
 任务保留 pinned 版本（工作流内部的 `create_child` 不受这份清单限制）。
 
-`dispatch` 阶段由 Scanner 智能体完成基础同步、变化扫描和分组，完成后发送 `dispatch:groups_created`（本轮
-没有 `code_summary_group` 子任务时也发送）。本流程不在 `dispatch` 里声明 `create_child`：分组是按扫描结果
-动态切分、定义期无法枚举的，而 `code_summary_group` 已停用、外部 `spawn_children` 会拒绝，所以新建任务走
-不到组分支。新建任务的实际路径因此是 `groups_created` →（`scanned` 为真、没有组子任务）`structure_survey`
+`dispatch` 阶段由 Scanner 智能体完成基础同步和变化扫描，完成后直接发送 `dispatch:groups_created` 进入结构
+盘点，新建任务不创建 `code_summary_group` 子任务。本流程不在 `dispatch` 里声明 `create_child`：分组是按扫
+描结果动态切分、定义期无法枚举的，而 `code_summary_group` 已停用、外部 `spawn_children` 会拒绝，所以新建
+任务走不到组分支。新建任务的实际路径因此是 `groups_created` →（`scanned` 为真、没有组子任务）`structure_survey`
 → `structure_synthesis` → … → `merge` → `cleanup`。`waiting` 只服务于 pin 到旧版本、已经带着
 `code_summary_group` 子任务的历史任务，以及重试重新进入 `dispatch` 时仍有在飞组任务的情况：前者的
 `groups_created` 之后存在组子任务就进 `waiting` 等它们结束，后者只要有活跃组就直接进 `waiting`，不再重扫

@@ -4,7 +4,7 @@
 
 一次评审必须覆盖当前任务要求的全部范围：先读完全部相关对象、变更和证据，再一次性提出所有发现的阻塞问题。不要只报前几个问题，不要分批提交评论，不要因为已经发现问题就提前结束。只有确认没有更多阻塞问题后才提交结论。少量问题反复提出会导致修改阶段反复返工。
 
-本技能说明 `design_consistency_maintenance` 根任务和 `code_summary_group` 组任务中各角色的职责。当前阶段以任务上下文中的 `stage` 为准；只执行当前阶段的操作，不要越过当前阶段。
+本技能说明 `design_consistency_maintenance` 根任务中各角色的职责。该流程已停用（`DISABLED_WORKFLOWS`），只为 pin 到旧版本的历史任务保留；`code_summary_group` 组任务同样只出现在这些历史任务里。当前阶段以任务上下文中的 `stage` 为准；只执行当前阶段的操作，不要越过当前阶段。
 
 ## 1. 共同规则
 
@@ -30,35 +30,16 @@
 design-consistency/<根任务 id>
 ```
 
-4. 在基础同步**之前**使用 `arche source changes` 找出变化文件，按约 50 个文件一组切分。
+4. 在基础同步**之前**使用 `arche source changes` 找出变化文件。
 5. 在集成分支上执行基础同步：更新 File/Directory 和 `source_commit`，提交并推送集成分支，不写设计文字。
-6. 调用 `task_spawn_children` 创建 `code_summary_group` 子任务：
-   - `sequential = true`
-   - 每个子任务都要写 `description`，叙述本组要处理什么、目标分支和固定源码 commit；
-   - 每个子任务的 input：
+6. 没有变化：发送 `dispatch:no_changes`。
+7. 扫描和基础同步完成：发送 `dispatch:groups_created`。新建任务只有这一条前进路径，阶段靠它进入结构盘点。
+8. 失败：发送 `dispatch:failed`。
 
-```json
-{
-  "directories": ["path", "path/sub"],
-  "files": ["path/a.rs", "path/b.rs"],
-  "target_branch": "design-consistency/<根任务 id>",
-  "source_git_commit": "<扫描时固定的 Git commit>"
-}
-```
-
-`directories` 是本组文件涉及的父目录，按浅到深排列；CodeSummary 会先处理目录设计字段，再处理文件设计字段。省略时 CodeSummary 会从 `files` 推导。
-
-`description` 示例：
-
-```text
-处理 50 个文件的设计总结：把本组文件对应的 设计对象和设计字段更新到与源码一致。
-目标集成分支：design-consistency/<根任务 id>。
-源码 commit：<扫描时固定的 Git commit>。
-```
-
-7. 没有变化：发送 `dispatch:no_changes`。
-8. 扫描和分组完成：发送 `dispatch:groups_created`（本轮没有分组子任务时也发送，阶段靠它进入结构盘点）。
-9. 失败：发送 `dispatch:failed`。
+本阶段不分组，也不创建 `code_summary_group` 子任务：`design_consistency_maintenance` 已停用，
+`code_summary_group` 也已停用，`task_spawn_children` 对它返回 422；组是按扫描结果动态切分的，定义期无法
+枚举，所以 `dispatch` 不声明 `create_child`。不要调用 `task_spawn_children`。变化文件由后续
+`structure_survey` 的全量盘点和 `structure_synthesis` 的设计更新吸收，不需要先切成文件组。
 
 #### 命令参考
 
@@ -83,7 +64,7 @@ arche push
 arche source changes   # 此时应为空
 ```
 
-`arche source changes` 的输出是 `A/M/D/R` 加路径；重命名行是 `R<TAB>old<TAB>new`。分组只使用新增、修改和重命名后的新路径；删除文件由基础同步处理。
+`arche source changes` 的输出是 `A/M/D/R` 加路径；重命名行是 `R<TAB>old<TAB>new`。删除文件由基础同步处理；新增、修改和重命名后的新路径是本轮扫描的输入，用来决定发送 `no_changes` 还是 `groups_created`。
 
 ### waiting
 
@@ -244,7 +225,13 @@ arche push
 
 集成冲突：尽可能把集成分支重新落到最新主分支。解决后必须重新走集成内容审查和人类审批；无法解决发送 `failed`。
 
-## 3. 组任务阶段
+## 3. 组任务阶段（只适用于历史任务）
+
+新建任务不产生 `code_summary_group` 子任务（见 `dispatch`）。本节只描述 pin 到旧版本、已经带着
+`code_summary_group` 子任务的历史任务：它们的子任务由旧版 `dispatch` 用 `task_spawn_children` 创建，
+input 含 `files`（本组文件）、`directories`（本组文件涉及的父目录，按浅到深排列，省略时 CodeSummary 从
+`files` 推导）、`target_branch`（本轮集成分支）和 `source_git_commit`（固定源码 commit）。`directories`
+让 CodeSummary 先处理目录设计字段，再处理文件设计字段。
 
 ### summary（summarizer）
 
