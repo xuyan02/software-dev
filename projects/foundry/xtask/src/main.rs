@@ -25,8 +25,9 @@ fn main() {
         "test" => run(&["test", "--workspace"]),
         // The gate is one command, and it is the repository's script: `check` used to run
         // only fmt/clippy/test, so a task-runner check answered green while `deny.toml`'s
-        // licence/advisory/dependency rule, the standalone workspaces' gates and the editor
-        // build were never looked at - the README called both "the same gate".
+        // licence/advisory policy, the dependency-direction rule in `deny-layers.toml`, the
+        // standalone workspaces' gates and the editor build were never looked at - the README
+        // called both "the same gate".
         "check" => run_script("scripts/check-all.sh"),
         other => {
             eprintln!("unknown task {other:?}; expected fmt, lint, test or check");

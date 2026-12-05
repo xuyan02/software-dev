@@ -3,6 +3,7 @@
 - 状态：Accepted
 - 日期：2026-11-02
 - 修订：2026-11-29 允许 `domain` 使用 I/O、async 和 Web 框架。
+- 修订：2026-12-05 依赖方向改由 `deny-layers.toml` 声明、`scripts/check-deny-coverage.sh` 按各成员 `Cargo.toml` 强制；`cargo-deny` 的 `[bans]` 只能全 workspace 禁用某个 crate，表达不了「某层不得依赖某包」。
 
 ## 背景
 
@@ -16,7 +17,7 @@ Foundry 需要同时提供 HTTP API、MCP 工具、CLI、服务端渲染控制�
    - `adapters/*`：实现 `app` 定义的端口（内存、Postgres、策略、Git、事件、对象存储）。
    - `api-http` / `api-mcp` / `web` / `cli`：入站适配器。
    - `services/*`：组合根，唯一知道具体适配器的地方。
-2. 依赖方向固定为 `domain ← app ← adapters / 入站适配器`，用 `cargo deny` 和代码评审保证不反向。
+2. 依赖方向固定为 `domain ← app ← adapters / 入站适配器`，由 `deny-layers.toml` 逐层声明、`scripts/check-deny-coverage.sh` 按各成员 `Cargo.toml` 的 workspace 内依赖强制（`cargo-deny` 的 `[bans]` 表达不了 per-parent ban），代码评审兜住其余部分。
 3. 领域状态机写在 `domain`，权限判断通过 `app::PolicyEngine` 端口注入。
 4. 写操作统一顺序：读取 → 鉴权 → 修改聚合 → 乐观并发保存 → 追加事件。
 
