@@ -19,7 +19,7 @@ pub struct PlatformTemplate {
 
 /// Review content: four levels, independent of the review scope.
 const REVIEW_LEVELS: [&str; 4] = [
-    "检查项目能否构建、启动，至少一个完整用户可见路径能否跑通；没有编译错误、缺失依赖或启动即崩溃。",
+    "检查项目能否构建、启动并完整可用；没有编译错误、缺失依赖、启动即崩溃或不可用的功能路径。",
     "检查主路径是否完整、主用户旅程能否端到端完成；主路径没有占位实现、硬编码假数据、未接通接口或 TODO。",
     "检查承诺功能是否全部实现，错误/空/加载/超时/重试/取消/权限/并发/持久化/迁移/配置/日志等非基本路径是否补齐，每个函数是否最简、内聚、边界清晰、可测试。",
     "检查风格、命名、注释、formatter/linter 和项目内一致性；命名是否使用领域术语、注释是否解释为什么、公开契约是否清楚。",
@@ -63,8 +63,14 @@ pub(crate) static TEMPLATES: LazyLock<Vec<PlatformTemplate>> = LazyLock::new(|| 
             role: "development_iteration:inspector",
             description: "Polls the development pool and main-branch comments every ten minutes",
             system_prompt: String::new(),
-            tools: &[],
-            shell: false,
+            tools: &[
+                "project",
+                "development_pool_batch",
+                "code",
+                "shell",
+                "task_operation",
+            ],
+            shell: true,
             skills: &[],
         },
         PlatformTemplate {
@@ -121,7 +127,7 @@ pub(crate) static TEMPLATES: LazyLock<Vec<PlatformTemplate>> = LazyLock::new(|| 
             id: "code-task-l1-reviewer",
             name: "Code Task L1 Reviewer",
             role: "code_develop:reviewer_l1",
-            description: "Reviews task-scoped basic usability",
+            description: "Reviews task-scoped functional completeness and usability",
             system_prompt: String::new(),
             tools: CODE_TASK_REVIEW_TOOLS,
             shell: false,
@@ -171,7 +177,7 @@ pub(crate) static TEMPLATES: LazyLock<Vec<PlatformTemplate>> = LazyLock::new(|| 
             id: "code-full-l1-reviewer",
             name: "Code Full L1 Reviewer",
             role: "code_review_l1_full:reviewer",
-            description: "Reviews basic usability across the whole repository",
+            description: "Reviews functional completeness and usability across the whole repository",
             system_prompt: String::new(),
             tools: CODE_FULL_REVIEW_TOOLS,
             shell: false,

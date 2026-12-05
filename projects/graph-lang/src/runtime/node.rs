@@ -325,8 +325,10 @@ impl Node for FnNode {
         let tools = ctx.tools.clone();
         let tool_context = ctx.tool_context().clone();
         let tool = lua
-            .create_function(
-                move |lua, (name, arguments): (String, mlua::Value)| -> mlua::Result<mlua::Value> {
+            .create_async_function(move |lua, (name, arguments): (String, mlua::Value)| {
+                let tools = tools.clone();
+                let tool_context = tool_context.clone();
+                async move {
                     let tools = tools.as_ref().ok_or_else(|| {
                         mlua::Error::RuntimeError("tool runtime is not configured".to_owned())
                     })?;
@@ -334,11 +336,12 @@ impl Node for FnNode {
                     let arguments: serde_json::Value = lua.from_value(arguments)?;
                     let result = tools
                         .call(&name, &arguments, &tool_context)
+                        .await
                         .map_err(mlua::Error::RuntimeError)?;
 
                     lua.to_value(&result)
-                },
-            )
+                }
+            })
             .map_err(lua_error)?;
         globals.set("tool", tool).map_err(lua_error)?;
 
@@ -361,7 +364,11 @@ impl Node for FnNode {
         }
         globals.set("log", log).map_err(lua_error)?;
 
-        let value: mlua::Value = lua.load(&script.source).eval().map_err(lua_error)?;
+        let value: mlua::Value = lua
+            .load(&script.source)
+            .eval_async()
+            .await
+            .map_err(lua_error)?;
         let output: serde_json::Value = lua.from_value(value).map_err(lua_error)?;
 
         ctx.validate(&self.def.output_schema, &output)?;

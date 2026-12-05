@@ -10,7 +10,7 @@
 use async_trait::async_trait;
 use clap::Parser;
 use foundry_adapter_postgres::{
-    AssignedTask, FoundryChange, PostgresStore, listen_foundry_changes, listen_task_changes,
+    AssignedTask, FoundryChange, PostgresStore, listen_foundry_changes,
 };
 use foundry_agent_runtime::{
     AgentRunRequest, AgentRuntime, CodeTool, DevelopmentPoolBatchTool, FoundryClient,
@@ -21,10 +21,7 @@ use foundry_agent_runtime::{
     TaskSpawnChildrenTool, ToolError, ToolRegistry, compose_system_prompt,
 };
 use foundry_domain::{AgentDefinition, AgentdCommand, AgentdReply, CapsuleProfile};
-use graph_lang::llm::{
-    LlmMessage, LlmParams, LlmRequest, ModelGateway, OpenAiCompatibleConfig, OpenAiCompatibleModel,
-    ProviderProfile,
-};
+use graph_lang::llm::{OpenAiCompatibleConfig, OpenAiCompatibleModel, ProviderProfile};
 use linux_capsule::{Input as CapsuleInput, LinuxCapsule};
 
 use serde_json::{Value, json};
@@ -381,27 +378,15 @@ fn start_worker(
         };
 
         let _ = worker_store.agent_process_idle(agent_id).await;
-        let result = if definition.role == "dispatcher" {
-            run_dispatcher_watcher(
-                Arc::clone(&worker_store),
-                &config,
-                &definition,
-                &token,
-                model,
-                shell,
-            )
-            .await
-        } else {
-            run_agent_watcher(
-                Arc::clone(&worker_store),
-                &config,
-                &definition,
-                &token,
-                model,
-                shell,
-            )
-            .await
-        };
+        let result = run_agent_watcher(
+            Arc::clone(&worker_store),
+            &config,
+            &definition,
+            &token,
+            model,
+            shell,
+        )
+        .await;
 
         if let Err(error) = result {
             tracing::warn!(agent_id = %agent_id, %error, "agent worker stopped");
@@ -416,7 +401,7 @@ fn start_worker(
 /// This runs inside the worker task, not in the control connection: adding an
 /// agent to a running process must not block on capsule creation.
 async fn prepare_worker(
-    store: Arc<PostgresStore>,
+    _store: Arc<PostgresStore>,
     config: Config,
     agent_id: Uuid,
     project_id: Uuid,
@@ -451,25 +436,11 @@ async fn prepare_worker(
     ));
     let model = Arc::new(OpenAiCompatibleModel::new(model_config)?);
 
-    // The integration-test reviewers also drive the product: their prompts
-    // promise `desktop_screenshot`/`desktop_input` for desktop deliverables, and
-    // a headless capsule answers `NoDesktop`. They get the project's test
-    // capsule exactly like the executor.
-    let needs_test_capsule = definition.role == "test_execution:executor"
-        || definition.role.starts_with("integration_test:");
-    let capsule_profile = if needs_test_capsule {
-        store
-            .project_test_capsule(definition.project_id)
-            .await
-            .ok()
-            .and_then(|value| value.parse().ok())
-            .unwrap_or_default()
-    } else {
-        CapsuleProfile::Cli
-    };
+    let capsule_profile = CapsuleProfile::Cli;
     let shell = if definition.shell {
         let shell = create_shell(&config, agent_id, capsule_profile).await?;
         install_arche_credential(&config, &definition, &token, &shell).await?;
+        install_git_credential(&config, &definition, &token, &shell).await?;
         Some(shell)
     } else {
         None
@@ -553,6 +524,10 @@ async fn create_shell(
 const RUNTIME_DIR: &str = "/run/foundry";
 const ARCHE_KEY_PATH: &str = "/run/foundry/arche_key";
 const ARCHE_KNOWN_HOSTS_PATH: &str = "/run/foundry/arche_known_hosts";
+const GIT_KEY_PATH: &str = "/run/foundry/git_key";
+const GIT_PUBLIC_KEY_PATH: &str = "/run/foundry/git_key.pub";
+const GIT_KNOWN_HOSTS_PATH: &str = "/run/foundry/git_known_hosts";
+const GIT_URL_PATH: &str = "/run/foundry/git_url";
 const GIT_CREDENTIALS_PATH: &str = "/run/foundry/git-credentials";
 
 /// Install the account's Arche SSH key once, for the shell's lifetime.
@@ -658,17 +633,122 @@ async fn install_arche_credential(
     Ok(())
 }
 
+async fn install_git_credential(
+    config: &Config,
+    definition: &AgentDefinition,
+    token: &str,
+    shell: &Arc<dyn Shell>,
+) -> anyhow::Result<()> {
+    let client = FoundryClient::new(
+        &config.foundry_url,
+        token,
+        definition.project_id.to_string(),
+    );
+    let credential = client
+        .agent_git_credential(definition.id)
+        .await
+        .map_err(|error| anyhow::anyhow!("cannot fetch Git credential: {error}"))?;
+    let private_key = credential
+        .get("private_key")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("Git credential has no private key"))?;
+    let public_key = credential
+        .get("public_key")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("Git credential has no public key"))?;
+    let known_hosts = credential
+        .get("known_hosts")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("Git credential has no known_hosts"))?;
+    let url = credential
+        .get("url")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+
+    shell_ok(
+        shell,
+        format!("mkdir -p {RUNTIME_DIR} && chmod 700 {RUNTIME_DIR}"),
+    )
+    .await?;
+    remember_secret(private_key.trim());
+    for line in private_key.lines() {
+        remember_secret(line);
+    }
+    upload_text(
+        shell,
+        GIT_KEY_PATH,
+        &format!("{}\n", private_key.trim_end()),
+    )
+    .await?;
+    upload_text(
+        shell,
+        GIT_PUBLIC_KEY_PATH,
+        &format!("{}\n", public_key.trim_end()),
+    )
+    .await?;
+    upload_text(shell, GIT_KNOWN_HOSTS_PATH, known_hosts).await?;
+    shell_ok(
+        shell,
+        format!(
+            "chmod 600 {} {} && chmod 644 {}",
+            shell_quote(GIT_KEY_PATH),
+            shell_quote(GIT_KNOWN_HOSTS_PATH),
+            shell_quote(GIT_PUBLIC_KEY_PATH),
+        ),
+    )
+    .await?;
+    if let Some(url) = url {
+        upload_text(shell, GIT_URL_PATH, &format!("{url}\n")).await?;
+        shell_ok(shell, format!("chmod 644 {}", shell_quote(GIT_URL_PATH))).await?;
+    }
+
+    if let Some((host, user, port)) = url.and_then(ssh_target) {
+        let mut block = format!(
+            "# >>> fornax-git\nMatch host {host} user {user}\n  IdentityFile {key}\n  UserKnownHostsFile {known}\n  IdentitiesOnly yes\n  StrictHostKeyChecking yes\n",
+            key = GIT_KEY_PATH,
+            known = GIT_KNOWN_HOSTS_PATH,
+        );
+        if port != 22 {
+            block.push_str(&format!("  Port {port}\n"));
+        }
+        block.push_str("# <<< fornax-git\n");
+        shell_ok(
+            shell,
+            format!(
+                "mkdir -p ~/.ssh && chmod 700 ~/.ssh && touch ~/.ssh/config && chmod 600 ~/.ssh/config && \
+                 sed -i '/^# >>> fornax-git$/,/^# <<< fornax-git$/d' ~/.ssh/config && \
+                 printf '%s' {} >> ~/.ssh/config",
+                shell_quote(&block)
+            ),
+        )
+        .await?;
+    }
+    Ok(())
+}
+
 fn ssh_target(url: &str) -> Option<(String, String, u16)> {
-    let rest = url.strip_prefix("ssh://")?;
-    let (authority, _) = rest.split_once('/')?;
-    let (user, host_port) = authority
-        .rsplit_once('@')
-        .unwrap_or(("foundry-arche", authority));
-    let (host, port) = match host_port.rsplit_once(':') {
-        Some((host, port)) => (host, port.parse().ok()?),
-        None => (host_port, 22),
-    };
-    Some((host.to_owned(), user.to_owned(), port))
+    if let Some(rest) = url.strip_prefix("ssh://") {
+        let (authority, _) = rest.split_once('/')?;
+        let (user, host_port) = authority
+            .rsplit_once('@')
+            .unwrap_or(("foundry-arche", authority));
+        let (host, port) = match host_port.rsplit_once(':') {
+            Some((host, port)) => (host, port.parse().ok()?),
+            None => (host_port, 22),
+        };
+        return Some((host.to_owned(), user.to_owned(), port));
+    }
+
+    let (user_host, _) = url.split_once(':')?;
+    let (user, host) = user_host.rsplit_once('@')?;
+    if host.is_empty() {
+        return None;
+    }
+    Some((host.to_owned(), user.to_owned(), 22))
 }
 
 const SHELL_IDLE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
@@ -820,7 +900,6 @@ async fn run_agent_watcher(
                 Arc::clone(&model),
                 shell.clone(),
                 &mut handled,
-                false,
             )
             .await;
             tokio::select! {
@@ -838,8 +917,7 @@ async fn run_agent_watcher(
                                 token,
                                 Arc::clone(&model),
                                 shell.clone(),
-                                &mut handled,
-                                true,
+                                &mut handled
                             )
                             .await;
                         }
@@ -873,7 +951,6 @@ async fn scan_assigned_tasks(
     model: Arc<OpenAiCompatibleModel>,
     shell: Option<Arc<dyn Shell>>,
     handled: &mut HashMap<Uuid, TaskFingerprint>,
-    wake_triage: bool,
 ) {
     let tasks = match store.assigned_active_tasks(definition.id).await {
         Ok(tasks) => tasks,
@@ -889,9 +966,7 @@ async fn scan_assigned_tasks(
             updated_at: task.updated_at.unix_timestamp_nanos(),
             last_human_comment_id: task.last_human_comment_id,
         };
-        if !(wake_triage && task.workflow == "triage")
-            && handled.get(&task.task_id) == Some(&fingerprint)
-        {
+        if handled.get(&task.task_id) == Some(&fingerprint) {
             continue;
         }
         handled.insert(task.task_id, fingerprint);
@@ -917,374 +992,6 @@ async fn scan_assigned_tasks(
 /// Assignment is deterministic: agent roles are matched by their
 /// `workflow:role` key, human roles use the single eligible candidate. The
 /// dispatcher does not call a model.
-async fn run_dispatcher_watcher(
-    store: Arc<PostgresStore>,
-    config: &Config,
-    definition: &AgentDefinition,
-    token: &str,
-    model: Arc<OpenAiCompatibleModel>,
-    _shell: Option<Arc<dyn Shell>>,
-) -> anyhow::Result<()> {
-    let client = Arc::new(FoundryClient::new(
-        &config.foundry_url,
-        token,
-        definition.project_id.to_string(),
-    ));
-
-    loop {
-        let mut notifications = match listen_task_changes(&config.database_url).await {
-            Ok(receiver) => receiver,
-            Err(error) => {
-                tracing::warn!(error = %error, "cannot listen for task changes; retrying");
-                tokio::time::sleep(Duration::from_secs(2)).await;
-                continue;
-            }
-        };
-        loop {
-            let _ = store.agent_process_busy(definition.id).await;
-            tracing::info!("dispatcher sweep started");
-            let model: Arc<dyn ModelGateway + Send + Sync> = model.clone();
-            match dispatch_once(&client, model, definition.project_id).await {
-                Ok(()) => tracing::info!("dispatcher sweep finished"),
-                Err(error) => tracing::warn!(error = %error, "dispatcher sweep failed"),
-            }
-            let _ = store.agent_process_idle(definition.id).await;
-
-            tokio::select! {
-                received = notifications.recv() => {
-                    if received.is_none() {
-                        tracing::warn!("task change listener closed; reconnecting");
-                        break;
-                    }
-                }
-                _ = shutdown_requested() => return Ok(()),
-            }
-            tokio::time::sleep(Duration::from_millis(700)).await;
-            // A sweep reads the whole ready pool, so intermediate signals add
-            // nothing. Collapse every notification that arrived during the
-            // debounce window into one sweep instead of one per event.
-            while notifications.try_recv().is_ok() {}
-        }
-        tokio::time::sleep(Duration::from_secs(1)).await;
-    }
-}
-
-/// Assign every unbound role of every ready task, then start the tasks whose
-/// roles are all bound. Missing agents/templates or human candidates leave the
-/// task pending.
-async fn dispatch_once(
-    client: &FoundryClient,
-    model: Arc<dyn ModelGateway + Send + Sync>,
-    project_id: Uuid,
-) -> anyhow::Result<()> {
-    let tasks = client.ready_tasks(Some(project_id)).await?;
-    let Some(tasks) = tasks.as_array() else {
-        return Ok(());
-    };
-    if tasks.is_empty() {
-        return Ok(());
-    }
-    let agents = client.dispatch_agents(Some(project_id)).await?;
-    let members = match client.get_project().await {
-        Ok(project) => project
-            .get("members")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default(),
-        Err(error) => {
-            tracing::warn!(error = %error, "cannot load project members for dispatch");
-            Vec::new()
-        }
-    };
-    let mut assigned_agents: HashMap<String, Uuid> = HashMap::new();
-    if let Some(agents) = agents.as_array() {
-        for agent in agents {
-            let enabled = agent.get("enabled").and_then(Value::as_bool) == Some(true);
-            let role = agent.get("role").and_then(Value::as_str);
-            let id = agent
-                .get("id")
-                .and_then(Value::as_str)
-                .and_then(|id| id.parse::<Uuid>().ok());
-            if let (true, Some(role), Some(id)) = (enabled, role, id) {
-                assigned_agents.entry(role.to_string()).or_insert(id);
-            }
-        }
-    }
-
-    for task in tasks {
-        let Some(task_id) = task
-            .get("task_id")
-            .and_then(Value::as_str)
-            .and_then(|id| id.parse::<Uuid>().ok())
-        else {
-            continue;
-        };
-        let title = task.get("title").and_then(Value::as_str).unwrap_or("");
-        let mut complete = true;
-        let roles = task
-            .get("roles")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
-        for role in &roles {
-            let name = role.get("name").and_then(Value::as_str).unwrap_or("");
-            let kind = role.get("kind").and_then(Value::as_str).unwrap_or("");
-            let assignment = role.get("assignment").and_then(Value::as_str).unwrap_or("");
-            if name.is_empty() {
-                complete = false;
-                continue;
-            }
-            match kind {
-                "agent" => {
-                    let bound = role
-                        .get("agent")
-                        .and_then(|agent| agent.get("enabled"))
-                        .and_then(Value::as_bool)
-                        == Some(true);
-                    if bound {
-                        continue;
-                    }
-                    let role_key = format!("{assignment}:{name}");
-                    let agent_id = if let Some(agent_id) = assigned_agents.get(&role_key) {
-                        *agent_id
-                    } else {
-                        let created = match create_agent(client, task_id, &role_key).await {
-                            Ok(agent_id) => agent_id,
-                            Err(error) => {
-                                tracing::warn!(
-                                    task_id = %task_id,
-                                    title = %title,
-                                    role = %role_key,
-                                    error = %error,
-                                    "cannot create the agent required by a role"
-                                );
-                                complete = false;
-                                continue;
-                            }
-                        };
-                        assigned_agents.insert(role_key.clone(), created);
-                        created
-                    };
-                    if let Err(error) = client.assign_agent(task_id, &role_key, agent_id).await {
-                        tracing::warn!(
-                            task_id = %task_id,
-                            title = %title,
-                            role = %role_key,
-                            error = %error,
-                            "cached agent could not be assigned; creating a fresh one"
-                        );
-                        // The cached agent may already be busy on another task.
-                        // Create a fresh agent for this task and retry once.
-                        match create_agent(client, task_id, &role_key).await {
-                            Ok(created) => {
-                                assigned_agents.insert(role_key.clone(), created);
-                                if let Err(error) =
-                                    client.assign_agent(task_id, &role_key, created).await
-                                {
-                                    tracing::warn!(
-                                        task_id = %task_id,
-                                        title = %title,
-                                        role = %role_key,
-                                        error = %error,
-                                        "cannot assign a fresh agent for a role"
-                                    );
-                                    complete = false;
-                                }
-                            }
-                            Err(error) => {
-                                tracing::warn!(
-                                    task_id = %task_id,
-                                    title = %title,
-                                    role = %role_key,
-                                    error = %error,
-                                    "cannot create a fresh agent for a busy role"
-                                );
-                                complete = false;
-                            }
-                        }
-                    }
-                }
-                "human" => {
-                    if role.get("actor").is_some_and(|actor| !actor.is_null()) {
-                        continue;
-                    }
-                    let candidates = role
-                        .get("candidates")
-                        .and_then(Value::as_array)
-                        .cloned()
-                        .unwrap_or_default();
-                    match candidates.as_slice() {
-                        [candidate] => {
-                            let Some(account_id) =
-                                candidate.as_str().and_then(|id| id.parse::<Uuid>().ok())
-                            else {
-                                complete = false;
-                                continue;
-                            };
-                            if let Err(error) =
-                                client.bind_task_actor(task_id, name, account_id).await
-                            {
-                                tracing::warn!(
-                                    task_id = %task_id,
-                                    title = %title,
-                                    role = %name,
-                                    error = %error,
-                                    "cannot bind the human required by a role"
-                                );
-                                complete = false;
-                            }
-                        }
-                        [] => {
-                            tracing::warn!(
-                                task_id = %task_id,
-                                title = %title,
-                                role = %name,
-                                identity = %assignment,
-                                "no human holds the identity required by a role"
-                            );
-                            complete = false;
-                        }
-                        _ => {
-                            let candidates = candidates
-                                .iter()
-                                .filter_map(Value::as_str)
-                                .filter_map(|id| id.parse::<Uuid>().ok())
-                                .collect::<Vec<_>>();
-                            match choose_human(
-                                Arc::clone(&model),
-                                task,
-                                role,
-                                &candidates,
-                                &members,
-                            )
-                            .await
-                            {
-                                Some(account_id) => {
-                                    if let Err(error) =
-                                        client.bind_task_actor(task_id, name, account_id).await
-                                    {
-                                        tracing::warn!(
-                                            task_id = %task_id,
-                                            title = %title,
-                                            role = %name,
-                                            error = %error,
-                                            "cannot bind the human chosen by the model"
-                                        );
-                                        complete = false;
-                                    }
-                                }
-                                None => {
-                                    tracing::warn!(
-                                        task_id = %task_id,
-                                        title = %title,
-                                        role = %name,
-                                        identity = %assignment,
-                                        "the model could not choose among human candidates"
-                                    );
-                                    complete = false;
-                                }
-                            }
-                        }
-                    }
-                }
-                _ => complete = false,
-            }
-        }
-        if complete && let Err(error) = client.start_task(task_id).await {
-            tracing::warn!(
-                task_id = %task_id,
-                title = %title,
-                error = %error,
-                "cannot start a dispatched task"
-            );
-        }
-    }
-    Ok(())
-}
-
-async fn create_agent(client: &FoundryClient, task_id: Uuid, role: &str) -> anyhow::Result<Uuid> {
-    let templates = client.dispatch_templates(role).await?;
-    let template = templates
-        .as_array()
-        .and_then(|templates| templates.first())
-        .and_then(|template| template.get("id"))
-        .and_then(Value::as_str)
-        .ok_or_else(|| anyhow::anyhow!("no agent template for role {role}"))?;
-    let created = client
-        .create_agent_from_template(task_id, role, template)
-        .await?;
-    created
-        .get("id")
-        .and_then(Value::as_str)
-        .and_then(|id| id.parse::<Uuid>().ok())
-        .ok_or_else(|| anyhow::anyhow!("created agent has no id"))
-}
-
-/// Ask the model to choose one human when a role has several candidates.
-/// The model only sees the task and the candidate list; it cannot invent a
-/// different account.
-async fn choose_human(
-    model: Arc<dyn ModelGateway + Send + Sync>,
-    task: &Value,
-    role: &Value,
-    candidates: &[Uuid],
-    members: &[Value],
-) -> Option<Uuid> {
-    let mut labels = Vec::new();
-    for candidate in candidates {
-        let id = candidate.to_string();
-        let member = members
-            .iter()
-            .find(|member| member.get("account_id").and_then(Value::as_str) == Some(id.as_str()));
-        let label = member
-            .map(|member| {
-                format!(
-                    "{} ({}, 项目角色 {})",
-                    member
-                        .get("display_name")
-                        .and_then(Value::as_str)
-                        .unwrap_or(""),
-                    member.get("handle").and_then(Value::as_str).unwrap_or(""),
-                    member.get("role").and_then(Value::as_str).unwrap_or("")
-                )
-            })
-            .unwrap_or_else(|| id.clone());
-        labels.push(format!("- {id}: {label}"));
-    }
-    let title = task.get("title").and_then(Value::as_str).unwrap_or("");
-    let description = task
-        .get("description")
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    let input = task.get("input").cloned().unwrap_or(Value::Null);
-    let role_name = role.get("name").and_then(Value::as_str).unwrap_or("");
-    let identity = role.get("assignment").and_then(Value::as_str).unwrap_or("");
-    let system = "你是任务调度器。根据任务要求、任务描述和用户输入，在候选者中选择最合适的人。\
-                  只能返回候选者列表中的一个 UUID，不要解释，不要返回其他内容。";
-    let user = format!(
-        "任务：{title}\n描述：{description}\n输入：{input}\n角色：{role_name}\n身份要求：{identity}\n候选者：\n{}\n\
-         只返回一个候选者 UUID。",
-        labels.join("\n")
-    );
-    let request = LlmRequest {
-        model: String::new(),
-        params: LlmParams::default(),
-        messages: vec![LlmMessage::system(system), LlmMessage::user(user)],
-        tools: Vec::new(),
-        response_schema: None,
-    };
-    let handle = tokio::runtime::Handle::current();
-    let response = tokio::task::spawn_blocking(move || handle.block_on(model.complete(request)))
-        .await
-        .ok()?
-        .ok()?;
-    let chosen = response.message.content.trim().parse::<Uuid>().ok()?;
-    candidates.contains(&chosen).then_some(chosen)
-}
-
-/// Fetch the task and its allowed operations when this agent is one of its
-/// active actors. The agent should not have to discover its own context with
-/// an extra tool call before deciding what to do.
 async fn task_context(client: &FoundryClient, task_id: Uuid, account_id: Uuid) -> Option<String> {
     let task = match client.get_task(task_id).await {
         Ok(task) => task,
@@ -1353,14 +1060,12 @@ async fn execute_task(
     let tools = match build_tools(definition, &client, shell.clone()) {
         Ok(tools) => tools,
         Err(error) => {
-            finish_unstartable(&client, task, definition).await;
             return Err(error);
         }
     };
-    let runtime = match build_runtime(definition, model, tools, Arc::clone(&client)) {
+    let runtime = match build_runtime(definition, model, tools) {
         Ok(runtime) => runtime,
         Err(error) => {
-            finish_unstartable(&client, task, definition).await;
             return Err(error);
         }
     };
@@ -1368,7 +1073,6 @@ async fn execute_task(
     let mut credential_refresh: Option<GitCredentialRefresher> = None;
     if definition.shell {
         let Some(shell) = shell.as_ref() else {
-            finish_unstartable(&client, task, definition).await;
             anyhow::bail!("shell agent has no shell");
         };
         match client.agent_credentials(task.task_id).await {
@@ -1387,7 +1091,6 @@ async fn execute_task(
                     // credential. Answering that with a warn left the task in its stage with
                     // no operation and no comment, while the sibling branch below sent
                     // `{stage}:failed`.
-                    finish_unstartable(&client, task, definition).await;
                     return Err(error);
                 }
                 credential_refresh = start_git_credential_refresh(
@@ -1403,7 +1106,6 @@ async fn execute_task(
                     error = %error,
                     "cannot fetch task credentials"
                 );
-                finish_unstartable(&client, task, definition).await;
                 return Err(anyhow::anyhow!("cannot fetch task credentials: {error}"));
             }
         }
@@ -1421,7 +1123,6 @@ async fn execute_task(
             if definition.shell {
                 clear_task_credentials(shell.as_ref()).await;
             }
-            finish_unstartable(&client, task, definition).await;
             return Err(anyhow::anyhow!(error));
         }
     };
@@ -1443,339 +1144,24 @@ async fn execute_task(
         request.context.push("task", task_id.clone(), details);
     }
 
-    // Kept for the finishing step below: a deterministic summary graph answers with its last
-    // node's output, and that answer is what says whether the group had anything to submit.
-    let mut final_message = None;
-    let succeeded = match runtime.run(request).await {
-        Ok(result) => {
-            tracing::info!(
-                task_id = %task.task_id,
-                final = %truncate(result.final_message.as_deref().unwrap_or(""), 1000),
-                "agent task completed"
-            );
-            final_message = result.final_message;
-            true
-        }
+    match runtime.run(request).await {
+        Ok(result) => tracing::info!(
+            task_id = %task.task_id,
+            final = %truncate(result.final_message.as_deref().unwrap_or(""), 1000),
+            "agent task completed"
+        ),
         Err(error) => {
             tracing::warn!(task_id = %task.task_id, error = %error, "agent task failed");
-            false
         }
-    };
+    }
 
     drop(credential_refresh);
     if definition.shell {
         clear_task_credentials(shell.as_ref()).await;
     }
-    finish_deterministic(
-        &client,
-        task,
-        definition,
-        succeeded,
-        final_message.as_deref(),
-    )
-    .await;
     Ok(())
 }
 
-/// What a group summary run says about the group it summarised.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum GroupSummary {
-    /// The group staged design changes, pushed its branch and created its merge request.
-    Submitted,
-    /// The group submitted a branch whose content it did not change this round: the review
-    /// stages would review exactly what they reviewed last time.
-    Resubmitted,
-    /// The group's design already matched the code: nothing was staged, no branch was
-    /// pushed and no merge request was created.
-    NothingToSubmit,
-    /// The run's answer does not carry the flag (an older runtime, or another workflow).
-    Unknown,
-}
-
-/// Read the summary graph's answer.
-///
-/// `VerifyNode` - the last node of the CodeSummary graph - answers
-/// `{"next":"done","commit":…,"staged":…,"changed":…,"submitted":…}`, and that JSON is what
-/// the run returns. The `submitted` flag had no reader: the finishing step answered
-/// `submitted` for every successful run, so a group with nothing to publish entered the review
-/// stages for a branch that does not exist, and the merge stage then failed with "no merge
-/// request" and retried `summary` for as long as the task existed.
-///
-/// `changed` is what separates a submission from a resubmission. `submitted` alone cannot: a
-/// group that re-enters `summary` for a merge retry, or after a review rejection its
-/// summariser answers with "nothing to change", submits the branch the review already saw -
-/// and reviewing that again is a loop, not progress. The workflow counts those rounds and
-/// gives up on the group in its `failed` stage; a run that does not report `changed` (an older
-/// runtime) keeps the old, uncounted behaviour.
-fn group_summary_outcome(message: Option<&str>) -> GroupSummary {
-    let Some(text) = message else {
-        return GroupSummary::Unknown;
-    };
-    let Ok(value) = serde_json::from_str::<serde_json::Value>(text) else {
-        return GroupSummary::Unknown;
-    };
-    match value.get("submitted").and_then(serde_json::Value::as_bool) {
-        Some(true) => match value.get("changed").and_then(serde_json::Value::as_bool) {
-            Some(false) => GroupSummary::Resubmitted,
-            _ => GroupSummary::Submitted,
-        },
-        Some(false) => GroupSummary::NothingToSubmit,
-        None => GroupSummary::Unknown,
-    }
-}
-
-/// Report a run that never started, for every role whose task has a deterministic finish.
-///
-/// The three failure paths above (no shell, credentials that cannot be fetched, credentials
-/// that cannot be written into the capsule) all mean the same thing to the task: this round
-/// did not run. Only some of them used to be reported, so the same cause left a
-/// `design_baseline` task sitting in `baseline` with one warn line in the agent log.
-async fn finish_unstartable(
-    client: &FoundryClient,
-    task: &AssignedTask,
-    definition: &AgentDefinition,
-) {
-    finish_deterministic(client, task, definition, false, None).await;
-}
-
-/// Report the deterministic finish for a role whose task has one.
-///
-/// A run that could not start and a run that ran and failed are the same answer to the task
-/// (`succeeded = false`), so `execute_task` and `finish_unstartable` share this mapping
-/// instead of each spelling out which roles have a finish. `finish_codesummary` itself
-/// ignores roles outside `code_summary_group`, which is why the caller does not repeat the
-/// workflow and stage guards.
-async fn finish_deterministic(
-    client: &FoundryClient,
-    task: &AssignedTask,
-    definition: &AgentDefinition,
-    succeeded: bool,
-    final_message: Option<&str>,
-) {
-    if definition.role.ends_with(":summarizer") {
-        finish_codesummary(client, task, succeeded, final_message).await;
-    }
-    finish_review(client, task, definition, succeeded).await;
-    finish_inspector(client, task, definition, succeeded).await;
-    if definition.role == "design_baseline:architect" {
-        finish_design_baseline(client, task, succeeded).await;
-    } else if definition.role.starts_with("design_baseline:") {
-        finish_design_baseline_review(client, task, definition, succeeded).await;
-    }
-}
-
-/// The iterator inspector sends `done` after it finds work.
-async fn finish_inspector(
-    client: &FoundryClient,
-    task: &AssignedTask,
-    definition: &AgentDefinition,
-    succeeded: bool,
-) {
-    if !definition.role.ends_with(":inspector") || !succeeded {
-        return;
-    }
-    let Some(stage) = task.stage.as_deref().filter(|stage| !stage.is_empty()) else {
-        return;
-    };
-    let key = format!(
-        "inspector-finish:{}:{}:{}",
-        task.task_id,
-        stage,
-        task.updated_at.unix_timestamp_nanos()
-    );
-    match client
-        .send_task_operation(task.task_id, &format!("{stage}:done"), &key)
-        .await
-    {
-        Ok(_) => tracing::info!(task_id = %task.task_id, "inspector found work"),
-        Err(error) => tracing::warn!(
-            task_id = %task.task_id,
-            error = %error,
-            "cannot finish inspector stage"
-        ),
-    }
-}
-
-/// The fixed review gate.
-///
-/// A reviewer never decides "approved" or "rejected" itself. Development reviews
-/// approve when the reviewer has no open comments of its own, and reject when it
-/// does. The verify stage only checks the reviewer's own resolved comments. Full
-/// repository reviews have no verdict; a finished run ends the review task.
-async fn finish_review(
-    client: &FoundryClient,
-    task: &AssignedTask,
-    definition: &AgentDefinition,
-    succeeded: bool,
-) {
-    let Some(stage) = task.stage.as_deref().filter(|stage| !stage.is_empty()) else {
-        return;
-    };
-
-    let operation = if definition.role.starts_with("code_develop:reviewer_l") {
-        if !succeeded {
-            "failed"
-        } else {
-            match client
-                .code_comments(task.task_id, None, None, Some("open"), Some("mine"))
-                .await
-            {
-                Ok(comments) => {
-                    if comments.as_array().is_some_and(Vec::is_empty) {
-                        "approved"
-                    } else {
-                        "rejected"
-                    }
-                }
-                Err(error) => {
-                    tracing::warn!(
-                        task_id = %task.task_id,
-                        error = %error,
-                        "cannot read reviewer comments for the review gate"
-                    );
-                    return;
-                }
-            }
-        }
-    } else if definition.role.ends_with("_full:reviewer") {
-        if succeeded { "done" } else { "failed" }
-    } else {
-        return;
-    };
-
-    let key = format!(
-        "review-finish:{}:{}:{}",
-        task.task_id,
-        stage,
-        task.updated_at.unix_timestamp_nanos()
-    );
-    match client
-        .send_task_operation(task.task_id, &format!("{stage}:{operation}"), &key)
-        .await
-    {
-        Ok(_) => tracing::info!(
-            task_id = %task.task_id,
-            operation = %format!("{stage}:{operation}"),
-            "review gate finished"
-        ),
-        Err(error) => tracing::warn!(
-            task_id = %task.task_id,
-            error = %error,
-            "cannot finish review task"
-        ),
-    }
-}
-
-async fn finish_codesummary(
-    client: &FoundryClient,
-    task: &AssignedTask,
-    succeeded: bool,
-    final_message: Option<&str>,
-) {
-    let operation = match task.workflow.as_str() {
-        "code_summary_group" => match (succeeded, group_summary_outcome(final_message)) {
-            (false, _) => "failed",
-            (true, GroupSummary::Submitted | GroupSummary::Unknown) => "submitted",
-            (true, GroupSummary::Resubmitted) => "resubmitted",
-            (true, GroupSummary::NothingToSubmit) => "skipped",
-        },
-        _ => return,
-    };
-    let stage = task.stage.as_deref().unwrap_or("summary");
-    let key = Uuid::now_v7().to_string();
-    match client
-        .send_task_operation(task.task_id, &format!("{stage}:{operation}"), &key)
-        .await
-    {
-        Ok(_) => tracing::info!(
-            task_id = %task.task_id,
-            operation = %format!("{stage}:{operation}"),
-            "code summary task finished"
-        ),
-        Err(error) => tracing::warn!(
-            task_id = %task.task_id,
-            error = %error,
-            "cannot finish code summary task"
-        ),
-    }
-}
-
-async fn finish_design_baseline(client: &FoundryClient, task: &AssignedTask, succeeded: bool) {
-    if task.workflow.as_str() != "design_baseline" {
-        return;
-    }
-    let Some(stage) = task.stage.as_deref() else {
-        return;
-    };
-    let operation = match (stage, succeeded) {
-        ("baseline", true) => "baselined",
-        ("fix", true) => "fixed",
-        ("baseline" | "fix", false) => "failed",
-        _ => return,
-    };
-    let key = format!(
-        "design-baseline-finish:{}:{}:{}",
-        task.task_id,
-        stage,
-        task.updated_at.unix_timestamp_nanos()
-    );
-    match client
-        .send_task_operation(task.task_id, &format!("{stage}:{operation}"), &key)
-        .await
-    {
-        Ok(_) => tracing::info!(
-            task_id = %task.task_id,
-            operation = %format!("{stage}:{operation}"),
-            "design baseline task finished"
-        ),
-        Err(error) => tracing::warn!(
-            task_id = %task.task_id,
-            error = %error,
-            "cannot finish design baseline task"
-        ),
-    }
-}
-
-async fn finish_design_baseline_review(
-    client: &FoundryClient,
-    task: &AssignedTask,
-    definition: &AgentDefinition,
-    succeeded: bool,
-) {
-    if succeeded
-        || task.workflow.as_str() != "design_baseline"
-        || !definition.role.starts_with("design_baseline:")
-    {
-        return;
-    }
-    let Some(stage) = task.stage.as_deref() else {
-        return;
-    };
-    let key = format!(
-        "design-baseline-review-failed:{}:{}:{}",
-        task.task_id,
-        stage,
-        task.updated_at.unix_timestamp_nanos()
-    );
-    match client
-        .send_task_operation(task.task_id, &format!("{stage}:failed"), &key)
-        .await
-    {
-        Ok(_) => tracing::info!(
-            task_id = %task.task_id,
-            operation = %format!("{stage}:failed"),
-            "design baseline review reported failure"
-        ),
-        Err(error) => tracing::warn!(
-            task_id = %task.task_id,
-            error = %error,
-            "cannot report design baseline review failure"
-        ),
-    }
-}
-
-/// Credential values this process puts into the capsule, so they can be redacted out of the
-/// log it writes about itself.
 ///
 /// Redacting by shape (the `scheme://user:secret@host` form below) only catches a secret that
 /// is *used* in a command. The same secrets sit in files inside the capsule -
@@ -2103,18 +1489,7 @@ fn build_runtime(
     definition: &AgentDefinition,
     model: Arc<OpenAiCompatibleModel>,
     tools: ToolRegistry,
-    client: Arc<FoundryClient>,
 ) -> anyhow::Result<AgentRuntime> {
-    if definition.role.ends_with(":inspector") {
-        return Ok(AgentRuntime::new_inspector(
-            definition.role.clone(),
-            PathBuf::new(),
-            model,
-            Arc::new(tools),
-            client,
-        ));
-    }
-
     let relative = foundry_agent_runtime::graph_file_for_role(&definition.role)
         .ok_or_else(|| anyhow::anyhow!("role {} has no agent graph", definition.role))?;
     let directory = std::env::var("FOUNDRY_AGENT_DIR")
@@ -2247,33 +1622,4 @@ mod tests {
         assert_eq!(redact_credentials("no url here"), "no url here");
     }
 
-    /// `submitted` alone cannot say whether the review stages have anything new to look at:
-    /// a group that re-enters `summary` without changing its branch submits the design the
-    /// review already saw, and the workflow counts those rounds on `resubmitted`.
-    #[test]
-    fn a_resubmission_is_told_apart_from_a_submission() {
-        let answer = |changed: &str| {
-            Some(format!(
-                r#"{{"next":"done","staged":false,"changed":{changed},"submitted":true}}"#
-            ))
-        };
-        assert_eq!(
-            group_summary_outcome(answer("true").as_deref()),
-            GroupSummary::Submitted
-        );
-        assert_eq!(
-            group_summary_outcome(answer("false").as_deref()),
-            GroupSummary::Resubmitted
-        );
-        // A runtime that does not report `changed` keeps the old behaviour.
-        assert_eq!(
-            group_summary_outcome(Some(r#"{"next":"done","submitted":true}"#)),
-            GroupSummary::Submitted
-        );
-        assert_eq!(
-            group_summary_outcome(Some(r#"{"next":"done","submitted":false}"#)),
-            GroupSummary::NothingToSubmit
-        );
-        assert_eq!(group_summary_outcome(None), GroupSummary::Unknown);
-    }
 }

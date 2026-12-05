@@ -41,7 +41,10 @@ fn only_the_developer_keeps_a_shell_capsule() {
     for template in TEMPLATES.iter() {
         assert_eq!(
             template.shell,
-            template.role == "code_develop:task_developer",
+            matches!(
+                template.role,
+                "code_develop:task_developer" | "development_iteration:inspector"
+            ),
             "{}",
             template.id
         );

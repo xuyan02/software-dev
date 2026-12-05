@@ -17,7 +17,20 @@ def llm foundry.agent.code.reviewerl3 {
   }
 }
 
+def fn foundry.agent.code.gate.l3 {
+  input foundry.agent.result
+  output foundry.agent.result
+  script foundry.agent.result """
+  local comments = tool("code", { action = "comments", state = "open", scope = "mine" })
+  local operation = (#comments > 0) and "rejected" or "approved"
+  tool("task_operation", { task_id = ctx.state.task_id, operation = "review_l3:" .. operation })
+  return input
+  """
+}
+
 node foundry.agent.code.reviewerl3 agent
+node foundry.agent.code.gate.l3 gate
 entry agent
 exit foundry.agent.result
-edge agent -> exit
+edge agent -> gate
+edge gate -> exit

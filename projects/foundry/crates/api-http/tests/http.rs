@@ -266,6 +266,7 @@ async fn harness_with_editor(editor_dir: std::path::PathBuf) -> Harness {
             Arc::clone(&store) as Arc<dyn GitMergeRequestRepository>
         )),
         project_purger: Some(project_purger),
+        git_import: None,
         secure_cookies: false,
     });
 
@@ -1869,6 +1870,7 @@ async fn setup_creates_the_first_admin_and_is_unreachable_afterwards() {
             Arc::clone(&store) as Arc<dyn GitMergeRequestRepository>
         )),
         project_purger: None,
+        git_import: None,
         secure_cookies: false,
     });
 

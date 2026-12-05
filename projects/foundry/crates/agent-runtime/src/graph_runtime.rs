@@ -45,6 +45,32 @@ fn review_level(role: &str) -> Option<u8> {
     rest.chars().next()?.to_digit(10).map(|level| level as u8)
 }
 
+struct FoundryToolRuntime {
+    registry: Rc<gl::llm::ToolRegistry>,
+}
+
+#[async_trait(?Send)]
+impl gl::runtime::ToolRuntime for FoundryToolRuntime {
+    async fn call(
+        &self,
+        name: &str,
+        arguments: &Value,
+        context: &gl::llm::ToolContext,
+    ) -> Result<Value, String> {
+        let output = self
+            .registry
+            .call(name, arguments.clone(), context)
+            .await
+            .map_err(|error| error.message)?;
+        if output.is_error {
+            return Err(output.content);
+        }
+        Ok(output
+            .structured
+            .unwrap_or_else(|| Value::String(output.content)))
+    }
+}
+
 struct FoundryTool(Arc<dyn crate::Tool>);
 
 #[async_trait(?Send)]
@@ -121,6 +147,9 @@ pub async fn run_graph(
     let mut context = graph.context();
     context.model = Some(model);
     context.model_name = String::new();
+    context.tools = Some(Rc::new(FoundryToolRuntime {
+        registry: Rc::clone(&tools),
+    }));
     context.llm_tools = Some(tools);
     context.tool_context = gl::llm::ToolContext {
         run_id: request.task_id.clone(),
@@ -133,6 +162,9 @@ pub async fn run_graph(
         "system_prompt": request.system_prompt,
         "stage": request.stage,
         "task_input": request.task_input,
+        "task_id": request.task_id,
+        "project_id": request.project_id,
+        "agent_id": request.agent_id,
         "review_level": review_level(name),
     });
 

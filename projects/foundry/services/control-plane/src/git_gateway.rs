@@ -337,14 +337,22 @@ async fn handle(
     cgi_response(&output.stdout)
 }
 
-/// The pre-receive hook every gateway repository gets: only `refs/for/*` may be pushed.
+/// The pre-receive hook every gateway repository gets. HTTP pushes may only
+/// update `refs/for/*`; SSH pushes may update branches.
 const PRE_RECEIVE_HOOK: &str = concat!(
     "#!/bin/sh\n",
     "while read old new ref; do\n",
-    "  case \"$ref\" in\n",
-    "    refs/for/*) ;;\n",
-    "    *) echo \"only refs/for/* pushes are allowed\" >&2; exit 1 ;;\n",
-    "  esac\n",
+    "  if [ \"$FORNAX_GIT_SSH\" = \"1\" ]; then\n",
+    "    case \"$ref\" in\n",
+    "      refs/heads/*) ;;\n",
+    "      *) echo \"SSH pushes may only update branches\" >&2; exit 1 ;;\n",
+    "    esac\n",
+    "  else\n",
+    "    case \"$ref\" in\n",
+    "      refs/for/*) ;;\n",
+    "      *) echo \"only refs/for/* pushes are allowed\" >&2; exit 1 ;;\n",
+    "    esac\n",
+    "  fi\n",
     "done\n",
 );
 /// The post-receive hook: the pushed ref updates are spooled for the merge-request step.
@@ -361,8 +369,12 @@ fn init_token() -> String {
     format!("http.receivepack=true\n{PRE_RECEIVE_HOOK}{POST_RECEIVE_HOOK}")
 }
 
-async fn ensure_repo(root: &FsPath, project_id: Uuid) -> Result<PathBuf, String> {
-    let repo = root.join(format!("{project_id}.git"));
+pub(crate) fn repo_path(root: &FsPath, project_id: Uuid) -> PathBuf {
+    root.join(format!("{project_id}.git"))
+}
+
+pub(crate) async fn ensure_repo(root: &FsPath, project_id: Uuid) -> Result<PathBuf, String> {
+    let repo = repo_path(root, project_id);
     let token = init_token();
     if repo.join("HEAD").exists()
         && let Ok(existing) = tokio::fs::read_to_string(repo.join(INIT_MARKER)).await

@@ -79,13 +79,18 @@ impl Tool for ShellTool {
         ToolSpec {
             name: "shell".to_string(),
             description: "Run one command in the agent's shell. The shell keeps its files \
-                          between calls and across tasks."
+                          between calls and across tasks. `cwd` runs the command in that \
+                          directory."
                 .to_string(),
             input_schema: json!({
                 "type": "object",
                 "required": ["command"],
                 "properties": {
-                    "command": { "type": "string" }
+                    "command": { "type": "string" },
+                    "cwd": {
+                        "type": "string",
+                        "description": "Directory to run the command in."
+                    }
                 }
             }),
         }
@@ -100,7 +105,16 @@ impl Tool for ShellTool {
             .get("command")
             .and_then(Value::as_str)
             .ok_or_else(|| ToolError::InvalidArguments("missing command".to_string()))?;
-        let output = match self.shell.exec(command).await {
+        let cwd = arguments
+            .get("cwd")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|cwd| !cwd.is_empty());
+        let command = match cwd {
+            Some(cwd) => format!("cd {} && {}", crate::tool_shell::quote(cwd), command),
+            None => command.to_owned(),
+        };
+        let output = match self.shell.exec(&command).await {
             Ok(output) => output,
             Err(error) => {
                 let message = error.to_string();

@@ -4,7 +4,8 @@ use crate::commands::{
 };
 use crate::error::ServiceError;
 use crate::ports::{
-    AccountRepository, ArcheProvisioner, EventSink, ProjectFilter, ProjectRepository,
+    AccountRepository, ArcheProvisioner, EventSink, GitProvisioner, ProjectFilter,
+    ProjectRepository,
 };
 use crate::task::TaskDispatcher;
 use crate::workflow::{WorkflowCatalog, WorkflowLookup};
@@ -47,6 +48,7 @@ pub struct ProjectService<P, A, E> {
     workflows: Arc<dyn WorkflowCatalog>,
     tasks: Arc<dyn TaskDispatcher>,
     arche_repos: Arc<dyn ArcheProvisioner>,
+    git_repos: Option<Arc<dyn GitProvisioner>>,
 }
 
 impl<P, A, E> ProjectService<P, A, E>
@@ -70,7 +72,14 @@ where
             workflows,
             tasks,
             arche_repos,
+            git_repos: None,
         }
+    }
+
+    /// Provision the project's Fornax-hosted Git repository on creation.
+    pub fn with_git_provisioner(mut self, git_repos: Arc<dyn GitProvisioner>) -> Self {
+        self.git_repos = Some(git_repos);
+        self
     }
 
     pub async fn create(
@@ -122,7 +131,8 @@ where
             }
         };
 
-        if command.git_repository.trim().is_empty() {
+        let upstream = command.git_repository.trim().to_string();
+        if upstream.is_empty() && self.git_repos.is_none() {
             return Err(ServiceError::Validation(
                 "git_repository is required".to_string(),
             ));
@@ -130,7 +140,7 @@ where
         let mut project = Project::new(
             command.name,
             command.description,
-            command.git_repository,
+            upstream.clone(),
             account.id,
         )
         .map_err(|error| ServiceError::Validation(error.to_string()))?;
@@ -141,6 +151,21 @@ where
             .filter(|branch| !branch.is_empty())
             .unwrap_or(DEFAULT_BRANCH)
             .to_owned();
+        project.git_upstream = upstream;
+
+        if let Some(git_repos) = &self.git_repos {
+            let url = git_repos
+                .create_repository(project.id, &project.git_upstream, &project.git_branch)
+                .await
+                .map_err(ServiceError::Internal)?;
+            if url.trim().is_empty() {
+                let _ = git_repos.remove_repository(project.id).await;
+                return Err(ServiceError::Internal(
+                    "Git repository provisioner returned an empty address".to_string(),
+                ));
+            }
+            project.git_repository = url;
+        }
         project
             .validate()
             .map_err(|error| ServiceError::Validation(error.to_string()))?;
@@ -155,9 +180,12 @@ where
             .await
             .map_err(ServiceError::Internal)?;
         if arche_url.trim().is_empty() {
-            // The repository exists now but the project will not, so remove it
-            // while its name is still known.
+            // The repositories exist now but the project will not, so remove
+            // them while their names are still known.
             let _ = self.arche_repos.delete_arche(&project.id.to_string()).await;
+            if let Some(git_repos) = &self.git_repos {
+                let _ = git_repos.remove_repository(project.id).await;
+            }
             return Err(ServiceError::Internal(
                 "Arche repository provisioner returned an empty address".to_string(),
             ));

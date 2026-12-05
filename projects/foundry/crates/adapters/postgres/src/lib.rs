@@ -186,8 +186,8 @@ impl PostgresStore {
     ) -> Result<(), RepoError> {
         sqlx::query(
             "insert into projects \
-             (id, name, description, git_repository, git_branch, arche_url, arche_branch, skip_human_review, test_capsule, status, root_task_id, version, created_at, updated_at) \
-             values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)",
+             (id, name, description, git_repository, git_branch, arche_url, arche_branch, skip_human_review, test_capsule, status, root_task_id, version, created_at, updated_at, git_upstream) \
+             values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)",
         )
         .bind(project.id)
         .bind(&project.name)
@@ -203,6 +203,7 @@ impl PostgresStore {
         .bind(project.version as i32)
         .bind(project.created_at)
         .bind(project.updated_at)
+        .bind(&project.git_upstream)
         .execute(&mut **tx)
         .await
         .map_err(map_write_error)?;

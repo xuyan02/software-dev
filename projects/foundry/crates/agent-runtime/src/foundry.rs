@@ -697,6 +697,19 @@ impl FoundryClient {
         .await
     }
 
+    pub async fn agent_git_credential(&self, definition_id: Uuid) -> Result<Value, FoundryError> {
+        self.post_scoped(
+            &format!(
+                "{}/api/v1/agent/git-credential",
+                self.base_url.trim_end_matches('/')
+            ),
+            serde_json::json!({ "definition_id": definition_id }),
+            None,
+            None,
+        )
+        .await
+    }
+
     pub async fn send_task_operation(
         &self,
         task_id: Uuid,

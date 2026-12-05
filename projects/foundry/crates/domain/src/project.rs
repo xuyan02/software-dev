@@ -107,9 +107,14 @@ pub struct Project {
     pub name: String,
     #[serde(default)]
     pub description: Option<String>,
-    /// Git repository this project works on. Required.
+    /// Git repository this project works on. This is the Fornax-hosted
+    /// repository, not the upstream it was imported from.
     #[serde(default)]
     pub git_repository: String,
+    /// Upstream repository the hosted repository was imported from. Empty
+    /// when the project was created without one.
+    #[serde(default)]
+    pub git_upstream: String,
     /// Branch of the git repository this project reads and writes.
     #[serde(default = "default_branch")]
     pub git_branch: String,
@@ -223,16 +228,12 @@ impl Project {
         owner_id: Uuid,
     ) -> Result<Self, ProjectValidationError> {
         let git_repository = git_repository.into().trim().to_string();
-        if git_repository.is_empty() {
-            return Err(ProjectValidationError(vec![
-                "git repository is required".to_string(),
-            ]));
-        }
         let now = OffsetDateTime::now_utc();
         let project = Self {
             id: Uuid::now_v7(),
             name: name.into().trim().to_string(),
             description,
+            git_upstream: git_repository.clone(),
             git_repository,
             git_branch: DEFAULT_BRANCH.to_owned(),
             arche_url: String::new(),

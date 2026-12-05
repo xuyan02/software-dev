@@ -140,8 +140,9 @@ findings become Issues; they are not written as this MR's blocking comments.
 
 ### `code_develop:reviewer_l1`
 
-- Task-scoped basic usability: build, start, one complete user-visible path,
-  no missing dependency and no startup crash.
+- Task-scoped functional completeness and usability: the project builds and
+  starts, and the delivered functionality is complete and usable; no missing
+  dependency, startup crash or unusable feature path.
 
 ### `code_develop:reviewer_l2`
 
@@ -193,7 +194,7 @@ findings are recorded. Four full-repository review tasks run in parallel.
 
 Levels:
 
-- L1: build/start, basic usability of the whole repository.
+- L1: the whole repository builds, starts and is functionally complete and usable.
 - L2: main-path coverage across systems and entry points.
 - L3: completeness and implementation quality across modules; missing consumers,
   dead implementations, duplicated paths, incomplete migrations and missing

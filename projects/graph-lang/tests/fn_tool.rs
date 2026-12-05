@@ -9,8 +9,14 @@ use std::sync::Arc;
 
 struct EchoTool;
 
+#[async_trait::async_trait(?Send)]
 impl ToolRuntime for EchoTool {
-    fn call(&self, name: &str, arguments: &Value, _context: &ToolContext) -> Result<Value, String> {
+    async fn call(
+        &self,
+        name: &str,
+        arguments: &Value,
+        _context: &ToolContext,
+    ) -> Result<Value, String> {
         Ok(json!({
             "name": name,
             "arguments": arguments,

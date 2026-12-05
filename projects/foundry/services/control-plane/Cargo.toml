@@ -5,9 +5,15 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
+default-run = "foundry-control-plane"
+
 [[bin]]
 name = "foundry-control-plane"
 path = "src/main.rs"
+
+[[bin]]
+name = "fornax-git-authorized-key"
+path = "src/bin/fornax_git_authorized_key.rs"
 
 [dependencies]
 foundry-app.workspace = true

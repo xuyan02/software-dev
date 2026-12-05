@@ -17,7 +17,18 @@ def llm foundry.agent.review.full.l2 {
   }
 }
 
+def fn foundry.agent.review.full.gate.l2 {
+  input foundry.agent.result
+  output foundry.agent.result
+  script foundry.agent.result """
+  tool("task_operation", { task_id = ctx.state.task_id, operation = "review:done" })
+  return input
+  """
+}
+
 node foundry.agent.review.full.l2 agent
+node foundry.agent.review.full.gate.l2 gate
 entry agent
 exit foundry.agent.result
-edge agent -> exit
+edge agent -> gate
+edge gate -> exit

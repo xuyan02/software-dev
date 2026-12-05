@@ -4,6 +4,26 @@ capsule shell
 
 import "../agent.lib"
 
+def fn foundry.agent.code.prepare {
+  input lang.string
+  output lang.string
+  script lang.string """
+  local url = tool("shell", { command = "cat /run/foundry/git_url" }).stdout:gsub("%s+$", "")
+  local mr = tool("git_merge_request", { action = "get_for_task" })
+  local branch = mr.source_branch
+  local ws = "/home/project"
+  local command = string.format(
+    "if [ -d %s/.git ]; then git -C %s remote set-url origin '%s'; else rm -rf %s; git clone '%s' %s; fi && git -C %s fetch origin --prune && (git -C %s checkout '%s' || git -C %s checkout -b '%s' origin/%s)",
+    ws, ws, url, ws, url, ws, ws, ws, branch, ws, branch, branch
+  )
+  local result = tool("shell", { command = command })
+  if result.exit_code ~= 0 then
+    error("workspace preparation failed: " .. (result.stderr or result.stdout or ""))
+  end
+  return input
+  """
+}
+
 def llm foundry.agent.code.developer {
   input lang.string
   output foundry.agent.result
@@ -18,7 +38,9 @@ def llm foundry.agent.code.developer {
   }
 }
 
+node foundry.agent.code.prepare prepare
 node foundry.agent.code.developer agent
-entry agent
+entry prepare
 exit foundry.agent.result
+edge prepare -> agent
 edge agent -> exit

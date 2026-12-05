@@ -27,6 +27,22 @@ pub trait ArcheProvisioner: Send + Sync {
     async fn delete_arche(&self, repo: &str) -> Result<(), String>;
 }
 
+/// Creates the Fornax-hosted Git repository for a new project.
+#[async_trait::async_trait]
+pub trait GitProvisioner: Send + Sync {
+    /// Create the hosted repository, point its `origin` at `upstream` when
+    /// non-empty, and start importing `branch`. Returns the URL agents use.
+    async fn create_repository(
+        &self,
+        project_id: Uuid,
+        upstream: &str,
+        branch: &str,
+    ) -> Result<String, String>;
+
+    /// Remove the hosted repository and any import state for a project.
+    async fn remove_repository(&self, project_id: Uuid) -> Result<(), String>;
+}
+
 /// Storage for issues. Same optimistic concurrency contract as requirements.
 #[async_trait::async_trait]
 pub trait IssueRepository: Send + Sync {

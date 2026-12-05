@@ -41,6 +41,7 @@ mod arche_ssh;
 mod delivery;
 mod git_delivery;
 mod git_gateway;
+mod git_ssh;
 mod github_app;
 mod iterations;
 mod migrations;
@@ -145,14 +146,45 @@ async fn main() -> anyhow::Result<()> {
     let arche_repos: Arc<dyn foundry_app::ports::ArcheProvisioner> = Arc::new(
         arche::ArcheRepositoryProvisioner::new(config.arche_root.clone(), &arche_ssh_base),
     );
-    let projects = Arc::new(ProjectService::new(
-        Arc::clone(&store),
-        Arc::clone(&store),
-        Arc::clone(&events),
-        Arc::clone(&workflows),
-        Arc::clone(&task_dispatcher),
-        arche_repos,
-    ));
+    let github =
+        github_app::GitHubApp::from_config(&config).map_err(|error| anyhow::anyhow!(error))?;
+    let github = github.map(Arc::new);
+    if github.is_some() {
+        tracing::info!("GitHub App credential broker enabled");
+    }
+    let git_gateway_root = std::env::var("FOUNDRY_GIT_GATEWAY_ROOT")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| foundry_shared::default_foundry_dir().join("git"));
+    let git_ssh_base = format!("fornax@{}", arche::host_ip());
+    tracing::info!(
+        ssh = %git_ssh_base,
+        root = %git_gateway_root.display(),
+        "using Fornax Git repositories"
+    );
+    let git_ssh = Arc::new(
+        git_ssh::GitSsh::new(
+            &foundry_shared::default_foundry_dir(),
+            git_ssh_base,
+            git_gateway_root.clone(),
+            store.pool().clone(),
+        )
+        .map_err(|error| anyhow::anyhow!(error))?
+        .with_github(github.clone()),
+    );
+    git_ssh.resume_pending().await;
+    let git_projects = Arc::new(git_ssh::GitProjects::new(Arc::clone(&git_ssh)));
+    let git_provisioner: Arc<dyn foundry_app::GitProvisioner> = git_projects.clone();
+    let projects = Arc::new(
+        ProjectService::new(
+            Arc::clone(&store),
+            Arc::clone(&store),
+            Arc::clone(&events),
+            Arc::clone(&workflows),
+            Arc::clone(&task_dispatcher),
+            arche_repos,
+        )
+        .with_git_provisioner(git_provisioner),
+    );
     let task_repository: Arc<dyn TaskRepository> = store.clone();
     let task_projects: Arc<dyn ProjectRepository> = store.clone();
     let tasks = Arc::new(
@@ -184,13 +216,6 @@ async fn main() -> anyhow::Result<()> {
         config.session_ttl_hours,
     ));
     let credential_auth = Arc::clone(&auth);
-    let github =
-        github_app::GitHubApp::from_config(&config).map_err(|error| anyhow::anyhow!(error))?;
-    let github = github.map(Arc::new);
-    if github.is_some() {
-        tracing::info!("GitHub App credential broker enabled");
-    }
-
     let setup_required = accounts.setup_required().await?;
     if setup_required {
         // Without the gate, anyone who can reach the port could claim the
@@ -271,9 +296,6 @@ async fn main() -> anyhow::Result<()> {
         Arc::clone(&store) as Arc<dyn foundry_app::AccountRepository>,
         arche_gateway,
     ));
-    let git_gateway_root = std::env::var("FOUNDRY_GIT_GATEWAY_ROOT")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| config.arche_root.join("git"));
     let git_delivery = Arc::new(git_delivery::GitDeliveryService::new(
         git_gateway_root.clone(),
         github.clone(),
@@ -436,6 +458,7 @@ async fn main() -> anyhow::Result<()> {
             git_gateway_root.clone(),
             Arc::clone(&agent_logs),
             Arc::clone(&arche_ssh),
+            Arc::clone(&git_ssh),
         ));
     let quality: Arc<dyn foundry_app::QualityUseCases> =
         Arc::new(foundry_app::QualityService::new(Arc::clone(&store)));
@@ -476,6 +499,7 @@ async fn main() -> anyhow::Result<()> {
         merge_requests: Arc::clone(&merge_requests),
         git_merge_requests: Arc::clone(&git_merge_requests),
         project_purger: Some(project_purger),
+        git_import: Some(git_projects.clone()),
         secure_cookies: config.secure_cookies,
     };
     let credentials = agent_credentials::CredentialState {
@@ -483,6 +507,7 @@ async fn main() -> anyhow::Result<()> {
         store: Arc::clone(&store),
         github,
         ssh: arche_ssh,
+        git_ssh: Arc::clone(&git_ssh),
     };
     let app = foundry_api_http::router(state)
         .merge(agent_credentials::router(credentials))

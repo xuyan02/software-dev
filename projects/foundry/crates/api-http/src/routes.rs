@@ -197,8 +197,100 @@ pub struct AppState {
     pub git_merge_requests: Arc<foundry_app::GitMergeRequestService>,
     /// Deletes a project and its agent/arche resources.
     pub project_purger: Option<Arc<dyn ProjectPurger>>,
+    /// Reports the initial import of a project's Git repository.
+    pub git_import: Option<Arc<dyn ProjectGitImport>>,
     /// Send `Secure` on the console cookies; see `foundry_shared::Config::secure_cookies`.
     pub secure_cookies: bool,
+}
+
+/// Progress of the initial import from the project's upstream repository.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ProjectGitImportStatus {
+    pub state: String,
+    pub progress: u8,
+    pub detail: String,
+    pub error: String,
+}
+
+impl ProjectGitImportStatus {
+    pub fn ready(&self) -> bool {
+        self.state == "ready"
+    }
+}
+
+#[async_trait::async_trait]
+pub trait ProjectGitImport: Send + Sync {
+    async fn status(&self, project_id: Uuid) -> Result<Option<ProjectGitImportStatus>, String>;
+    async fn retry(&self, project_id: Uuid) -> Result<(), String>;
+}
+
+/// Refuse project work while the initial upstream import is still running.
+pub async fn project_ready_guard(
+    State(state): State<AppState>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let Some((project_id, is_api)) = project_path(request.uri().path()) else {
+        return next.run(request).await;
+    };
+    let Some(import) = state.git_import.as_ref() else {
+        return next.run(request).await;
+    };
+    let blocked = match import.status(project_id).await {
+        Ok(Some(status)) => !status.ready(),
+        Ok(None) => false,
+        Err(_) => true,
+    };
+    if !blocked || allowed_while_importing(request.uri().path(), request.method(), is_api) {
+        return next.run(request).await;
+    }
+    if is_api {
+        (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({
+                "error": "git_import_running",
+                "message": "项目代码仍在拉取中，完成前不能操作。",
+            })),
+        )
+            .into_response()
+    } else {
+        Redirect::to(&format!("/projects/{project_id}")).into_response()
+    }
+}
+
+fn project_path(path: &str) -> Option<(Uuid, bool)> {
+    let segments: Vec<&str> = path.trim_matches('/').split('/').collect();
+    if segments.first() == Some(&"projects") {
+        return segments
+            .get(1)
+            .and_then(|id| id.parse().ok())
+            .map(|id| (id, false));
+    }
+    if segments.len() >= 4
+        && segments[0] == "api"
+        && segments[1] == "v1"
+        && segments[2] == "projects"
+    {
+        return segments[3].parse().ok().map(|id| (id, true));
+    }
+    None
+}
+
+fn allowed_while_importing(
+    path: &str,
+    method: &axum::http::Method,
+    is_api: bool,
+) -> bool {
+    let segments: Vec<&str> = path.trim_matches('/').split('/').collect();
+    let root = if is_api { 4 } else { 2 };
+    let is_root = segments.len() == root;
+    if method == axum::http::Method::GET && is_root {
+        return true;
+    }
+    if method == axum::http::Method::DELETE && is_api && is_root {
+        return true;
+    }
+    segments.get(root) == Some(&"git-import")
 }
 
 #[async_trait::async_trait]
@@ -5633,6 +5725,27 @@ pub async fn list_code_comments(
             )
             .await?,
     ))
+}
+
+pub async fn get_project_git_import(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+) -> Result<Json<ProjectGitImportStatus>, ApiError> {
+    let session = auth::api_account(&state, &headers).await?;
+    state.projects.detail(session.actor(), id).await?;
+    let status = match state.git_import.as_ref() {
+        Some(import) => import.status(id).await.map_err(|error| {
+            ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "git_import", error)
+        })?,
+        None => None,
+    };
+    Ok(Json(status.unwrap_or(ProjectGitImportStatus {
+        state: "ready".to_string(),
+        progress: 100,
+        detail: String::new(),
+        error: String::new(),
+    })))
 }
 
 pub async fn list_project_code_comments(

@@ -232,7 +232,7 @@ impl Tool for CodeTool {
             }
         };
         result
-            .map(|value| ToolOutput::success(value.to_string()))
+            .map(|value| ToolOutput::success(value.to_string()).with_structured(value))
             .map_err(|error| ToolError::Failed(error.to_string()))
     }
 }

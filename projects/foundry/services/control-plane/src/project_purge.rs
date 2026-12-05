@@ -7,6 +7,7 @@
 //! background.
 
 use crate::arche_ssh::ArcheSsh;
+use crate::git_ssh::GitSsh;
 use crate::supervisor::AgentSupervisor;
 use foundry_adapter_postgres::PostgresStore;
 use foundry_api_http::ProjectPurger as ProjectPurgerPort;
@@ -31,10 +32,12 @@ pub struct ProjectPurger {
     git_gateway_root: PathBuf,
     agent_logs: Arc<AgentLogFiles>,
     arche_ssh: Arc<ArcheSsh>,
+    git_ssh: Arc<GitSsh>,
     foundry_dir: PathBuf,
 }
 
 impl ProjectPurger {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         projects: Arc<dyn ProjectUseCases>,
         store: Arc<PostgresStore>,
@@ -43,6 +46,7 @@ impl ProjectPurger {
         git_gateway_root: PathBuf,
         agent_logs: Arc<AgentLogFiles>,
         arche_ssh: Arc<ArcheSsh>,
+        git_ssh: Arc<GitSsh>,
     ) -> Self {
         Self {
             projects,
@@ -52,6 +56,7 @@ impl ProjectPurger {
             git_gateway_root,
             agent_logs,
             arche_ssh,
+            git_ssh,
             foundry_dir: foundry_shared::default_foundry_dir(),
         }
     }
@@ -83,6 +88,7 @@ impl ProjectPurger {
             git_gateway_root: self.git_gateway_root.clone(),
             agent_logs: Arc::clone(&self.agent_logs),
             arche_ssh: Arc::clone(&self.arche_ssh),
+            git_ssh: Arc::clone(&self.git_ssh),
             foundry_dir: self.foundry_dir.clone(),
             project_id,
             definitions,
@@ -127,6 +133,7 @@ struct PurgeCleanup {
     git_gateway_root: PathBuf,
     agent_logs: Arc<AgentLogFiles>,
     arche_ssh: Arc<ArcheSsh>,
+    git_ssh: Arc<GitSsh>,
     foundry_dir: PathBuf,
     project_id: Uuid,
     definitions: Vec<AgentDefinition>,
@@ -136,6 +143,13 @@ struct PurgeCleanup {
 impl PurgeCleanup {
     async fn run(self) {
         self.wait_for_agents().await;
+        if let Err(error) = self.git_ssh.remove_project(self.project_id).await {
+            tracing::warn!(
+                project_id = %self.project_id,
+                %error,
+                "cannot remove Git repository"
+            );
+        }
         // Everything that removes files or runs a child process happens on a blocking thread.
         // This task is spawned from an async request handler, and removing a project is minutes
         // of `remove_dir_all` over its Arche repository, its gateway repository, its source cache

@@ -167,7 +167,7 @@ agentd 启动并创建常驻 shell 时，通过 `/api/v1/agent/arche-credential`
 4. 删除 agent 日志（`{id}.log` 与轮转后的 `{id}.log.1`）和 `source-cache/<project-id>-*`；
 5. 删除 `~/.foundry/arche/<project-id>` 设计空间仓库（包括 `arche init` 创建的骨架对象、所有提交和分支）；
 6. 删除 **Git 网关裸仓库** `$FOUNDRY_GIT_GATEWAY_ROOT/<project-id>.git`（默认
-   `<arche_root>/git`，见上面的配置表）以及一小时之前的 `$FOUNDRY_GIT_GATEWAY_ROOT/tmp/*.spool`；
+   `~/.foundry/git`，见上面的配置表）以及一小时之前的 `$FOUNDRY_GIT_GATEWAY_ROOT/tmp/*.spool`；
    这里存着用户为该项目推送过的每一个 ref，是源码的另一份完整副本，不随第 5 步一起消失；
 7. 删除数据库中的项目和 agent 定义，并删除未被其他定义使用的 agent 账户、SSH key、allowlist，刷新 `authorized_keys`。
 
@@ -237,7 +237,7 @@ editor_dir = "web/workflow-editor/dist"
 | `FOUNDRY_DESKTOP_IMAGE` | `desktop_image` = `localhost/linux-capsule:1` | `test_capsule = desktop` 时使用的镜像 |
 | `FOUNDRY_ARCHE_ROOT` / `FOUNDRY_ARCHE_SSH_URL` | `arche_root` / `arche_ssh_url` | 设计空间仓库根目录与 agent 的 SSH 入口 |
 | `OPENAI_API_KEY` / `FOUNDRY_OPENAI_BASE_URL` / `FOUNDRY_OPENAI_MODEL` | `openai_api_key` / `openai_base_url` / `openai_model` | 平台模型 |
-| `FOUNDRY_GIT_GATEWAY_ROOT` | 无文件键，默认 `<arche_root>/git` | git 网关托管的裸仓库根 |
+| `FOUNDRY_GIT_GATEWAY_ROOT` | 无文件键，默认 `~/.foundry/git` | git 网关托管的裸仓库根 |
 | `FOUNDRY_GITLAB_TOKEN` | 无文件键 | 在 GitLab 上开合并请求用的 token |
 | `RUST_LOG` | 无文件键，默认 `foundry=info,tower_http=info` | 日志过滤 |
 

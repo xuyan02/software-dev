@@ -53,7 +53,7 @@ async fn every_agent_graph_builds() {
     graph_files(&root, &mut paths);
     paths.sort();
 
-    assert_eq!(paths.len(), 15, "every current-task role needs a graph");
+    assert_eq!(paths.len(), 16, "every current-task role needs a graph");
 
     let builder = GraphBuilder::new(Arc::new(FileGraphRegistry::new()));
 
@@ -63,7 +63,8 @@ async fn every_agent_graph_builds() {
             .await
             .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
 
-        let expected_shell = path.ends_with("code_develop/task_developer.graph");
+        let expected_shell = path.ends_with("code_develop/task_developer.graph")
+            || path.ends_with("development_iteration/inspector.graph");
         assert_eq!(
             graph.capsules().contains(&CapsuleKind::Shell),
             expected_shell,

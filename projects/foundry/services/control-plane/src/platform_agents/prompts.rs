@@ -1136,6 +1136,7 @@ pub(crate) const ISSUE_CHANGE_TOOLS: &[&str] = &[
     "task_history",
 ];
 pub(crate) const CODE_TASK_REVIEW_TOOLS: &[&str] = &[
+    "task_operation",
     "code",
     "project",
     "issue_get",
@@ -1178,6 +1179,7 @@ pub(crate) const CODE_TASK_MERGER_TOOLS: &[&str] = &[
 ];
 
 pub(crate) const CODE_FULL_REVIEW_TOOLS: &[&str] = &[
+    "task_operation",
     "code",
     "project",
     "issue_get",

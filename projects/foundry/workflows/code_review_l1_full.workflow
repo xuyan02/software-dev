@@ -1,4 +1,4 @@
-# Full-repository L1 review: basic usability.
+# Full-repository L1 review: functional completeness and usability.
 #
 # The reviewer inspects the whole repository, not one merge request. Findings
 # are recorded as Issues; the task itself completes whether or not issues were

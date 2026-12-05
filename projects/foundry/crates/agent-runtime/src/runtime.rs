@@ -12,12 +12,12 @@ use serde_json::Value;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Duration;
 
 /// The graph file for a role, relative to the agent graph directory.
 pub fn graph_file_for_role(role: &str) -> Option<&'static str> {
     Some(match role {
         "triage:classifier" => "triage/classifier.graph",
+        "development_iteration:inspector" => "development_iteration/inspector.graph",
         "development_iteration:planner" => "development_iteration/planner.graph",
         "development_iteration:checker" => "development_iteration/checker.graph",
         "code_develop:task_merge_request_creator" => {
@@ -85,20 +85,11 @@ pub struct RunResult {
     pub final_message: Option<String>,
 }
 
-enum RuntimeMode {
-    Graph,
-    /// The development-iteration inspector: poll the development pool and the
-    /// main branch for open comments, sleep ten minutes, repeat.
-    Inspector,
-}
-
 pub struct AgentRuntime {
     name: String,
     graph: PathBuf,
     model: Arc<dyn gl::llm::ModelGateway + Send + Sync>,
     tools: Arc<crate::ToolRegistry>,
-    mode: RuntimeMode,
-    client: Option<Arc<crate::FoundryClient>>,
 }
 
 impl AgentRuntime {
@@ -113,32 +104,10 @@ impl AgentRuntime {
             graph,
             model,
             tools,
-            mode: RuntimeMode::Graph,
-            client: None,
-        }
-    }
-
-    pub fn new_inspector(
-        name: impl Into<String>,
-        graph: PathBuf,
-        model: Arc<dyn gl::llm::ModelGateway + Send + Sync>,
-        tools: Arc<crate::ToolRegistry>,
-        client: Arc<crate::FoundryClient>,
-    ) -> Self {
-        Self {
-            name: name.into(),
-            graph,
-            model,
-            tools,
-            mode: RuntimeMode::Inspector,
-            client: Some(client),
         }
     }
 
     pub async fn run(&self, request: AgentRunRequest) -> Result<RunResult, RunError> {
-        if matches!(self.mode, RuntimeMode::Inspector) {
-            return self.inspect(request).await;
-        }
         let name = self.name.clone();
         let graph = self.graph.clone();
         let model = Arc::clone(&self.model);
@@ -157,46 +126,6 @@ impl AgentRuntime {
         })
         .await
         .map_err(|error| RunError::Graph(format!("agent graph task failed: {error}")))?
-    }
-
-    async fn inspect(&self, request: AgentRunRequest) -> Result<RunResult, RunError> {
-        let client = self
-            .client
-            .as_ref()
-            .ok_or_else(|| RunError::Graph("inspector has no Foundry client".to_owned()))?;
-        loop {
-            let issues = client
-                .list_pooled_issues("development")
-                .await
-                .map_err(|error| RunError::Graph(error.to_string()))?;
-            let project = client
-                .get_project()
-                .await
-                .map_err(|error| RunError::Graph(error.to_string()))?;
-            let project = project.get("project").unwrap_or(&project);
-            let branch = project
-                .get("git_branch")
-                .and_then(serde_json::Value::as_str)
-                .filter(|branch| !branch.is_empty())
-                .ok_or_else(|| RunError::Graph("project has no git_branch".to_owned()))?;
-            let comments = client
-                .project_code_comments(branch, Some("open"))
-                .await
-                .map_err(|error| RunError::Graph(error.to_string()))?;
-
-            let has_issues = issues.as_array().is_some_and(|issues| !issues.is_empty());
-            let has_comments = comments
-                .as_array()
-                .is_some_and(|comments| !comments.is_empty());
-
-            if has_issues || has_comments {
-                return Ok(RunResult {
-                    final_message: Some("work available".to_owned()),
-                });
-            }
-
-            tokio::time::sleep(Duration::from_secs(600)).await;
-        }
     }
 }
 

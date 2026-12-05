@@ -11,7 +11,7 @@ They compile to `schema_version: 2` bodies and are checked by
 | `development_iteration.workflow` | `development_iteration` | plan, wait for development children, verify |
 | `code_develop.workflow` | `code_develop` | one development task: MR, develop, L1-L4, human review, merge, resolve |
 | `code_optimization.workflow` | `code_optimization` | full-repository pass: creates four review children and waits |
-| `code_review_l1_full.workflow` | `code_review_l1_full` | full-repository basic usability review |
+| `code_review_l1_full.workflow` | `code_review_l1_full` | full-repository functional completeness review |
 | `code_review_l2_full.workflow` | `code_review_l2_full` | full-repository main-path review |
 | `code_review_l3_full.workflow` | `code_review_l3_full` | full-repository completeness/implementation review |
 | `code_review_l4_full.workflow` | `code_review_l4_full` | full-repository style review |

@@ -76,7 +76,7 @@ impl Tool for ProjectTool {
                 let project = detail.get("project").cloned().unwrap_or(detail);
                 let content = serde_json::to_string_pretty(&project)
                     .map_err(|error| ToolError::Failed(error.to_string()))?;
-                Ok(ToolOutput::success(content))
+                Ok(ToolOutput::success(content).with_structured(project))
             }
             "members" => {
                 let detail = self

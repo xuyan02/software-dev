@@ -236,5 +236,5 @@ fn parse_uuid(arguments: &Value, key: &str) -> Result<Uuid, ToolError> {
 fn pretty(value: Value) -> Result<ToolOutput, ToolError> {
     let content = serde_json::to_string_pretty(&value)
         .map_err(|error| ToolError::Failed(error.to_string()))?;
-    Ok(ToolOutput::success(content))
+    Ok(ToolOutput::success(content).with_structured(value))
 }

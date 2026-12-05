@@ -13,7 +13,9 @@ mod routes;
 pub use arche::ArcheAccess;
 pub use code::CodeAccess;
 pub use error::ApiError;
-pub use routes::{AppState, EditorAssets, ProjectPurger, SetupState};
+pub use routes::{
+    AppState, EditorAssets, ProjectGitImport, ProjectGitImportStatus, ProjectPurger, SetupState,
+};
 
 use axum::Router;
 use axum::routing::{delete, get, patch, post, put};
@@ -23,6 +25,7 @@ use tower_http::trace::TraceLayer;
 
 pub fn router(state: AppState) -> Router {
     let setup_state = state.clone();
+    let guard_state = state.clone();
     let editor_index = state.editor.dir.join("index.html");
     let editor = Router::new()
         .nest_service(
@@ -228,6 +231,10 @@ pub fn router(state: AppState) -> Router {
             get(routes::get_project)
                 .patch(routes::update_project)
                 .delete(routes::delete_project),
+        )
+        .route(
+            "/api/v1/projects/{id}/git-import",
+            get(routes::get_project_git_import),
         )
         .route(
             "/api/v1/projects/{id}/quality",
@@ -465,6 +472,10 @@ pub fn router(state: AppState) -> Router {
         .layer(axum::middleware::from_fn_with_state(
             setup_state,
             routes::setup_guard,
+        ))
+        .layer(axum::middleware::from_fn_with_state(
+            guard_state,
+            routes::project_ready_guard,
         ))
         .layer(TraceLayer::new_for_http())
         .with_state(state)
