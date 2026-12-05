@@ -100,8 +100,13 @@ impl ProjectRepository for InMemoryStore {
         // `git_merge_requests.task_id ... references tasks (id) on delete set null` (0072): a
         // request of another project that names a task deleted here keeps its row, with the
         // task it pointed at cleared; the id used to stay behind pointing at the deleted task.
-        {
+        let removed_requests: Vec<Uuid> = {
             let mut requests = self.git_merge_requests.write().expect("lock poisoned");
+            let removed = requests
+                .values()
+                .filter(|request| request.project_id == id)
+                .map(|request| request.id)
+                .collect::<Vec<_>>();
             requests.retain(|_, request| request.project_id != id);
             for request in requests.values_mut() {
                 if request
@@ -111,23 +116,50 @@ impl ProjectRepository for InMemoryStore {
                     request.task_id = None;
                 }
             }
-        }
-        self.git_review_threads
-            .write()
-            .expect("lock poisoned")
-            .retain(|_, thread| thread.project_id != id);
+            removed
+        };
+        // The second parent of the four tables below cascades too (`0072_git_merge_requests.sql`):
+        // `git_review_threads.merge_request_id`, `git_review_comments.merge_request_id`,
+        // `git_review_comments.thread_id`, `git_merge_request_checks.merge_request_id` and
+        // `git_merge_request_diffs.merge_request_id` all reference a row on delete cascade. A
+        // thread of another project may name this project's merge request (the two keys are
+        // independent), and deleting the request in Postgres takes that thread and its comments
+        // with it. Retaining by `project_id` alone left those rows pointing at a request that was
+        // no longer there, and `threads`/`comments`/checks/diffs still returned them.
+        let removed_threads: Vec<Uuid> = {
+            let mut threads = self.git_review_threads.write().expect("lock poisoned");
+            let removed = threads
+                .values()
+                .filter(|thread| {
+                    thread.project_id == id || removed_requests.contains(&thread.merge_request_id)
+                })
+                .map(|thread| thread.id)
+                .collect::<Vec<_>>();
+            threads.retain(|_, thread| {
+                thread.project_id != id && !removed_requests.contains(&thread.merge_request_id)
+            });
+            removed
+        };
         self.git_review_comments
             .write()
             .expect("lock poisoned")
-            .retain(|_, comment| comment.project_id != id);
+            .retain(|_, comment| {
+                comment.project_id != id
+                    && !removed_requests.contains(&comment.merge_request_id)
+                    && !removed_threads.contains(&comment.thread_id)
+            });
         self.git_merge_request_checks
             .write()
             .expect("lock poisoned")
-            .retain(|_, check| check.project_id != id);
+            .retain(|_, check| {
+                check.project_id != id && !removed_requests.contains(&check.merge_request_id)
+            });
         self.git_merge_request_diffs
             .write()
             .expect("lock poisoned")
-            .retain(|_, diff| diff.project_id != id);
+            .retain(|_, diff| {
+                diff.project_id != id && !removed_requests.contains(&diff.merge_request_id)
+            });
         // `code_comments`, their replies and `file_quality_scores` are project-scoped rows that
         // cascade in Postgres (`migrations/0088_code_comments.sql`: `project_id ... references
         // projects (id) on delete cascade` and `code_comment_replies.comment_id ... references
@@ -295,12 +327,14 @@ mod cascade_tests {
     use super::*;
     use crate::InMemoryStore;
     use foundry_app::{
-        AccountRepository, CodeCommentRepository, FileQualityScoreRepository, ProjectRepository,
-        TaskRepository,
+        AccountRepository, CodeCommentRepository, FileQualityScoreRepository,
+        GitMergeRequestRepository, ProjectRepository, TaskRepository,
     };
     use foundry_domain::{
         Account, AccountKind, AccountRole, CodeCommentDAO, CodeCommentReplyDAO, CodeCommentState,
-        Project, TaskDAO, WorkflowId,
+        GitMergeRequestCheckDAO, GitMergeRequestDAO, GitMergeRequestDiffDAO, GitMergeRequestStatus,
+        GitReviewAnchor, GitReviewCommentDAO, GitReviewSide, GitReviewThreadDAO,
+        GitReviewThreadStatus, Project, TaskDAO, WorkflowId,
     };
     use time::OffsetDateTime;
 
@@ -420,6 +454,207 @@ mod cascade_tests {
                 .unwrap()
                 .is_none(),
             "a deleted project's task stayed in the store"
+        );
+    }
+
+    /// The four git review tables have a second cascading parent in `0072_git_merge_requests.sql`:
+    /// `git_review_threads.merge_request_id`, `git_review_comments.merge_request_id`,
+    /// `git_review_comments.thread_id`, `git_merge_request_checks.merge_request_id` and
+    /// `git_merge_request_diffs.merge_request_id` all reference a row `on delete cascade`.
+    ///
+    /// The two keys are independent, so a thread of project B may name project A's merge
+    /// request. Deleting project A takes that request, and in Postgres the thread and its
+    /// comments go with it. The in-memory delete only matched `project_id`, so they stayed,
+    /// still pointing at a request that was no longer there.
+    #[tokio::test]
+    async fn deleting_a_project_takes_the_review_rows_that_name_its_merge_requests() {
+        let store = InMemoryStore::new();
+        let owner = Account::new(
+            "reviewer",
+            "Reviewer",
+            AccountKind::Human,
+            AccountRole::Member,
+            None,
+            Some("hash".to_string()),
+        )
+        .unwrap();
+        AccountRepository::insert(&store, &owner, &[])
+            .await
+            .unwrap();
+        let project_a = Project::new("A", None, "git@example.com:test/a.git", owner.id).unwrap();
+        let project_b = Project::new("B", None, "git@example.com:test/b.git", owner.id).unwrap();
+        ProjectRepository::insert(&store, &project_a).await.unwrap();
+        ProjectRepository::insert(&store, &project_b).await.unwrap();
+
+        let merge_request = |project_id: Uuid, branch: &str| {
+            let now = OffsetDateTime::now_utc();
+            GitMergeRequestDAO {
+                id: Uuid::now_v7(),
+                project_id,
+                task_id: None,
+                title: "Code: fix login".to_string(),
+                description: String::new(),
+                source_branch: branch.to_string(),
+                target_branch: "main".to_string(),
+                base_commit: "a".repeat(64),
+                head_commit: "b".repeat(64),
+                status: GitMergeRequestStatus::Open,
+                created_by: owner.id,
+                created_at: now,
+                updated_at: now,
+                approved_by: None,
+                approved_at: None,
+                merge_commit: None,
+                merged_by: None,
+                merged_at: None,
+                delivery_url: None,
+            }
+        };
+        let request_a = merge_request(project_a.id, "code/task-a");
+        let request_b = merge_request(project_b.id, "code/task-b");
+        GitMergeRequestRepository::insert(&store, &request_a)
+            .await
+            .unwrap();
+        GitMergeRequestRepository::insert(&store, &request_b)
+            .await
+            .unwrap();
+
+        let review_thread = |project_id: Uuid, merge_request_id: Uuid| GitReviewThreadDAO {
+            id: Uuid::now_v7(),
+            project_id,
+            merge_request_id,
+            anchor_commit: "b".repeat(64),
+            anchor: GitReviewAnchor::FileLine {
+                path: "src/login.rs".to_string(),
+                line: 12,
+                side: GitReviewSide::Head,
+                blob_sha: "c".repeat(64),
+            },
+            status: GitReviewThreadStatus::Open,
+            author_kind: "human".to_string(),
+            author_id: owner.id,
+            blocking: false,
+            created_at: OffsetDateTime::now_utc(),
+            resolved_by: None,
+            resolved_at: None,
+            resolution: None,
+        };
+        let review_comment = |thread: &GitReviewThreadDAO, body: &str| GitReviewCommentDAO {
+            id: Uuid::now_v7(),
+            project_id: thread.project_id,
+            merge_request_id: thread.merge_request_id,
+            thread_id: thread.id,
+            author_kind: "human".to_string(),
+            author_id: owner.id,
+            body: body.to_string(),
+            created_at: OffsetDateTime::now_utc(),
+        };
+
+        // A thread of project B that names project A's request, and one of project B's own.
+        let on_a_request = review_thread(project_b.id, request_a.id);
+        let on_a_comment = review_comment(&on_a_request, "A review of project A's request.");
+        store
+            .insert_thread(&on_a_request, &on_a_comment)
+            .await
+            .unwrap();
+        let own_thread = review_thread(project_b.id, request_b.id);
+        let own_comment = review_comment(&own_thread, "A review of project B's request.");
+        store
+            .insert_thread(&own_thread, &own_comment)
+            .await
+            .unwrap();
+
+        let check_on_a_request = GitMergeRequestCheckDAO {
+            id: Uuid::now_v7(),
+            project_id: project_b.id,
+            merge_request_id: request_a.id,
+            kind: "test".to_string(),
+            command: "cargo test".to_string(),
+            exit_code: Some(0),
+            summary: "ok".to_string(),
+            log: String::new(),
+            commit: "b".repeat(64),
+            created_at: OffsetDateTime::now_utc(),
+        };
+        store.insert_check(&check_on_a_request).await.unwrap();
+        let diff_on_a_request = GitMergeRequestDiffDAO {
+            id: Uuid::now_v7(),
+            project_id: project_b.id,
+            merge_request_id: request_a.id,
+            base_commit: "a".repeat(64),
+            head_commit: "b".repeat(64),
+            patch: "a patch".to_string(),
+            created_at: OffsetDateTime::now_utc(),
+        };
+        store.save_diff(&diff_on_a_request).await.unwrap();
+
+        ProjectRepository::delete(&store, project_a.id, project_a.version)
+            .await
+            .expect("project A is deleted");
+
+        assert!(
+            !store
+                .git_merge_requests
+                .read()
+                .unwrap()
+                .contains_key(&request_a.id),
+            "the deleted project's merge request stayed"
+        );
+        assert!(
+            store
+                .git_merge_requests
+                .read()
+                .unwrap()
+                .contains_key(&request_b.id),
+            "the other project's merge request was deleted"
+        );
+        assert!(
+            !store
+                .git_review_threads
+                .read()
+                .unwrap()
+                .contains_key(&on_a_request.id),
+            "a thread naming the deleted project's merge request stayed in the store"
+        );
+        assert!(
+            !store
+                .git_review_comments
+                .read()
+                .unwrap()
+                .contains_key(&on_a_comment.id),
+            "a comment of such a thread stayed in the store"
+        );
+        assert!(
+            !store
+                .git_merge_request_checks
+                .read()
+                .unwrap()
+                .contains_key(&check_on_a_request.id),
+            "a check naming the deleted project's merge request stayed in the store"
+        );
+        assert!(
+            !store
+                .git_merge_request_diffs
+                .read()
+                .unwrap()
+                .contains_key(&diff_on_a_request.id),
+            "a diff naming the deleted project's merge request stayed in the store"
+        );
+        assert!(
+            store
+                .git_review_threads
+                .read()
+                .unwrap()
+                .contains_key(&own_thread.id),
+            "the other project's own thread was deleted"
+        );
+        assert!(
+            store
+                .git_review_comments
+                .read()
+                .unwrap()
+                .contains_key(&own_comment.id),
+            "the other project's own comment was deleted"
         );
     }
 }

@@ -22,9 +22,9 @@
 //! stores an id that is already there is `RepoError::Duplicate` (Postgres maps SQLSTATE
 //! 23505 to it, and the service layer answers 409), never `RepoError::Backend`. In the
 //! write paths that re-check a foreign key (see each module's own note: `issue`,
-//! `merge_request`, `git_merge_request::insert`/`insert_thread`, `code_comment`,
-//! `file_quality`) a row that is not there is refused the way the foreign key would, as
-//! `RepoError::NotFound`, and a value the schema's `check` refuses is
+//! `merge_request`, `git_merge_request::insert`/`insert_thread`/`insert_check`/`save_diff`,
+//! `code_comment`, `file_quality`) a row that is not there is refused the way the foreign key
+//! would, as `RepoError::NotFound`, and a value the schema's `check` refuses is
 //! `RepoError::Invalid` (`file_quality_scores.level`). The writes whose trait answers
 //! `bool` keep their own contract instead: `git_merge_request::add_comment` answers
 //! `Ok(false)` for a thread that is gone or not open, and `insert_thread` answers
