@@ -11,7 +11,8 @@
 # (a denied edge is then taken as legal) or makes the covered case fail.
 #
 # The fixture is a temporary directory with hand-written manifests: no dependency is resolved,
-# no lock file is read, and nothing outside `bash` and `awk` runs. It is removed on exit.
+# no lock file is read, and no tool beyond `bash` and the usual coreutils (`mktemp`, `cp`,
+# `mkdir`, `cat`, `rm`) runs. It is removed on exit.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -22,8 +23,9 @@ trap 'rm -rf "$tmp"' EXIT
 
 # The fixture is a chain, one manifest shape per link: `ws` -> `ren` -> `tab` -> `plain` ->
 # `target` -> `table` -> `builddep` -> `build`. A link the parser loses breaks the chain (the
-# members after it stop being reachable), so the covered case and that link's own case fail;
-# a shape the parser reads twice would make a layer deny a member it reaches and fail too.
+# members after it stop being reachable), so the covered case and that link's own case fail.
+# The chain alone cannot show a shape read under a name that is not a member (the check drops
+# such a name silently), so every link also carries its own case below.
 fixture() {
   local dir="$1"
   mkdir -p "$dir"/{ws,ren,tab,plain,target,table,builddep,build}
@@ -115,7 +117,8 @@ EOF
 
 # `deny_of` holds one layer per member. The chain means a member reaches the links after it and
 # nothing before it, so each layer denies exactly the members earlier in the chain; the check
-# has to reproduce that closure from the manifests.
+# has to reproduce that closure from the manifests. Each value is a space-separated list of
+# member names (trailing space included), which is why it is left unquoted where it is written.
 order=(ws ren tab plain target table builddep build)
 declare -A deny_of=()
 reset_deny() {
@@ -137,6 +140,8 @@ write_deny_toml() {
     echo "crates = ["
     for layer in "${order[@]}"; do
       echo "  { name = \"$layer\", deny = ["
+      # Unquoted on purpose: the value is a space-separated list of member names.
+      # shellcheck disable=SC2086
       for entry in ${deny_of[$layer]}; do
         echo "      { name = \"$entry\" },"
       done
