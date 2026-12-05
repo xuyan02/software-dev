@@ -61,6 +61,8 @@ jobs:
   # commands when it finishes.
   editor:
     runs-on: ubuntu-latest
+    # Node install, build and tests only - what can hang here is `npm`, not a database or a
+    # build lock, so it needs a much shorter bound than `check` and must not share its number.
     timeout-minutes: 15
     defaults:
       run:

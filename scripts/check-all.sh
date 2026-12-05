@@ -26,11 +26,10 @@ cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
 # deny.toml (`licenses`, `advisories`) and deny-layers.toml (dependency direction)
-# are policy, not documentation: they only hold if a gate reads them. cargo-deny
-# cannot express a per-parent ban, so the layer lists are checked against the
-# member manifests by `scripts/check-deny-coverage.sh` instead - a package no list
-# mentions is a package no edge into it is checked against. The manifest shapes that
-# check reads are enumerated in its header, and the self-test pins one fixture per
+# are policy, not documentation: they only hold if a gate reads them. The layer
+# rule and why it lives in its own file are described in `deny-layers.toml`; this
+# is the check that enforces it against the member manifests. The manifest shapes
+# it reads are enumerated in its header, and the self-test pins one fixture per
 # shape it covers, so a hole in one of those shapes fails here instead of leaving
 # the lists green.
 scripts/check-deny-coverage-selftest.sh

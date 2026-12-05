@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 #
 # Check that `deny-layers.toml` names, in every layer, exactly the workspace members that
-# layer may not see.
+# layer may not see. That file is the authoritative description of the rule and of why it
+# is separate from `deny.toml`; this script is the check the gate runs on it.
 #
 # usage: check-deny-coverage.sh [workspace-dir]
 #
@@ -11,20 +12,14 @@
 # and never from the repository this script lives in. Only
 # `scripts/check-deny-coverage-selftest.sh` passes a directory - a fixture workspace.
 #
-# `deny-layers.toml` is the only place the dependency direction of each layer is checked
-# (`cargo-deny` cannot express a per-parent ban, so its `deny.toml` does not try): a member
-# that appears nowhere in a layer's list is a hole in the rule while the gate stays green.
+# A layer's list is only a decision if it covers what the layer cannot see:
 #
-# Two shapes of that hole are checked here, and both come from the same fact - the rule is
-# "this layer may not see that package", so the list is only a decision if it covers what
-# the layer cannot see:
-#
-#   1. every member is named by some layer, and every name is a member: a package no list
+#   1. every member is named by some layer, and every name is a member - a package no list
 #      mentions is a package no edge into it is checked against;
-#   2. every layer names every member it cannot reach. A layer that lists three packages out
-#      of twenty-six has no decision about the other twenty-three, and a reversed edge into
-#      one of those would go unnoticed. A layer must also *not* name a member it can reach:
-#      that edge is legal, and naming it would fail the gate on a legitimate dependency.
+#   2. every layer names every member it cannot reach (a layer that forgets one has no
+#      decision about the reversed edge into it), and no member it can reach (that edge is
+#      legal, and naming it would fail the gate on a legitimate dependency);
+#   3. no layer names itself.
 #
 # "Can reach" is the transitive closure of the workspace-internal `dependencies`,
 # `dev-dependencies` and `build-dependencies` of each member, read from the manifests - the
@@ -537,7 +532,7 @@ reachable() {
 # One `layer<TAB>entry` line per `{ name = "..." }` inside a layer's `deny = [...]`.
 pairs="$(
   awk '
-    /^crates = \[/ { inside = 1; next }
+    /^layers = \[/ { inside = 1; next }
     inside && /^\]/ { exit }
     inside {
       if (match($0, /deny = \[/)) {

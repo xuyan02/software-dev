@@ -1,12 +1,11 @@
 # Dependency direction, layer by layer.
 #
-# This file is read by `scripts/check-deny-coverage.sh` (part of
-# `scripts/check-all.sh` and `cargo xtask check`); `cargo deny` does not read it, and
-# must not: a per-parent ban ("`foundry-domain` may not depend on `graph-lang`") is
-# not something `[bans]` in `deny.toml` can express, so the decision is declared here
-# and checked against the real manifests by that script. `scripts/new-project.sh`
-# writes each new package name into every list below, so a generated project starts
-# out denied where the others are.
+# This file is the one place where each layer's dependency direction is declared. It is read
+# by `scripts/check-deny-coverage.sh`, which `scripts/check-all.sh` (`cargo xtask check`)
+# runs in the gate; `cargo deny` does not read it, and must not: a per-parent ban
+# ("`foundry-domain` may not depend on `graph-lang`") is not something `[bans]` in `deny.toml`
+# can express. `scripts/new-project.sh` writes each new package name into every list below, so
+# a generated project starts out denied where the others are.
 #
 # Background: projects/foundry/docs/adr/0001-rust-workspace-and-hexagonal-architecture.md.
 #
@@ -17,22 +16,19 @@
 # is the storage/engine library; the CLI and the server are the composition
 # roots around it.
 #
-# Without these entries cargo accepts the reversed edge (it is only a compile
+# Without these entries the build accepts the reversed edge (it is only a compile
 # error if the edge does not parse, and a `path` dependency always does) and
-# nothing else in the build notices, so the rule lives here and
-# `scripts/check-deny-coverage.sh` enforces it against the member manifests.
+# nothing else notices, so the rule lives here and the coverage check enforces it
+# against the member manifests.
 #
-# Every package the root `Cargo.toml` lists as a member must be named in *every*
-# layer below: a member that appears nowhere is a hole in the rule (no edge into
-# it is checked), and a layer that lists only a few members is the same
-# hole for the rest - the reversed edge into a layer that forgot to name it goes
-# unnoticed. So each layer declares a decision for every member except itself.
-# The rule is enforced, not documented: `scripts/check-deny-coverage.sh` (run by
-# `scripts/check-all.sh`, and by `xtask check`) fails when a member is missing
-# from a layer, when a name here is not a member, or when a layer names itself,
-# and `scripts/new-project.sh` writes the new package name into every layer list
-# below when it adds the member.
-crates = [
+# Every package the root `Cargo.toml` lists as a member must be named in *every* layer
+# below: a member that appears nowhere is a hole in the rule (no edge into it is checked),
+# and a layer that lists only a few of the members it cannot see is the same hole for the
+# rest - the reversed edge into a layer that forgot to name it goes unnoticed. So each
+# layer declares a decision for every member except itself, and never names itself; the
+# coverage check fails on a missing entry, a name that is not a member, or a layer that
+# names itself.
+layers = [
   { name = "foundry-domain", deny = [
       { name = "__project__" },
       { name = "arche" },
