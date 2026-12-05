@@ -1856,17 +1856,46 @@ fn autonomous_treats_an_abandoned_child_as_a_failed_stage() {
 }
 
 #[test]
+fn autonomous_abandoned_iteration_fails_the_stage_instead_of_starting_another_round() {
+    // `development` ended its chain with `else if <failure results> {} else { next = true }`,
+    // and `abandoned` - the result `abandon` writes on a completed child - was not in that
+    // list, so giving up on a round was read as "nothing more to do": `next` re-entered
+    // `development` and created another `Iteration` child, once per abandon. The stage now
+    // fails on every completed result it does not recognise as success, like the others.
+    let workflow = builtin("autonomous_software_development");
+    let root = task(
+        "autonomous_software_development",
+        TaskState::InProgress,
+        Some("development"),
+    );
+    let (_, mutation) = child_changed(
+        &workflow,
+        aggregate(root, vec![], vec![], vec![]),
+        Uuid::now_v7(),
+        "iteration",
+        "abandoned",
+    );
+    assert_eq!(mutation.task.stage.as_deref(), Some("development"));
+    assert_eq!(mutation.task.state, TaskState::Completed);
+    assert_eq!(mutation.task.result.as_deref(), Some("failed"));
+    assert!(
+        mutation.children.is_empty(),
+        "an abandoned round must not start another iteration"
+    );
+}
+
+#[test]
 fn autonomous_child_success_advances_to_the_next_stage() {
-    // The stage handlers for everything but `development` ended the success branch with an
-    // extra `if <failure results> {} else { outcome = 'failed' }`, so a child that completed
-    // with `completed`/`approved`/`released` was rewritten to `outcome = 'failed'` right after
+    // Every stage handler but `development` ended the success branch with an extra
+    // `if <failure results> {} else { outcome = 'failed' }`, so a child that completed with
+    // `completed`/`approved`/`released` was rewritten to `outcome = 'failed'` right after
     // `outcome = 'approved'` and the lifecycle stopped in its first stage. The success branch
-    // is the one that has to win, and only a result it does not recognise (an `abandoned`
-    // one, say) may fall through to `failed`. `development` already ended its chain with
-    // `else if … else { next = true }`. The table holds the stages whose child succeeds with
-    // `completed`/`approved`; `release` is not in it because its child (`release`) succeeds with
-    // `released` and has its own test below, and `running` is the last stage, so it has no
-    // successor (`next_stage` would panic on it).
+    // is the one that has to win, and only a result the stage does not recognise (an
+    // `abandoned` one, say) may fall through to `failed`. `development` had no such rewrite;
+    // the abandoned-iteration test above covers it. The table holds the stages whose child
+    // succeeds with `completed`/`approved`; `release` is not in it because its child
+    // (`release`) succeeds with `released` and has its own test below, and `running` is the
+    // last stage, so it has no successor (`next_stage` would panic on it).
     for (stage, child_workflow) in [
         ("goal", "goal_clarification"),
         ("requirements_analysis", "requirements_analysis"),
@@ -4371,6 +4400,105 @@ fn daily_check_reports_a_failed_audit_through_synthesis() {
         synthesized.task.result.as_ref().map(TaskResult::as_str),
         Some("failed")
     );
+}
+
+#[test]
+fn a_failed_audit_is_left_for_the_maintainer_after_the_round() {
+    // The `audits` exit lets a failed audit reach `synthesis` with the child still `Failed`
+    // (`complete` exempts exactly that child because the result ends in failure), and nothing
+    // in the definition disposes of it. `Failed` is not terminal, so the child stays in the
+    // task list after the round is `Completed`; a later retry of it produces a
+    // `child.state_changed` that the runtime drops on a completed task, and the trigger does
+    // not look at the child either. This pins the documented contract: the maintainer has to
+    // `abandon` the failed audit after the round.
+    for (workflow_id, failed_workflow) in [
+        ("daily_check", "requirements_audit"),
+        ("feedback_cycle", "requirements_audit"),
+    ] {
+        let workflow = builtin(workflow_id);
+        let synthesizer = Uuid::now_v7();
+        let failed_id = Uuid::now_v7();
+        let parent = with_vars(
+            &workflow,
+            task(workflow_id, TaskState::InProgress, Some("audits")),
+        );
+        let task_id = parent.id;
+        let state = aggregate(
+            parent,
+            vec![actor(task_id, "synthesizer", synthesizer, false)],
+            vec![],
+            vec![ChildState {
+                task_id: failed_id,
+                workflow: WorkflowId::new(failed_workflow),
+                state: TaskState::Failed,
+                result: None,
+            }],
+        );
+        let mutation = apply(
+            &workflow,
+            state.clone(),
+            TaskEvent::ChildStateChanged {
+                child_id: failed_id,
+                child_workflow: WorkflowId::new(failed_workflow),
+                child_state: TaskState::Failed,
+                result: None,
+            },
+            now(),
+        )
+        .unwrap();
+        assert_eq!(
+            mutation.task.stage.as_deref(),
+            Some("synthesis"),
+            "{workflow_id}"
+        );
+
+        let in_synthesis = absorb(state, mutation);
+        let ended = operation(
+            &workflow,
+            in_synthesis.clone(),
+            "synthesis:synthesized",
+            synthesizer,
+        );
+        assert_eq!(ended.task.state, TaskState::Completed, "{workflow_id}");
+        assert_eq!(
+            ended.task.result.as_deref(),
+            Some("failed"),
+            "{workflow_id}"
+        );
+
+        // The child that failed the round is still there, still `Failed`, and still the
+        // maintainer's to abandon.
+        let finished = absorb(in_synthesis, ended);
+        let child = finished
+            .children
+            .iter()
+            .find(|child| child.task_id == failed_id)
+            .expect("the failed audit child is not dropped by the round");
+        assert_eq!(child.state, TaskState::Failed, "{workflow_id}");
+        assert_eq!(child.result, None, "{workflow_id}");
+
+        // Retrying it now reports a state change nobody reads: the round is finished.
+        let ignored = apply(
+            &workflow,
+            finished,
+            TaskEvent::ChildStateChanged {
+                child_id: failed_id,
+                child_workflow: WorkflowId::new(failed_workflow),
+                child_state: TaskState::Completed,
+                result: Some(TaskResult::new("completed")),
+            },
+            now(),
+        )
+        .unwrap();
+        assert_eq!(ignored.task.state, TaskState::Completed, "{workflow_id}");
+        assert_eq!(
+            ignored.task.result.as_deref(),
+            Some("failed"),
+            "{workflow_id}"
+        );
+        assert!(ignored.children.is_empty(), "{workflow_id}");
+        assert!(ignored.events.is_empty(), "{workflow_id}");
+    }
 }
 
 #[test]
