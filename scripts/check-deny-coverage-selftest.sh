@@ -32,8 +32,9 @@ trap 'rm -rf "$tmp"' EXIT
 
 # The fixture is a chain, one manifest shape per link: `inherit` -> `ws` -> `ren` -> `tab` ->
 # `plain` -> `target` -> `triple` -> `table` -> `builddep` -> `build` -> `spread` ->
-# `spreadtail`. A link the parser loses breaks the chain (the members after it stop being
-# reachable), so the covered case and that link's own case fail. The first link is a rename the
+# `spreadtail` -> `override` -> `shadowed` -> `tblreal` -> `inlinetail`. A link the parser loses
+# breaks the chain (the members after it stop being reachable), so the covered case and that
+# link's own case fail. The first link is a rename the
 # root applies in `[workspace.dependencies]`, which the member's own manifest cannot show:
 # `inherit` writes `inherited.workspace = true` and the edge goes to `ws`. The chain says that a
 # shape broke, not which one, and only a `deny` case reaches the `denies` branch: the covered case
@@ -43,6 +44,7 @@ trap 'rm -rf "$tmp"' EXIT
 fixture() {
   local dir="$1"
   mkdir -p "$dir"/{inherit,ws,ren,tab,plain,target,triple,table,builddep,build,spread,spreadtail}
+  mkdir -p "$dir"/{override,shadowed,tblreal,inlinetail}
   # The shapes are the point, not these tables: the members inherit `version` and their shared
   # dependencies, so the way those tables are written is one Cargo accepts. The fixture as a
   # whole is not a workspace Cargo loads - the members have no targets (no `src/lib.rs`, no
@@ -64,6 +66,10 @@ members = [
     "build",
     "spread",
     "spreadtail",
+    "override",
+    "shadowed",
+    "tblreal",
+    "inlinetail",
 ]
 
 [workspace.package]
@@ -87,6 +93,16 @@ rootmulti = {
     package = "spreadtail",
     path = "spreadtail",
 }
+# A rename under a name a member also declares itself: `override` writes `shadowed` with its own
+# `path`, so its edge goes to the member `shadowed` and this `package = "outsider"` is not it -
+# `outsider` is not a member, so applying this rename to that line would drop the edge.
+shadowed = { package = "outsider", path = "outsider" }
+# A rename reached through a table-form dependency: `shadowed` writes `[dependencies.tbl_alias]`
+# with `workspace = true`, so the edge goes to `tblreal`.
+tbl_alias = { package = "tblreal", path = "tblreal" }
+# The same inheritance written inside an inline table: `tblreal` writes
+# `inline_alias = { workspace = true }`, the edge goes to `inlinetail`.
+inline_alias = { package = "inlinetail", path = "inlinetail" }
 EOF
   # A rename the root applies: the member's manifest only names the alias it inherits.
   cat >"$dir/inherit/Cargo.toml" <<'EOF'
@@ -196,6 +212,43 @@ EOF
 [package]
 name = "spreadtail"
 version.workspace = true
+
+[dependencies]
+override = { path = "../override" }
+EOF
+  # The dependency as a table, under a key the root also uses for a rename, but with the member's
+  # own `path`: the edge goes to `shadowed`, and the root's `package = "outsider"` for that key
+  # does not apply (the member did not inherit it).
+  cat >"$dir/override/Cargo.toml" <<'EOF'
+[package]
+name = "override"
+version.workspace = true
+
+[dependencies.shadowed]
+path = "../shadowed"
+EOF
+  # A rename inherited through a table-form dependency rather than a `name.workspace = true` line.
+  cat >"$dir/shadowed/Cargo.toml" <<'EOF'
+[package]
+name = "shadowed"
+version.workspace = true
+
+[dependencies.tbl_alias]
+workspace = true
+EOF
+  cat >"$dir/tblreal/Cargo.toml" <<'EOF'
+[package]
+name = "tblreal"
+version.workspace = true
+
+# The inheritance written inside an inline table rather than as `name.workspace = true`.
+[dependencies]
+inline_alias = { workspace = true }
+EOF
+  cat >"$dir/inlinetail/Cargo.toml" <<'EOF'
+[package]
+name = "inlinetail"
+version.workspace = true
 EOF
 }
 
@@ -203,7 +256,8 @@ EOF
 # nothing before it, so each layer denies exactly the members earlier in the chain; the check
 # has to reproduce that closure from the manifests. Each value is a space-separated list of
 # member names (trailing space included), which is why it is left unquoted where it is written.
-order=(inherit ws ren tab plain target triple table builddep build spread spreadtail)
+order=(inherit ws ren tab plain target triple table builddep build spread spreadtail
+       override shadowed tblreal inlinetail)
 declare -A deny_of=()
 reset_deny() {
   local i j
@@ -328,6 +382,12 @@ run_case deny build-denies-spread build spread 1 \
   "layer build denies spread, which it depends on" || status=1
 run_case deny spread-denies-spreadtail spread spreadtail 1 \
   "layer spread denies spreadtail, which it depends on" || status=1
+run_case deny override-denies-shadowed override shadowed 1 \
+  "layer override denies shadowed, which it depends on" || status=1
+run_case deny shadowed-denies-tblreal shadowed tblreal 1 \
+  "layer shadowed denies tblreal, which it depends on" || status=1
+run_case deny tblreal-denies-inlinetail tblreal inlinetail 1 \
+  "layer tblreal denies inlinetail, which it depends on" || status=1
 run_case omit build-omits-ws build ws 1 \
   "layer build has no entry for workspace member ws" || status=1
 

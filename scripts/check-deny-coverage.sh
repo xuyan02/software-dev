@@ -118,7 +118,9 @@ is_member() {
 # A `name.workspace = true` line inherits the root's `[workspace.dependencies]` entry, and a
 # rename written there is invisible in the member's own manifest: the member names the alias,
 # the edge goes to the package. So the root's renames are read once (`workspace_renames`) and
-# every name a member manifest yields goes through them (`declared_dep_names`).
+# applied to the names a member inherits (`declared_dep_names`). A dependency the member writes
+# itself (`path = ...`, a version, `package = ...`) names its own target: the root's alias of the
+# same spelling is a different dependency, and Cargo resolves the member's own line.
 #
 # So the header is split on `.` outside quotes (the target scopes are quoted keys that may
 # themselves contain dots), each segment is stripped of spaces and quotes, and a segment named
@@ -127,9 +129,10 @@ is_member() {
 # dependency. `package = "..."` names the real package behind a local alias.
 #
 # The awk variable `mode` selects what it prints: unset prints the dependency names a manifest
-# declares (`declared_dep_names`), `mode=renames` prints the `alias<TAB>package` pairs of the
-# root's `[workspace.dependencies]` (`workspace_renames`). Both outputs are read from the table
-# shapes above through the same code.
+# declares (`declared_dep_names`), with a `<TAB>1` after each name the member inherits from the
+# root; `mode=renames` prints the `alias<TAB>package` pairs of the root's
+# `[workspace.dependencies]` (`workspace_renames`). Both outputs are read from the table shapes
+# above through the same code.
 dep_reader_awk="$(cat <<'AWK'
     function trim(s) {
       gsub(/^[[:space:]]+/, "", s)
@@ -207,19 +210,28 @@ dep_reader_awk="$(cat <<'AWK'
         # package is the edge it declares through `workspace = true`.
         if (pending_workspace && pending != pending_alias) print pending_alias "\t" pending
       } else {
-        print pending
+        print_name(pending, pending_inherit)
       }
       pending = ""
+      pending_inherit = 0
     }
     # Prints one dependency read from a `key = ...` line of a dependency table, in the shape the
     # mode asks for: the name as declared (`declared_dep_names`), or the root's alias/package
     # pair when the line renames one (`workspace_renames`).
-    function emit_row(key, name) {
+    function emit_row(key, name, inherited) {
       if (mode == "renames") {
         if (in_workspace && name != key) print key "\t" name
         return
       }
-      print name
+      print_name(name, inherited)
+    }
+    # Prints one dependency name for `declared_dep_names`, which also has to know whether the
+    # member inherits the name from the root (`name.workspace = true`): only an inherited name is
+    # the root's to rename, so it carries the flag as a second, tab-separated field. A name the
+    # member writes itself is printed alone.
+    function print_name(name, inherited) {
+      if (inherited) print name "\t1"
+      else print name
     }
     # The number of `{` / `[` a line opens minus the ones it closes, outside quotes. A value
     # that ends the line still open continues on the following lines.
@@ -242,17 +254,21 @@ dep_reader_awk="$(cat <<'AWK'
       return open
     }
     # A dependency whose inline table is still open (`alias = {`, the `}` on a later line) is
-    # held in `row_key`/`row_pkg` instead of printed at its first line: the continuation lines
-    # belong to it, and a `package = "..."` among them still names the edge. Read as rows of
-    # their own they would invent dependencies called `package`, `path`, `version`, ...
+    # held in `row_key`/`row_pkg`/`row_ws` instead of printed at its first line: the continuation
+    # lines belong to it, and a `package = "..."` or a `workspace = true` among them still says
+    # where the edge goes. Read as rows of their own they would invent dependencies called
+    # `package`, `path`, `version`, ...
     function flush_row() {
-      if (row_key != "") emit_row(row_key, (row_pkg != "" ? row_pkg : row_key))
+      if (row_key != "") emit_row(row_key, (row_pkg != "" ? row_pkg : row_key), row_ws)
       row_key = ""
       row_pkg = ""
       row_open = 0
+      row_ws = 0
     }
-    # The dependency name a `key = ...` / `key.workspace = ...` line declares, or "".
+    # The dependency name a `key = ...` / `key.workspace = ...` line declares, or "". The text
+    # after the key is left in `key_rest` for `inherits_workspace`.
     function deps_key(line,   s, c, quote, i, key, closed) {
+      key_rest = ""
       s = line
       sub(/^[[:space:]]+/, "", s)
       c = substr(s, 1, 1)
@@ -277,7 +293,17 @@ dep_reader_awk="$(cat <<'AWK'
         return ""
       }
       if (s !~ /^[[:space:]]*(\.|=)/) return ""
+      key_rest = s
       return key
+    }
+    # Whether the declaration leaves the target to the root: `name.workspace = true`, or
+    # `name = { workspace = true, ... }`. Any other line - a `path = ...`, a `package = ...`, a
+    # version - names the dependency itself, so the root's alias of the same spelling is not it.
+    function inherits_workspace(rest) {
+      if (rest ~ /^[[:space:]]*\.[[:space:]]*workspace[[:space:]]*=[[:space:]]*true/) return 1
+      if (rest ~ /=[[:space:]]*\{/ && \
+          rest ~ /[{,[:space:]]workspace[[:space:]]*=[[:space:]]*true/) return 1
+      return 0
     }
     # The value of a `package = "..."` rename on the line, or "". Only a `package` that
     # stands as a key renames a dependency: a dependency whose own name ends in `package`
@@ -323,6 +349,7 @@ dep_reader_awk="$(cat <<'AWK'
           pending = seg[i + 1]
           pending_alias = pending
           pending_workspace = in_workspace
+          pending_inherit = 0
         }
         break
       }
@@ -337,6 +364,7 @@ dep_reader_awk="$(cat <<'AWK'
           pkg = package_name(line)
           if (pkg != "") row_pkg = pkg
         }
+        if (!row_ws && line ~ /^[[:space:]]*workspace[[:space:]]*=[[:space:]]*true/) row_ws = 1
         row_open += bracket_delta(line)
         if (row_open <= 0) flush_row()
         next
@@ -347,16 +375,21 @@ dep_reader_awk="$(cat <<'AWK'
       pkg = (key == "package" ? "" : package_name(line))
       row_key = key
       row_pkg = pkg
+      row_ws = inherits_workspace(key_rest)
       row_open = bracket_delta(line)
       if (row_open > 0) next
-      emit_row(key, (pkg != "" ? pkg : key))
+      emit_row(key, (pkg != "" ? pkg : key), row_ws)
       row_key = ""
       row_pkg = ""
+      row_ws = 0
       next
     }
     pending != "" && /^[[:space:]]*package[[:space:]]*=/ {
       pkg = package_name(uncomment($0))
       if (pkg != "") pending = pkg
+    }
+    pending != "" && /^[[:space:]]*workspace[[:space:]]*=[[:space:]]*true/ {
+      pending_inherit = 1
     }
     END {
       flush_row()
@@ -365,23 +398,29 @@ dep_reader_awk="$(cat <<'AWK'
 AWK
 )"
 
-# The dependency names `manifest` declares, external ones included, with the rename the workspace
-# root applies already applied; `reachable` keeps the ones that are members. The root's map is
-# applied to every name, including one the member overrides with its own `path = ...` instead of
-# inheriting it: the resulting wrong name is not silent, the check reports it as `denies ..., which
-# it depends on`, so the cheaper rule is kept and this is the known trade-off.
+# The dependency names `manifest` declares, external ones included; `reachable` keeps the ones
+# that are members. The root's renames apply only to a name the member inherits with
+# `workspace = true` (the reader marks those): a member that writes the dependency itself - its
+# own `path = ...`, its own version - names its own target, and running the root's map over it
+# would replace a real member with the alias' package. That name is usually not a member, so the
+# edge would be dropped in `reachable` without a word.
 declared_dep_names() {
-  local manifest="$1" name
+  local manifest="$1" name inherited
   [[ -n "$manifest" ]] || return 0
-  while IFS= read -r name; do
+  while IFS=$'\t' read -r name inherited; do
     [[ -n "$name" ]] || continue
-    printf '%s\n' "${workspace_rename_of["$name"]:-$name}"
+    if [[ -n "$inherited" ]]; then
+      printf '%s\n' "${workspace_rename_of["$name"]:-$name}"
+    else
+      printf '%s\n' "$name"
+    fi
   done < <(awk -v sq="'" "$dep_reader_awk" "$manifest")
 }
 
 # Prints the renames the workspace root applies, as `alias<TAB>package` pairs, read from the same
 # `Cargo.toml` the members were listed in. The pairs fill `workspace_rename_of`; a member that
-# depends on such an alias depends on the package.
+# inherits such an alias (`name.workspace = true`) depends on the package, one that declares the
+# name itself does not (see `declared_dep_names`).
 workspace_renames() {
   local manifest="$1"
   [[ -n "$manifest" ]] || return 0
@@ -389,7 +428,7 @@ workspace_renames() {
 }
 
 # The `alias` -> `package` map, filled once from the root `[workspace.dependencies]` by
-# `workspace_renames`; a name that is not in the map passes through unchanged.
+# `workspace_renames`; an inherited name that is not in the map passes through unchanged.
 declare -A workspace_rename_of=()
 while IFS=$'\t' read -r alias pkg; do
   [[ -n "$alias" ]] && workspace_rename_of["$alias"]="$pkg"
