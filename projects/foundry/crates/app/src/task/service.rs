@@ -21,12 +21,16 @@ const VIEW_LIMIT: i64 = 50;
 /// A row of the task list needs its actors and the workflow version it pins. Both used to be
 /// asked per row inside [`TaskService::build_with_dependencies`], so a page of `limit` tasks cost
 /// `limit` actor queries (Postgres answers `limit 100` by default) plus one catalog lookup per
-/// row. The cache lives for a single call: the rows behind it are what that call just listed, so
-/// it cannot go stale.
+/// row. A batch entry (`spawn_children`) additionally needs one page of comments and operations
+/// per task it just created, which is why those two are cached here as well: the answers come
+/// from one `comments_many`/`operations_many` call for the whole batch. The cache lives for a
+/// single call: the rows behind it are what that call just read, so it cannot go stale.
 #[derive(Default)]
 struct ViewCache {
     actors: HashMap<Uuid, Vec<TaskActorRow>>,
     workflows: HashMap<(WorkflowId, u32), Option<Arc<dyn TaskWorkflow>>>,
+    comments: HashMap<Uuid, Vec<TaskCommentRow>>,
+    operations: HashMap<Uuid, Vec<TaskOperation>>,
 }
 
 /// The row every creation entry writes, once [`TaskService::resolve_new_task`] has resolved the
@@ -530,7 +534,7 @@ impl TaskService {
             prepared.push((spec, reference, input));
         }
 
-        let mut created: Vec<Uuid> = Vec::with_capacity(prepared.len());
+        let mut created: Vec<(Uuid, Vec<Uuid>)> = Vec::with_capacity(prepared.len());
         let mut previous: Option<Uuid> = None;
         for (index, (spec, reference, input)) in prepared.into_iter().enumerate() {
             let task = new_task_row(
@@ -552,7 +556,7 @@ impl TaskService {
                         "child task depends_on index {dependency_index} is not an earlier task"
                     ))
                 })?;
-                dependencies.push(*dependency);
+                dependencies.push(dependency.0);
             }
             dependencies.sort_unstable();
             dependencies.dedup();
@@ -567,7 +571,7 @@ impl TaskService {
                 tracing::info!(parent = %parent.id, child = %task.id, "child task spawned");
             }
             previous = Some(task.id);
-            created.push(task.id);
+            created.push((task.id, dependencies));
         }
         // The parent Task is the dispatcher command partition; append the
         // child-created events there so its workflow sees them.
@@ -575,11 +579,52 @@ impl TaskService {
         // `create_task_with_dependencies` answer `TaskViewer::member(actor_id)`, and the system
         // view (`can_see_all`) returned every other actor's `work` and unredacted operations to
         // whoever could spawn a child - which only requires being an active actor of the parent.
+        //
+        // The batch is assembled from four reads for the whole batch (the freshly written rows,
+        // their actors, one page of comments and one page of operations) instead of five reads
+        // per child. The rows are read again rather than taken from the loop above because
+        // `dispatcher.process` may already have moved a child to another state, and the caller
+        // must see the state it will act on.
+        let ids: Vec<Uuid> = created.iter().map(|(id, _)| *id).collect();
+        let rows = self.repository.get_many(&ids).await?;
+        let by_id: HashMap<Uuid, TaskDAO> = rows.into_iter().map(|row| (row.id, row)).collect();
+        let mut cache = ViewCache {
+            actors: self.repository.actors_many(&ids).await?,
+            comments: self.repository.comments_many(&ids, VIEW_LIMIT, 0).await?,
+            operations: self.repository.operations_many(&ids, VIEW_LIMIT, 0).await?,
+            ..ViewCache::default()
+        };
         let mut views = Vec::with_capacity(created.len());
-        for id in created {
+        for (id, dependency_ids) in &created {
+            let task = by_id
+                .get(id)
+                .cloned()
+                .ok_or_else(|| ServiceError::not_found("task", *id))?;
+            let mut dependencies: Vec<TaskDependencyRow> = dependency_ids
+                .iter()
+                .filter_map(|dependency| {
+                    by_id.get(dependency).map(|row| TaskDependencyRow {
+                        task_id: row.id,
+                        title: row.title.clone(),
+                        state: row.state,
+                        result: row.result.clone(),
+                    })
+                })
+                .collect();
+            dependencies.sort_by_key(|row| row.task_id);
+            let dependencies_ready = dependencies
+                .iter()
+                .all(|dependency| dependency.state.is_terminal());
             views.push(
-                self.get(project_id, id, TaskViewer::member(actor_id))
-                    .await?,
+                self.build_with_dependencies(
+                    task,
+                    dependencies,
+                    dependencies_ready,
+                    TaskViewer::member(actor_id),
+                    true,
+                    &mut cache,
+                )
+                .await?,
             );
         }
         // Each child was handed to `dispatcher.process` above; waking every ready task in every
@@ -846,20 +891,28 @@ impl TaskService {
         };
         let actors = visible_actors(actor_rows, viewer);
         let comments = if full {
-            self.repository
-                .comments(task.id, VIEW_LIMIT, 0)
-                .await?
-                .into_iter()
-                .map(comment_view)
-                .collect()
+            let rows = match cache.comments.get(&task.id) {
+                Some(rows) => rows.clone(),
+                None => {
+                    let rows = self.repository.comments(task.id, VIEW_LIMIT, 0).await?;
+                    cache.comments.insert(task.id, rows.clone());
+                    rows
+                }
+            };
+            rows.into_iter().map(comment_view).collect()
         } else {
             Vec::new()
         };
         let operations = if full {
-            self.repository
-                .operations(task.id, VIEW_LIMIT, 0)
-                .await?
-                .into_iter()
+            let rows = match cache.operations.get(&task.id) {
+                Some(rows) => rows.clone(),
+                None => {
+                    let rows = self.repository.operations(task.id, VIEW_LIMIT, 0).await?;
+                    cache.operations.insert(task.id, rows.clone());
+                    rows
+                }
+            };
+            rows.into_iter()
                 .map(|operation| redact_operation(operation, viewer))
                 .collect()
         } else {

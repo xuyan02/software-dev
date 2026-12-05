@@ -79,6 +79,39 @@ pub trait TaskRepository: Send + Sync {
         offset: i64,
     ) -> Result<Vec<TaskOperation>, RepoError>;
 
+    /// One page of every task's comments, grouped by task id.
+    ///
+    /// A batch entry (`spawn_children`) answers the caller with one view per task it just
+    /// created. Asking `comments` per new task made a batch of `n` cost `n` round trips for
+    /// pages that are empty or near-empty; the default implementation is that loop, and the
+    /// shipped adapters answer the whole batch in one query.
+    async fn comments_many(
+        &self,
+        ids: &[Uuid],
+        limit: i64,
+        offset: i64,
+    ) -> Result<std::collections::HashMap<Uuid, Vec<TaskCommentRow>>, RepoError> {
+        let mut grouped = std::collections::HashMap::with_capacity(ids.len());
+        for id in ids {
+            grouped.insert(*id, self.comments(*id, limit, offset).await?);
+        }
+        Ok(grouped)
+    }
+
+    /// One page of every task's operations, grouped by task id. See [`Self::comments_many`].
+    async fn operations_many(
+        &self,
+        ids: &[Uuid],
+        limit: i64,
+        offset: i64,
+    ) -> Result<std::collections::HashMap<Uuid, Vec<TaskOperation>>, RepoError> {
+        let mut grouped = std::collections::HashMap::with_capacity(ids.len());
+        for id in ids {
+            grouped.insert(*id, self.operations(*id, limit, offset).await?);
+        }
+        Ok(grouped)
+    }
+
     async fn add_comment(&self, comment: &TaskCommentDAO) -> Result<(), RepoError>;
 }
 

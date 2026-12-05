@@ -274,6 +274,78 @@ impl TaskRepository for InMemoryStore {
             .collect())
     }
 
+    async fn comments_many(
+        &self,
+        ids: &[Uuid],
+        limit: i64,
+        offset: i64,
+    ) -> Result<std::collections::HashMap<Uuid, Vec<TaskCommentRow>>, RepoError> {
+        // One read lock for the batch: `comments` per task took the same two locks once per
+        // row, which is what a batch entry was paying for pages that are usually empty.
+        let state = self.tasks.read().expect("lock poisoned");
+        let accounts = self.accounts.read().expect("lock poisoned");
+        let mut grouped = std::collections::HashMap::with_capacity(ids.len());
+        for task_id in ids {
+            let comments: &[TaskCommentDAO] = state
+                .comments
+                .get(task_id)
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            let skip = as_count(offset);
+            let take = as_count(limit);
+            let end = comments.len().saturating_sub(skip);
+            let start = end.saturating_sub(take);
+            grouped.insert(
+                *task_id,
+                comments[start..end]
+                    .iter()
+                    .map(|comment| TaskCommentRow {
+                        id: comment.id,
+                        author_account_id: comment.author_account_id,
+                        author_display_name: accounts
+                            .get(&comment.author_account_id)
+                            .map(|account| account.display_name.clone())
+                            .unwrap_or_default(),
+                        author_kind: accounts
+                            .get(&comment.author_account_id)
+                            .map(|account| account.kind)
+                            .unwrap_or_default(),
+                        body: comment.body.clone(),
+                        created_at: comment.created_at,
+                    })
+                    .collect(),
+            );
+        }
+        Ok(grouped)
+    }
+
+    async fn operations_many(
+        &self,
+        ids: &[Uuid],
+        limit: i64,
+        offset: i64,
+    ) -> Result<std::collections::HashMap<Uuid, Vec<TaskOperation>>, RepoError> {
+        let state = self.tasks.read().expect("lock poisoned");
+        let mut grouped = std::collections::HashMap::with_capacity(ids.len());
+        for task_id in ids {
+            grouped.insert(
+                *task_id,
+                state
+                    .page_of_events(*task_id, as_count(limit), as_count(offset))
+                    .into_iter()
+                    .map(|event| TaskOperation {
+                        id: event.id,
+                        kind: event.kind,
+                        actor: event.actor.clone(),
+                        occurred_at: event.occurred_at,
+                        payload: event.payload.clone(),
+                    })
+                    .collect(),
+            );
+        }
+        Ok(grouped)
+    }
+
     async fn add_comment(&self, comment: &TaskCommentDAO) -> Result<(), RepoError> {
         let mut state = self.tasks.write().expect("lock poisoned");
         // The comment points at a task, and `task_comments.task_id references tasks (id) on

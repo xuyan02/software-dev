@@ -395,6 +395,91 @@ impl TaskRepository for PostgresStore {
             .collect()
     }
 
+    async fn comments_many(
+        &self,
+        ids: &[Uuid],
+        limit: i64,
+        offset: i64,
+    ) -> Result<std::collections::HashMap<Uuid, Vec<TaskCommentRow>>, RepoError> {
+        let mut grouped: std::collections::HashMap<Uuid, Vec<TaskCommentRow>> =
+            ids.iter().map(|id| (*id, Vec::new())).collect();
+        if ids.is_empty() || limit <= 0 {
+            return Ok(grouped);
+        }
+        // One query for the batch, with the same window `comments` takes per task: the page is
+        // the `limit` comments ending `offset` rows before a task's newest one.
+        let rows: Vec<(Uuid, Uuid, Uuid, String, String, String, OffsetDateTime)> = sqlx::query_as(
+            "select c.id, c.task_id, c.author_account_id, acc.display_name, acc.kind, \
+                        c.body, c.created_at \
+                 from ( \
+                     select *, row_number() over ( \
+                         partition by task_id order by created_at desc, id desc \
+                     ) as rn \
+                     from task_comments where task_id = any($1) \
+                 ) c join accounts acc on acc.id = c.author_account_id \
+                 where c.rn > $3 and c.rn <= $3 + $2 \
+                 order by c.task_id, c.created_at, c.id",
+        )
+        .bind(ids)
+        .bind(limit)
+        .bind(offset)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(backend)?;
+        for (id, task_id, author_account_id, author_display_name, kind, body, created_at) in rows {
+            grouped.entry(task_id).or_default().push(TaskCommentRow {
+                id,
+                author_account_id,
+                author_display_name,
+                author_kind: parse_enum(&kind)?,
+                body,
+                created_at,
+            });
+        }
+        Ok(grouped)
+    }
+
+    async fn operations_many(
+        &self,
+        ids: &[Uuid],
+        limit: i64,
+        offset: i64,
+    ) -> Result<std::collections::HashMap<Uuid, Vec<TaskOperation>>, RepoError> {
+        let mut grouped: std::collections::HashMap<Uuid, Vec<TaskOperation>> =
+            ids.iter().map(|id| (*id, Vec::new())).collect();
+        if ids.is_empty() || limit <= 0 {
+            return Ok(grouped);
+        }
+        let rows: Vec<(Uuid, Uuid, String, Value, Value, OffsetDateTime)> = sqlx::query_as(
+            "select id, aggregate_id, kind, actor, payload, occurred_at from ( \
+                 select id, aggregate_id, kind, actor, payload, occurred_at, \
+                        row_number() over ( \
+                            partition by aggregate_id order by seq desc \
+                        ) as rn \
+                 from events where aggregate_id = any($1) \
+             ) e \
+             where e.rn > $3 and e.rn <= $3 + $2 \
+             order by e.aggregate_id, e.rn",
+        )
+        .bind(ids)
+        .bind(limit)
+        .bind(offset)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(backend)?;
+        for (id, task_id, kind, actor, payload, occurred_at) in rows {
+            grouped.entry(task_id).or_default().push(TaskOperation {
+                id,
+                kind: parse_enum(&kind)?,
+                actor: serde_json::from_value(actor)
+                    .map_err(|error| RepoError::Backend(error.to_string()))?,
+                occurred_at,
+                payload,
+            });
+        }
+        Ok(grouped)
+    }
+
     async fn add_comment(&self, comment: &TaskCommentDAO) -> Result<(), RepoError> {
         sqlx::query(
             "insert into task_comments (id, task_id, author_account_id, body, created_at) \
