@@ -8,13 +8,13 @@ use crate::platform_agents;
 use crate::supervisor::AgentSupervisor;
 use foundry_adapter_postgres::PostgresStore;
 use foundry_app::{
-    AccountRepository, AgentAdminUseCases, ServiceError, TaskRepository, hash_password,
-    new_session_token,
+    AccountRepository, AgentAdminUseCases, ServiceError, TaskRepository, WorkflowCatalog,
+    hash_password, new_session_token,
 };
 use foundry_domain::{
     Account, AccountKind, AccountRole, AccountStatus, Actor, AgentDefinition, AgentOverview,
     AgentTemplateView, AssignAgentToTask, CreateAgentDefinition, CreateAgentFromTemplate,
-    ReadyTaskView, RoleKind,
+    ReadyTaskView, RoleKind, WorkflowVersionRef,
 };
 use std::sync::Arc;
 use uuid::Uuid;
@@ -32,6 +32,7 @@ fn agent_handle_suffix() -> String {
 pub struct PostgresAgentAdmin {
     store: Arc<PostgresStore>,
     supervisor: Arc<AgentSupervisor>,
+    workflows: Arc<dyn WorkflowCatalog>,
     model_base_url: String,
     model_name: String,
 }
@@ -40,12 +41,14 @@ impl PostgresAgentAdmin {
     pub fn new(
         store: Arc<PostgresStore>,
         supervisor: Arc<AgentSupervisor>,
+        workflows: Arc<dyn WorkflowCatalog>,
         model_base_url: String,
         model_name: String,
     ) -> Self {
         Self {
             store,
             supervisor,
+            workflows,
             model_base_url,
             model_name,
         }
@@ -138,10 +141,24 @@ impl PostgresAgentAdmin {
                 task.workflow.as_str()
             )));
         }
-        match self
-            .store
-            .workflow_role_kind(workflow_id, role_name)
+        let definition = self
+            .workflows
+            .pinned(&WorkflowVersionRef {
+                workflow_id: task.workflow.clone(),
+                version: task.workflow_version,
+            })
             .await?
+            .ok_or_else(|| {
+                ServiceError::NotFoundNamed {
+                    kind: "workflow",
+                    id: format!("{}@{}", task.workflow, task.workflow_version),
+                }
+            })?;
+        match definition
+            .roles()
+            .iter()
+            .find(|spec| spec.name == role_name)
+            .map(|spec| spec.kind)
         {
             Some(RoleKind::Agent) => {}
             Some(RoleKind::Human) => {
@@ -261,20 +278,6 @@ impl AgentAdminUseCases for PostgresAgentAdmin {
             self.require_project_scope(&account, project_id).await?;
         }
         Ok(self.store.list_ready_tasks(project_id).await?)
-    }
-
-    async fn ensure_project_dispatcher(&self, project_id: Uuid) {
-        if let Err(error) = platform_agents::ensure_project_dispatcher(
-            self.store.as_ref(),
-            &self.supervisor,
-            project_id,
-            &self.model_base_url,
-            &self.model_name,
-        )
-        .await
-        {
-            tracing::warn!(project_id = %project_id, %error, "cannot provision project Task Dispatcher");
-        }
     }
 
     async fn templates(

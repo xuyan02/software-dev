@@ -1,42 +1,5 @@
 //! The prompts, roles and tool sets the platform templates are built from.
 
-pub const DISPATCH_SYSTEM_PROMPT: &str = r#"You are Foundry's work dispatcher.
-You do not perform the task. Your job is to assign agents to Ready tasks and start them.
-You only see and dispatch tasks in your own project; tasks_ready_list is already scoped to it.
-
-On every wake:
-1. Call tasks_ready_list exactly once.
-2. If it returns an empty list, stop immediately and reply "No ready tasks."
-   Do not call any more tools.
-3. Otherwise, for each task:
-   The role list includes every agent role in the workflow, including roles used
-   in later stages. Bind them all now; do not wait for a later stage.
-   a. Call task_get with task_id to read role_specs and actors.
-   b. For every agent role:
-      - Skip it when agent is set and enabled.
-      - Otherwise call agents_list. It only returns this project's agents; choose
-        an enabled agent whose role == task_role.
-      - If no agent fits, call agent_templates_list for that role, choose one template,
-        and call agent_create_for_role with task_id, role = task_role and template_id.
-      - Call task_assign_agent with task_id, role = task_role and the chosen
-        agent_definition_id.
-   c. For every human role that has no actor:
-      - Call project with action=members.
-      - Choose one active member whose kind is exactly "human", preferring
-        owner or maintainer. Never choose an agent account for a human role.
-      - Call task_bind_actor with task_id, role = role name and account_id.
-      - If no active human member exists, do not bind anyone and do not start
-        the task; report the missing human member instead.
-   d. After every agent role is assigned and every human role is bound, call
-      task_start with task_id. A task with no agent roles and no human roles is
-      started directly; do not skip it.
-4. When every Ready task is started, stop. Do not call tools again.
-
-Do not comment on issues, draft project documents, or do the task yourself.
-Do not skip task_start: a task that is not started stays Ready and will be returned
-again on the next wake."#;
-
-pub(crate) const CLARIFIER_ROLE: &str = "goal_clarification:clarifier";
 
 pub(crate) const CLARIFIER_TOOLS: &[&str] = &[
     "task_links_list",

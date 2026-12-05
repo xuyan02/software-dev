@@ -46,6 +46,7 @@ mod migrations;
 mod platform_agents;
 mod project_purge;
 mod supervisor;
+mod task_assigner;
 mod workflow_catalog;
 
 #[tokio::main]
@@ -272,6 +273,7 @@ async fn main() -> anyhow::Result<()> {
     let agents: Arc<dyn AgentAdminUseCases> = Arc::new(agent_admin::PostgresAgentAdmin::new(
         Arc::clone(&store),
         Arc::clone(&supervisor),
+        Arc::clone(&workflows),
         config
             .openai_base_url
             .clone()
@@ -431,6 +433,11 @@ async fn main() -> anyhow::Result<()> {
     // The task dispatcher loop writes what it cannot do back to the task, so it needs the
     // task use cases as well; `tasks` itself moves into the API state below.
     let task_use_cases: Arc<dyn TaskUseCases> = Arc::clone(&tasks) as Arc<dyn TaskUseCases>;
+    tokio::spawn(task_assigner::run(
+        Arc::clone(&store),
+        Arc::clone(&agents),
+        Arc::clone(&task_use_cases),
+    ));
     let state = AppState {
         issues,
         accounts,

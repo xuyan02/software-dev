@@ -27,9 +27,6 @@ pub trait AgentAdminUseCases: Send + Sync {
     /// An agent may read its own definition without the human administrator
     /// role the management surface requires.
     async fn definition(&self, actor: Actor, id: Uuid) -> Result<AgentDefinition, ServiceError>;
-    /// Ensure the project has a running Task Dispatcher. Called when a project is
-    /// created; startup provisioning uses the same path.
-    async fn ensure_project_dispatcher(&self, project_id: Uuid);
     async fn ready_tasks(
         &self,
         actor: Actor,

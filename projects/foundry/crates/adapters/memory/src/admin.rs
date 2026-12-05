@@ -49,8 +49,6 @@ impl AgentAdminUseCases for MemoryAgentAdmin {
         Ok(Vec::new())
     }
 
-    async fn ensure_project_dispatcher(&self, _project_id: Uuid) {}
-
     async fn templates(
         &self,
         _actor: Actor,

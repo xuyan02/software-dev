@@ -1,52 +1,14 @@
 //! Keeping the stored agent definitions in step with the template table.
 
 use super::*;
+use foundry_domain::CreateAgentDefinition;
 
-use self::provision::DISPATCHER_ROLE;
-
-/// Roles that run no LLM node: deterministic stages and the per-project Task Dispatcher.
+/// Roles that run no LLM node.
 ///
-/// They have to start when the operator has not configured a model key yet, otherwise a
-/// new project cannot reach assessment and open the human clarification Issue.
-///
-/// The list lives next to [`TEMPLATES`] because a role exists here only as a template -
-/// the dispatcher is the one role this binary creates itself (`ensure_project_dispatcher`).
-/// A name no template declares belongs to a capability that was removed: on start,
-/// `reconcile_platform_agent_definitions` disables such a definition, so it can never need
-/// a model. Keeping the list in the supervisor let it name eight roles that no template
-/// had declared any more, and nothing failed when a role was renamed.
-pub(crate) const ROLES_WITHOUT_MODEL: &[&str] = &[
-    DISPATCHER_ROLE,
-    "code_develop:merge_request_creator",
-    "code_develop:tester",
-    "code_develop:merger",
-    "code_develop:finalizer",
-    "integration_test:finalizer",
-    "code_summary_group:merger",
-    "design_consistency_maintenance:scanner",
-    "design_iteration:dispatcher",
-    "design_iteration:verifier",
-    "architecture_design_iteration:dispatcher",
-    "architecture_design_iteration:verifier",
-    "detailed_design_iteration:dispatcher",
-    "detailed_design_iteration:verifier",
-    "development_iteration:dispatcher",
-    "development_iteration:verifier",
-    "interaction_design_iteration:dispatcher",
-    "interaction_design_iteration:verifier",
-    "visual_design_iteration:dispatcher",
-    "visual_design_iteration:verifier",
-    "requirements_iteration:dispatcher",
-    "requirements_iteration:verifier",
-    "test_iteration:dispatcher",
-    "test_iteration:verifier",
-    "requirement_design:finalizer",
-    "requirement_design:merge_request_creator",
-    "release:release_manager",
-    "release:verifier",
-    "release:deployer",
-    "release:observer",
-];
+/// They have to start when the operator has not configured a model key yet,
+/// because their graphs are deterministic. Every other role comes from a
+/// template that has an LLM node.
+pub(crate) const ROLES_WITHOUT_MODEL: &[&str] = &["development_iteration:inspector"];
 
 pub fn role_needs_model(role: &str) -> bool {
     !ROLES_WITHOUT_MODEL.contains(&role)
@@ -66,13 +28,6 @@ pub(crate) async fn reconcile_platform_agent_definitions(
         }
     };
     for definition in definitions {
-        // The per-project Task Dispatcher is created by this binary (`dispatcher_command`)
-        // and has no template on purpose. Reading "no template" as "the capability is
-        // gone" disabled every project's dispatcher on each start - and `start` refuses a
-        // disabled definition - so no task was ever assigned or started again.
-        if definition.role == DISPATCHER_ROLE {
-            continue;
-        }
         let Some(template) = templates().iter().find(|template| {
             definition.role == template.role
                 && (definition.name == template.name

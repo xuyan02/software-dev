@@ -1238,7 +1238,6 @@ pub async fn create_project_form(
     {
         Ok(project) => {
             ensure_default_triggers(&state, project.id).await;
-            state.agents.ensure_project_dispatcher(project.id).await;
             Redirect::to(&format!("/projects/{}", project.id)).into_response()
         }
         Err(error) => project_form_error(&state, &session, error).await,
@@ -2339,7 +2338,6 @@ pub async fn create_project(
         .create(session.actor(), body.into_command())
         .await?;
     ensure_default_triggers(&state, project.id).await;
-    state.agents.ensure_project_dispatcher(project.id).await;
     Ok((StatusCode::CREATED, Json(project)))
 }
 

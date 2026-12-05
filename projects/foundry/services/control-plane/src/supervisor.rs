@@ -954,9 +954,9 @@ mod tests {
     fn a_start_without_a_model_key_asks_the_role_catalog() {
         // The list itself and its membership checks live in `platform_agents`, next to the
         // templates that declare the roles; this only pins that `start` asks it.
-        assert!(!role_needs_model("dispatcher"));
-        assert!(!role_needs_model("code_develop:tester"));
-        assert!(role_needs_model("code_develop:developer"));
+        assert!(!role_needs_model("development_iteration:inspector"));
+        assert!(role_needs_model("code_develop:task_developer"));
+        assert!(role_needs_model("triage:classifier"));
     }
 
     #[tokio::test]
