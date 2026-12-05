@@ -7,6 +7,8 @@
 //! model, prompt, recorded tool list and session token from the supervisor and
 //! runs one worker per agent in this process.
 
+mod services;
+
 use async_trait::async_trait;
 use clap::Parser;
 use foundry_adapter_postgres::{
@@ -24,6 +26,9 @@ use foundry_agent_runtime::{
 use foundry_domain::{AgentDefinition, AgentdCommand, AgentdReply, CapsuleProfile};
 use graph_lang::llm::{OpenAiCompatibleConfig, OpenAiCompatibleModel, ProviderProfile};
 use linux_capsule::{Input as CapsuleInput, LinuxCapsule};
+use services::{
+    ServiceCapsules, ServiceLogsTool, ServiceStartTool, ServiceStatusTool, ServiceStopTool,
+};
 
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -381,7 +386,7 @@ fn start_worker(
                 token.clone(),
             )
             .await;
-            let (definition, model, shell) = match prepared {
+            let (definition, model, capsules) = match prepared {
                 Ok(prepared) => prepared,
                 Err(error) => {
                     tracing::warn!(agent_id = %agent_id, %error, "agent worker failed to start");
@@ -401,7 +406,7 @@ fn start_worker(
                 &definition,
                 &token,
                 model,
-                shell,
+                capsules,
             )
             .await;
 
@@ -425,11 +430,7 @@ async fn prepare_worker(
     agent_id: Uuid,
     project_id: Uuid,
     token: String,
-) -> anyhow::Result<(
-    AgentDefinition,
-    Arc<OpenAiCompatibleModel>,
-    Option<Arc<dyn Shell>>,
-)> {
+) -> anyhow::Result<(AgentDefinition, Arc<OpenAiCompatibleModel>, AgentCapsules)> {
     let client = FoundryClient::new(&config.foundry_url, &token, project_id.to_string());
     let definition = client
         .agent_definition(agent_id)
@@ -469,6 +470,15 @@ async fn prepare_worker(
     } else {
         None
     };
+    // The service capsules belong to the agent, not to one task: a service
+    // started in one round must still be readable and stoppable in the next.
+    let services = shell.as_ref().map(|_| {
+        ServiceCapsules::new(
+            agent_id.to_string(),
+            config.shell_image.clone(),
+            foundry_shared::default_agent_workspace_dir(&agent_id.to_string()),
+        )
+    });
 
     tracing::info!(
         agent = %definition.name,
@@ -478,7 +488,7 @@ async fn prepare_worker(
         "agent worker starting"
     );
 
-    Ok((definition, model, shell))
+    Ok((definition, model, AgentCapsules { shell, services }))
 }
 
 fn spawn_heartbeat(store: Arc<PostgresStore>, agents: Vec<Uuid>) -> tokio::task::JoinHandle<()> {
@@ -898,6 +908,18 @@ impl Shell for CapsuleShell {
     }
 }
 
+/// The capsule-backed capabilities of one agent worker.
+///
+/// `shell` is `Some` only when the role's graph declares the shell capsule; the
+/// service capsules and the `service_*` tools exist under the same condition and
+/// live as long as the worker (not one task), so a service started in one round
+/// can still be inspected or stopped in the next.
+#[derive(Clone)]
+struct AgentCapsules {
+    shell: Option<Arc<dyn Shell>>,
+    services: Option<Arc<ServiceCapsules>>,
+}
+
 /// Agent mode: no durable queue. On startup, reconnect and every transient
 /// task/Issue notification, inspect the tasks where this definition is an
 /// active actor and decide what to do.
@@ -907,7 +929,7 @@ async fn run_agent_watcher(
     definition: &AgentDefinition,
     token: &str,
     model: Arc<OpenAiCompatibleModel>,
-    shell: Option<Arc<dyn Shell>>,
+    capsules: AgentCapsules,
 ) -> anyhow::Result<()> {
     let mut handled: HashMap<Uuid, TaskFingerprint> = HashMap::new();
     loop {
@@ -926,7 +948,7 @@ async fn run_agent_watcher(
                 definition,
                 token,
                 Arc::clone(&model),
-                shell.clone(),
+                capsules.clone(),
                 &mut handled,
             )
             .await;
@@ -944,7 +966,7 @@ async fn run_agent_watcher(
                                 definition,
                                 token,
                                 Arc::clone(&model),
-                                shell.clone(),
+                                capsules.clone(),
                                 &mut handled
                             )
                             .await;
@@ -977,7 +999,7 @@ async fn scan_assigned_tasks(
     definition: &AgentDefinition,
     token: &str,
     model: Arc<OpenAiCompatibleModel>,
-    shell: Option<Arc<dyn Shell>>,
+    capsules: AgentCapsules,
     handled: &mut HashMap<Uuid, TaskFingerprint>,
 ) {
     let tasks = match store.assigned_active_tasks(definition.id).await {
@@ -1004,7 +1026,7 @@ async fn scan_assigned_tasks(
             definition,
             token,
             Arc::clone(&model),
-            shell.clone(),
+            capsules.clone(),
             &task,
         )
         .await
@@ -1063,7 +1085,7 @@ async fn execute_task(
     definition: &AgentDefinition,
     token: &str,
     model: Arc<OpenAiCompatibleModel>,
-    shell: Option<Arc<dyn Shell>>,
+    capsules: AgentCapsules,
     task: &AssignedTask,
 ) -> anyhow::Result<()> {
     tracing::info!(
@@ -1078,7 +1100,8 @@ async fn execute_task(
         token,
         task.project_id.to_string(),
     ));
-    let tools = build_tools(&client, shell.clone())?;
+    let shell = capsules.shell;
+    let tools = build_tools(&client, shell.clone(), capsules.services)?;
     let runtime = build_runtime(definition, model, tools)?;
 
     let mut credential_refresh: Option<GitCredentialRefresher> = None;
@@ -1548,21 +1571,29 @@ fn build_runtime(
 /// `workflows/agents.md` therefore state the rule as a role constraint
 /// ("triage does not create triggers"), not as a missing capability.
 ///
-/// There is no service, artifact, browser or desktop tool. agentd never wires
-/// one up (the `Service*Tool`s in `agentd::services` are not compiled and no
-/// `artifact_*`, `browser` or `desktop_*` implementation exists), so
-/// `skills/test-execution.md` drives the final artifact through `shell` in the
-/// agent's own capsule and reads screenshots with `read_image` instead of
-/// promising tools the model cannot call. The registry test below fails on any
-/// tool-shaped name the shipped instructions use that this function does not
-/// register, so that promise cannot drift again.
+/// The four `service_*` tools (`services.rs`) run a server component in its own
+/// capsule on the shared Podman network, so a web/desktop/API client can reach
+/// it by container name. They hold a `ServiceCapsules`, which needs the agent's
+/// workspace and the configured shell image, so they are registered under the
+/// same condition as `shell` and `read_image`.
+///
+/// There is no artifact, browser or desktop tool: no `artifact_*`, `browser` or
+/// `desktop_*` implementation exists, so `skills/test-execution.md` runs the
+/// client inside the agent's own capsule through `shell` and reads screenshots
+/// with `read_image` instead of promising tools the model cannot call. The
+/// registry test below fails on any tool-shaped name the shipped instructions
+/// use that this function does not register, so that promise cannot drift
+/// again.
 ///
 /// Registration errors are returned rather than dropped: `ToolRegistry::register`
-/// rejects a duplicate name, and a silently dropped tool would be absent from
-/// the model's tool list while still showing up in `names()`.
+/// rejects a duplicate name, and the previous `let _ = register(...)` swallowed
+/// that error, so the second implementation disappeared from the registry with
+/// no signal at all. The registry test pins the resulting behaviour: a rejected
+/// duplicate leaves only the first tool.
 fn build_tools(
     client: &Arc<FoundryClient>,
     shell: Option<Arc<dyn Shell>>,
+    services: Option<Arc<ServiceCapsules>>,
 ) -> anyhow::Result<ToolRegistry> {
     let mut registrations: Vec<Arc<dyn Tool>> = vec![
         Arc::new(ProjectTool::new(Arc::clone(client))),
@@ -1594,14 +1625,21 @@ fn build_tools(
         registrations.push(Arc::new(ShellTool::new(Arc::clone(&shell))));
         registrations.push(Arc::new(ReadImageTool::new(shell)));
     }
+    if let Some(services) = services {
+        registrations.push(Arc::new(ServiceStartTool::new(Arc::clone(&services))));
+        registrations.push(Arc::new(ServiceStatusTool::new(Arc::clone(&services))));
+        registrations.push(Arc::new(ServiceLogsTool::new(Arc::clone(&services))));
+        registrations.push(Arc::new(ServiceStopTool::new(services)));
+    }
     register_all(registrations)
 }
 
 /// Fills a registry from a registration list, failing on the first duplicate.
 ///
-/// `build_tools` returns the error instead of logging it: a dropped tool is absent
-/// from the model's tool list while `ToolRegistry::names()` still lists the name,
-/// which is how "implemented but never registered" survived unnoticed.
+/// `build_tools` returns the error instead of logging it. `ToolRegistry::register`
+/// checks for a duplicate and returns before writing anything, so the old
+/// `let _ = register(...)` kept only the first implementation and made the
+/// second vanish without a trace.
 fn register_all(registrations: Vec<Arc<dyn Tool>>) -> anyhow::Result<ToolRegistry> {
     let mut tools = ToolRegistry::new();
     for tool in registrations {
@@ -1798,13 +1836,25 @@ mod tests {
         names
     }
 
-    fn registered_names(shell: Option<Arc<dyn Shell>>) -> BTreeSet<String> {
+    /// A `ServiceCapsules` for registry tests: construction touches no capsule
+    /// (only `service_start` does), so the tools can be registered without podman.
+    fn test_services() -> Arc<ServiceCapsules> {
+        ServiceCapsules::new(
+            "agent-1".to_string(),
+            "registry/foundry-shell:1".to_string(),
+            PathBuf::from("/tmp/foundry-test-workspace"),
+        )
+    }
+
+    fn registered_names(shell: bool) -> BTreeSet<String> {
         let client = Arc::new(FoundryClient::new(
             "http://127.0.0.1:1",
             "test-token",
             "project-1",
         ));
-        build_tools(&client, shell)
+        let shell: Option<Arc<dyn Shell>> = shell.then(|| Arc::new(NoShell) as Arc<dyn Shell>);
+        let services = shell.as_ref().map(|_| test_services());
+        build_tools(&client, shell, services)
             .expect("build_tools registers a unique name for every tool")
             .names()
             .into_iter()
@@ -1817,7 +1867,7 @@ mod tests {
     /// unregistered name fails here instead of at the model's first call.
     #[test]
     fn the_registry_covers_every_tool_name_the_instructions_use() {
-        let registered = registered_names(Some(Arc::new(NoShell)));
+        let registered = registered_names(true);
         let referenced = tool_names_in_instructions();
         assert!(
             !referenced.is_empty(),
@@ -1840,10 +1890,10 @@ mod tests {
         }
     }
 
-    /// `build_tools` returns a registration error instead of dropping it: a
-    /// duplicate name would leave the second implementation out of the model's
-    /// tool list while `names()` still listed the name, which is exactly the
-    /// "implemented but invisible" failure this change is about.
+    /// `build_tools` returns a registration error instead of dropping it. The
+    /// old `let _ = register(...)` swallowed the duplicate error, so only the
+    /// first implementation stayed in the registry and the second vanished with
+    /// no signal; the assertions below pin that a rejected tool is not listed.
     #[test]
     fn a_duplicate_tool_name_fails_instead_of_overwriting_the_first_tool() {
         let client = Arc::new(FoundryClient::new(
@@ -1873,7 +1923,7 @@ mod tests {
     /// like coverage while the registry test never sees the name.
     #[test]
     fn the_scanner_exclusions_are_not_registered_tools() {
-        let registered = registered_names(Some(Arc::new(NoShell)));
+        let registered = registered_names(true);
         for name in NOT_TOOLS {
             assert!(
                 !registered.contains(*name),
@@ -1892,7 +1942,7 @@ mod tests {
             "test-token",
             "project-1",
         ));
-        let tools = build_tools(&client, Some(Arc::new(NoShell)))
+        let tools = build_tools(&client, Some(Arc::new(NoShell)), Some(test_services()))
             .expect("build_tools registers a unique name for every tool");
         let schema = tools
             .definition("merge_request")
@@ -1912,16 +1962,90 @@ mod tests {
         }
     }
 
-    /// The image and shell tools need a capsule, so an agent without one must not
-    /// see them; `read_image` used to be invisible to everyone, which is the
-    /// other half of the same bug.
+    /// The capsule-backed tools need a shell, so an agent without one must not
+    /// see them; `read_image` and the `service_*` tools used to be invisible to
+    /// everyone, which is the other half of the same bug.
     #[test]
     fn the_shell_backed_tools_follow_the_shell() {
-        let registered = registered_names(None);
-        assert!(!registered.contains("shell"));
-        assert!(!registered.contains("read_image"));
-        assert!(registered.contains("task_links_list"));
-        assert!(registered.contains("merge_request"));
+        let without = registered_names(false);
+        for name in [
+            "shell",
+            "read_image",
+            "service_start",
+            "service_status",
+            "service_logs",
+            "service_stop",
+        ] {
+            assert!(!without.contains(name), "{name} needs a shell capsule");
+        }
+        assert!(without.contains("task_links_list"));
+        assert!(without.contains("merge_request"));
+
+        let with = registered_names(true);
+        for name in [
+            "shell",
+            "read_image",
+            "service_start",
+            "service_status",
+            "service_logs",
+            "service_stop",
+        ] {
+            assert!(with.contains(name), "{name} must follow the shell capsule");
+        }
+    }
+
+    /// The registry test above runs `build_tools` with a fabricated shell; these
+    /// assertions check the real roles instead. Every graph under `agents/` is
+    /// one role, and whether it declares `capsule shell` is what decides if the
+    /// capsule-backed tools exist, so an instruction that needs `shell` and is
+    /// composed for a shell-less role fails here rather than at the model's
+    /// first call.
+    #[tokio::test]
+    async fn every_role_graph_gets_the_capsule_tools_only_when_it_declares_the_shell_capsule() {
+        let agents = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../agents");
+        let mut graphs = Vec::new();
+        graph_files(&agents, &mut graphs);
+        assert!(
+            graphs.len() >= 10,
+            "expected the shipped agent graphs under {}, found {graphs:?}",
+            agents.display()
+        );
+
+        for graph in graphs {
+            let capsules = foundry_agent_runtime::graph_runtime::graph_capsules(&graph)
+                .await
+                .unwrap_or_else(|error| panic!("read {}: {error}", graph.display()));
+            let has_shell = capsules.contains(&graph_lang::def::CapsuleKind::Shell);
+            let registered = registered_names(has_shell);
+            for name in [
+                "shell",
+                "read_image",
+                "service_start",
+                "service_status",
+                "service_logs",
+                "service_stop",
+            ] {
+                assert_eq!(
+                    registered.contains(name),
+                    has_shell,
+                    "{}: {name} registered but the graph declares capsule shell = {has_shell}",
+                    graph.display()
+                );
+            }
+        }
+    }
+
+    fn graph_files(dir: &Path, files: &mut Vec<PathBuf>) {
+        for entry in
+            std::fs::read_dir(dir).unwrap_or_else(|error| panic!("read {}: {error}", dir.display()))
+        {
+            let path = entry.expect("directory entry").path();
+            if path.is_dir() {
+                graph_files(&path, files);
+            } else if path.extension().and_then(|extension| extension.to_str()) == Some("graph") {
+                files.push(path);
+            }
+        }
     }
 
     /// The registry test is only as good as the scanner, so the scanner has its

@@ -305,8 +305,9 @@ mod tests {
         }
     }
 
-    /// A graph that calls `tool(name, { value = 9 })` and answers with the tool's
-    /// `value` field plus one, so a wrong value cannot pass as a right one.
+    /// A graph that calls `tool(name, { value = 9 })` and answers with the
+    /// `value` the tool returned. The fake tools below answer `value + 1` for
+    /// the 9 they receive, so a wrong argument cannot pass as a right one.
     async fn run_calling_graph(
         tool_name: &str,
         tools: Rc<gl::llm::ToolRegistry>,

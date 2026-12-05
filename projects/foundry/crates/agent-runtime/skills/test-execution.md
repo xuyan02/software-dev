@@ -41,21 +41,30 @@ git -C /home/project fetch --depth=1 origin <git_branch>
 git -C /home/project checkout --detach FETCH_HEAD
 ```
 
-运行时给本角色注册的工具里，与产物测试有关的只有 `shell` 与 `read_image`（角色图声明
-`capsule shell` 时才有）。本运行时**没有**服务、产物、浏览器、桌面工具：`service_*`、`artifact_*`、
-`browser`、`desktop_*` 这些名字都不在注册表里，调用只会得到 unknown tool，不要尝试。因此下面所有
-「启动服务端 / 运行产物 / 读日志 / 截图」都在同一个 `shell` 胶囊里完成，截图用 `read_image` 查看。
+与产物测试有关的工具是 `shell`、`read_image` 与四个服务胶囊工具（`service_start` /
+`service_status` / `service_logs` / `service_stop`）。这四个与 `shell`、`read_image` 一样，只在角色图
+声明 `capsule shell` 时注册；工具清单里没有它们，说明本角色没有胶囊，把最终产物验收记为阻塞并写明
+原因（不要改成读源码，也不要用 curl 输出冒充验收证据）。
+
+运行时**没有** `artifact_*`、`browser`、`desktop_*` 工具，调用只会得到 unknown tool。客户端
+（CLI 或桌面程序）在本角色胶囊里用 `shell` 后台启动；有服务端时，服务端必须运行在独立服务胶囊。
+
+### 服务胶囊
+
+- `service_start`：在独立胶囊启动服务端，返回 `handle`、容器 hostname/`url`、`log`；服务端必须监听
+  `0.0.0.0`，客户端通过返回的 url 访问。`image` 只能填 agentd 配置的镜像，其他名字会被拒绝。
+- `service_status` / `service_logs` / `service_stop`：检查进程与日志、停止并删除服务胶囊。
+- 不要把服务端塞进自己的胶囊；客户端胶囊与服务胶囊在同一个 Podman 网络上，用容器名即可访问。
 
 ### 启动与观察
 
-服务端与客户端都跑在本角色的胶囊里，用 `shell` 后台启动，PID 与日志落到 `/tmp`：
+客户端在本角色胶囊里用 `shell` 后台启动，PID 与日志落到 `/tmp`：
 
 ```bash
-# 服务端：绑定 0.0.0.0，日志与 PID 落到 /tmp
-nohup <启动命令> > /tmp/<名字>.log 2>&1 &
+nohup <客户端启动命令> > /tmp/<名字>.log 2>&1 &
 echo $! > /tmp/<名字>.pid
 for i in $(seq 1 60); do
-  curl -fsS http://127.0.0.1:<端口>/<健康检查路径> && break
+  curl -fsS <url>/<健康检查路径> && break
   sleep 2
 done
 tail -n 100 /tmp/<名字>.log
@@ -63,26 +72,28 @@ tail -n 100 /tmp/<名字>.log
 
 - 停止：`kill "$(cat /tmp/<名字>.pid)"`；确认退出：`kill -0 "$(cat /tmp/<名字>.pid)"`。
 - 日志：`tail -n 200 /tmp/<名字>.log`；启动失败时先看日志，再看退出码。
-- 长驻客户端（cli 或桌面程序）用同样的 `nohup ... &` 加 PID/日志文件方式管理。
+- 服务端日志用 `service_logs` 读取，进程状态用 `service_status` 确认。
 - 就绪以真实探测为准（`curl`、端口、进程），不要用 `sleep` 猜。
 
 ### 按产物类型操作
 
 - `cli`：`shell` 直接执行真实命令，记录命令、退出码和输出。
-- `api`：服务端后台启动后，用 `shell` 发真实 HTTP 请求（`curl`），记录请求、状态码和响应体。
-- `web`：服务端后台启动后，若测试计划给出了胶囊内 headless 浏览器的命令行（例如 playwright 脚本），
-  用 `shell` 运行它完成 goto/click/fill/press，并把截图写到 `/home/project/artifacts/screenshots/`，
-  再逐个用 `read_image` 查看。胶囊里没有可用浏览器时，把「无法进行可视验收」写成阻塞原因，
-  不要用 curl 输出冒充 UI 证据。
-- `desktop`：若胶囊提供桌面会话与截图命令（测试计划给出），用 `shell` 启动客户端并用该命令截图，
-  再用 `read_image` 查看；没有时同样记为阻塞。
+- `api`：`service_start` 启动服务端并拿到 `url`，再用 `shell` 发真实 HTTP 请求（`curl`），记录请求、
+  状态码和响应体。
+- `web`：`service_start` 启动后端，拿到 `url`；若测试计划给出了胶囊内 headless 浏览器的命令行
+  （例如 playwright 脚本），用 `shell` 运行它完成 goto/click/fill/press，并把截图写到
+  `/home/project/artifacts/screenshots/`，再逐个用 `read_image` 查看。胶囊里没有可用浏览器时，
+  把「无法进行可视验收」写成阻塞原因，不要用 curl 输出冒充 UI 证据。
+- `desktop`：`service_start` 启动后端；若胶囊提供桌面会话与截图命令（测试计划给出），用 `shell`
+  启动客户端并用该命令截图，再用 `read_image` 查看；没有时同样记为阻塞。
 
 ### 可用工具
 
-- `shell`：取代码、构建、启动/停止进程、发 HTTP/CLI 请求、检查文件与进程、写截图文件。
+- `shell`：取代码、构建、启动/停止客户端进程、发 HTTP/CLI 请求、检查文件与进程、写截图文件。
 - `read_image`：读取胶囊内的 PNG/JPEG 并作为图片返回，必须实际查看。
+- `service_*`：在独立服务胶囊启动、检查、读日志、停止服务端（见上）。
 - `task_*` / `issue_*` / `project` / `code` / `git_merge_request`：任务、Issue、项目与只读代码通道。
-- 没有服务/产物/浏览器/桌面工具，见本节开头。
+- 没有产物、浏览器、桌面工具。若连 `shell` 都没有，按本节开头记为阻塞。
 
 启动命令、端口、健康检查和用户操作场景来自测试计划/开发记录。测试智能体不猜框架，也不把 `scripts/e2e.sh` 当成测试替代；它直接操作真实产物。
 
@@ -92,22 +103,23 @@ tail -n 100 /tmp/<名字>.log
    `git -C /home/project rev-parse HEAD` 记录被验收的 commit。
 2. 读取测试计划中的启动命令、端口、健康检查和验收场景。
 3. 按项目清单构建最终产物（例如 `cargo build --release`、`npm run build` 或测试计划给出的命令）。
-4. 按产物类型启动（全部用 `shell`，见上面「启动与观察」）：
-   - CLI：在胶囊里后台运行产物（`nohup ... &`），记录 PID 与 `/tmp` 下的日志文件。
-   - API/Web/Desktop：先后台启动服务端（监听 0.0.0.0，日志落 `/tmp`），用 `curl` 探测健康检查；Web/Desktop 的客户端同样用 `shell` 启动。
-   - 用 `tail` 读日志、`kill -0` 检查进程，确认就绪且没有启动错误。
+4. 启动：
+   - 有服务端：用 `service_start` 在独立胶囊启动（监听 0.0.0.0），记下返回的 `url` 与 `log`，用
+     `service_status` / `service_logs` 确认就绪且没有启动错误。
+   - CLI/客户端：在本角色胶囊里用 `shell` 后台运行产物（`nohup ... &`），记录 PID 与 `/tmp` 下的日志文件，
+     用 `tail` 和 `kill -0` 确认就绪。
 5. 对每个验收场景真实操作：
    - CLI：用 `shell` 执行真实命令，记录命令、退出码与输出。
    - API：用 `shell` 发真实 HTTP 请求（`curl`），记录请求、状态码与响应。
    - Web：用胶囊内的 headless 浏览器命令行操作页面，把截图写到 `/home/project/artifacts/screenshots/`。
    - Desktop：用胶囊内的截图命令截图（测试计划给出命令）。
 6. 查看截图：用 `read_image` 打开第 5 步写下的 PNG/JPEG，检查布局、文案、状态、错误提示、空状态和交互反馈；不要只看 DOM 文本。无法截图时按阻塞记录，不要伪造。
-7. 检查服务端和客户端日志；需要时停止并重启。
-8. 停止所有进程：`kill` 掉第 4 步记录的 PID，确认端口与进程已释放。
+7. 检查服务端和客户端日志；需要时重启服务或客户端。
+8. 停止所有进程：用 `service_stop` 停掉服务胶囊，`kill` 掉第 4 步记录的客户端 PID，确认端口与进程已释放。
 9. 用 `task_comment` 写测试报告，内容包含：
-   - `执行概览：` commit、测试计划来源、服务端/客户端的启动命令与日志路径、端口。
+   - `执行概览：` commit、测试计划来源、服务端胶囊与服务胶囊句柄、客户端启动命令与日志路径、端口。
    - `提交：` 分支、commit、diff 范围。
-   - `环境：` 胶囊、工作区、端口和工具版本。
+   - `环境：` 客户端胶囊、服务胶囊、工作区、端口和工具版本。
    - `结果汇总：` 通过/失败场景。
    - `用例结果：` 每条结果的操作、截图名称、命令或日志摘要。
    - `覆盖率：` 需求覆盖率（哪些需求/验收场景被本轮真实操作覆盖）。行/分支覆盖率来自单测，

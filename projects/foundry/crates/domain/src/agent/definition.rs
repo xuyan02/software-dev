@@ -32,7 +32,13 @@ pub struct AgentDefinition {
     /// can be added without a migration, but until then it must not be read as
     /// a permission boundary.
     pub tools: Vec<String>,
-    /// Whether the agent process keeps a persistent shell for its lifetime.
+    /// Recorded with the definition; the runtime does not read it.
+    ///
+    /// Whether an agent gets a shell is decided by the capsule its role's graph
+    /// declares: `agentd::prepare_worker` creates one when `graph_capsules` for
+    /// `agents/<workflow>/<role>.graph` contains `CapsuleKind::Shell`, and the
+    /// platform writes `false` here for every agent. Setting this to `true` does
+    /// not create a shell; it is kept as a recorded value only.
     #[serde(default)]
     pub shell: bool,
     /// Skill IDs appended to the system prompt at runtime.

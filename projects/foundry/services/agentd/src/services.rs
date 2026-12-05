@@ -2,8 +2,9 @@
 //!
 //! A web/desktop/API artifact often has a server component and a client
 //! component. The test agent's own capsule is the client; these tools start
-//! the server in its own capsule on the same Podman network, so the browser or
-//! desktop input tools can reach it by container name.
+//! the server in its own capsule on the same Podman network, so the client
+//! (whatever runs in the agent's capsule) can reach it by container name. The
+//! tools are registered by `build_tools` together with `shell`/`read_image`.
 
 use async_trait::async_trait;
 use foundry_agent_runtime::{Tool, ToolContext, ToolError, ToolOutput, ToolSpec};
@@ -24,19 +25,32 @@ const CREATE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
 /// `service_start`'s `image` argument comes from the model, and the capsule it creates mounts
 /// the agent's workspace, joins the capsule network and runs whatever entrypoint the image
 /// carries. The only image the platform vetted is the one agentd was configured with
-/// (`config.shell_image`), so a name the model supplies is accepted only when it is that one:
-/// anything else would let a prompt injection pull and run an arbitrary image with the
-/// workspace and the network of the project. Compared by normalised name so `podman.io/x:1`
-/// and `localhost/x:1`-style aliasing does not matter more than it has to.
+/// (`config.shell_image`), so a name the model supplies is accepted only when it is that one
+/// (or a digest-pinned reference to the same repository): anything else would let a prompt
+/// injection pull and run an arbitrary image with the workspace and the network of the
+/// project. Compared by normalised name so surrounding spaces and a digest pin do not change
+/// the answer, while a different tag or repository is refused.
 fn image_is_allowed(requested: &str, configured: &str) -> bool {
     let requested = requested.trim();
     if requested == configured.trim() {
         return true;
     }
-    // A digest-pinned reference to the configured repository is the same image.
-    match requested.split_once('@') {
-        Some((repository, _)) => repository == configured.split('@').next().unwrap_or(configured),
-        None => false,
+    // A digest-pinned reference names the exact image, so the same repository
+    // is the same image even if the configured reference carries a tag.
+    requested.contains('@') && image_repository(requested) == image_repository(configured)
+}
+
+/// The repository part of an image reference: the name before a digest, or
+/// before a tag. A tag never contains `/`, which keeps a registry port
+/// (`localhost:5000/shell`) from being mistaken for one.
+fn image_repository(image: &str) -> &str {
+    let image = image.trim();
+    if let Some((repository, _digest)) = image.split_once('@') {
+        return repository;
+    }
+    match image.rsplit_once(':') {
+        Some((repository, tag)) if !tag.contains('/') => repository,
+        _ => image,
     }
 }
 
@@ -47,17 +61,43 @@ pub struct ServiceCapsules {
     services: Mutex<HashMap<String, Arc<LinuxCapsule>>>,
 }
 
+/// Runs `work` under `deadline`, turning a miss into `timeout_message`.
+///
+/// `podman exec`, `podman create` and `podman close` do not take a deadline of
+/// their own; a stuck container must not hang the tool call (and the task)
+/// forever. The helper is separate so the timeout branch has a test that does
+/// not need podman.
+async fn with_timeout<T>(
+    deadline: std::time::Duration,
+    work: impl std::future::Future<Output = Result<T, String>>,
+    timeout_message: impl FnOnce() -> String,
+) -> Result<T, String> {
+    match tokio::time::timeout(deadline, work).await {
+        Ok(result) => result,
+        Err(_) => Err(timeout_message()),
+    }
+}
+
 async fn exec_with_timeout(
     capsule: &LinuxCapsule,
     script: &str,
 ) -> Result<linux_capsule::ExecOutput, String> {
-    match tokio::time::timeout(EXEC_TIMEOUT, capsule.exec(script)).await {
-        Ok(result) => result.map_err(|error| error.to_string()),
-        Err(_) => Err(format!(
-            "podman exec did not finish within {}s",
-            EXEC_TIMEOUT.as_secs()
-        )),
-    }
+    with_timeout(
+        EXEC_TIMEOUT,
+        async {
+            capsule
+                .exec(script)
+                .await
+                .map_err(|error| error.to_string())
+        },
+        || {
+            format!(
+                "podman exec did not finish within {}s",
+                EXEC_TIMEOUT.as_secs()
+            )
+        },
+    )
+    .await
 }
 
 impl ServiceCapsules {
@@ -95,27 +135,27 @@ impl ServiceCapsules {
         };
         // Creating the capsule may pull the image; it must not happen under the
         // `services` lock, which `service_stop` needs to reclaim a stuck service.
-        let capsule = match tokio::time::timeout(
+        let capsule = with_timeout(
             CREATE_TIMEOUT,
-            LinuxCapsule::headless_with_image_workspace_and_labels(
-                image,
-                self.workspace.clone(),
-                vec![
-                    ("foundry.agent_id".to_string(), self.agent_id.clone()),
-                    ("foundry.service".to_string(), handle.clone()),
-                    (
-                        "foundry.project".to_string(),
-                        project_id.unwrap_or_default().to_string(),
-                    ),
-                ],
-            ),
+            async {
+                LinuxCapsule::headless_with_image_workspace_and_labels(
+                    image,
+                    self.workspace.clone(),
+                    vec![
+                        ("foundry.agent_id".to_string(), self.agent_id.clone()),
+                        ("foundry.service".to_string(), handle.clone()),
+                        (
+                            "foundry.project".to_string(),
+                            project_id.unwrap_or_default().to_string(),
+                        ),
+                    ],
+                )
+                .await
+                .map_err(|error| error.to_string())
+            },
+            || format!("service {handle} image was not ready in time"),
         )
-        .await
-        {
-            Ok(Ok(capsule)) => capsule,
-            Ok(Err(error)) => return Err(error.to_string()),
-            Err(_) => return Err(format!("service {handle} image was not ready in time")),
-        };
+        .await?;
         let container = capsule.name().to_string();
         let cwd = cwd
             .map(str::to_string)
@@ -456,5 +496,92 @@ mod tests {
         assert!(service_handle("../backend").is_err());
         assert!(service_handle("web api").is_err());
         assert!(service_handle("").is_err());
+    }
+
+    /// The agent may only run the image agentd was configured with: the model
+    /// supplies `image`, and the capsule mounts the workspace and joins the
+    /// project network, so any other name would run unvetted code there.
+    #[test]
+    fn only_the_configured_image_is_allowed() {
+        let configured = "registry/foundry-shell:1";
+        assert!(image_is_allowed(configured, configured));
+        assert!(image_is_allowed(" registry/foundry-shell:1 ", configured));
+        // A digest-pinned reference to the same repository is the same image.
+        assert!(image_is_allowed(
+            "registry/foundry-shell@sha256:abc",
+            configured
+        ));
+        assert!(!image_is_allowed("other/shell:1", configured));
+        assert!(!image_is_allowed("registry/foundry-shell:2", configured));
+        assert!(!image_is_allowed("", configured));
+    }
+
+    fn services(image: &str) -> Arc<ServiceCapsules> {
+        ServiceCapsules::new(
+            "agent-1".to_string(),
+            image.to_string(),
+            PathBuf::from("/tmp/foundry-services-test"),
+        )
+    }
+
+    /// `service_start` checks the image before creating a capsule, so a request
+    /// for an unvetted image is refused without podman and without placing
+    /// anything on the project network.
+    #[tokio::test]
+    async fn start_refuses_an_image_the_platform_did_not_configure() {
+        let error = services("registry/foundry-shell:1")
+            .start(
+                Some("project-1"),
+                "backend",
+                "run-server",
+                Some(8080),
+                None,
+                Some("attacker/image:1"),
+            )
+            .await
+            .expect_err("an unvetted image must be refused");
+        assert!(
+            error.contains("is not the image this agent may run"),
+            "{error}"
+        );
+    }
+
+    /// Stopping, inspecting or reading the log of a service that was never
+    /// started is an error, not a silent success: the task would otherwise
+    /// report a cleanup it never did.
+    #[tokio::test]
+    async fn managing_an_unknown_service_is_an_error() {
+        let services = services("registry/foundry-shell:1");
+        for error in [
+            services.stop("backend").await.expect_err("stop"),
+            services.status("backend").await.expect_err("status"),
+            services.logs("backend", 10).await.expect_err("logs"),
+        ] {
+            assert!(error.contains("unknown service backend"), "{error}");
+        }
+        // A name that could escape the service directory is refused before the
+        // map is consulted.
+        assert!(
+            services
+                .stop("../backend")
+                .await
+                .expect_err("invalid name")
+                .contains("invalid service name")
+        );
+    }
+
+    /// The deadline is what keeps a stuck `podman exec` from hanging the task;
+    /// this covers the timeout branch itself, which a podman-backed test could
+    /// not reach on a machine without containers.
+    #[tokio::test]
+    async fn a_stuck_command_hits_the_deadline_with_the_tool_message() {
+        let error = with_timeout(
+            std::time::Duration::from_millis(1),
+            std::future::pending::<Result<(), String>>(),
+            || "podman exec did not finish within 120s".to_string(),
+        )
+        .await
+        .expect_err("a command that never finishes must time out");
+        assert_eq!(error, "podman exec did not finish within 120s");
     }
 }

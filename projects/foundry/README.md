@@ -23,7 +23,7 @@ Foundry 不是 Jira 加一个 AI 字段，也不是 IDE 插件。它是所有工
 - **账户与登录会话**：人类账户、智能体账户、全局 Admin/Member 角色、Argon2 密码哈希、可撤销会话、Web Cookie 与 REST/MCP Bearer Token。
 - **项目与隔离**：项目成员及 Viewer / Member / Maintainer / Owner 角色；Issue、项目文档和需求文档全部按项目隔离，跨项目读取返回 404。
 - 人类控制台：登录、侧边导航、**工作台**、议题收件箱、**任务**、**项目文档**、**需求文档**、**架构设计**、**详细设计**、**开发记录**、**测试计划**、**测试报告**、项目切换、项目成员管理、账户管理（Admin）、**智能体管理（Admin）**。
-- **智能体管理**：控制平面 supervisor 决定每个智能体放到哪个常驻 `foundry-agentd` 进程；目前所有智能体共享一个 agentd，supervisor 通过本地控制通道单独启停某个智能体，不影响同进程其他智能体；每个项目有一个 Task Dispatcher 作为调度者，只处理本项目的 Ready 任务：按 role 和 assignment 分配 Agent，没有合适的就从平台模板创建，然后调用 `task_start` 把任务置为 `in_progress`；所有智能体都属于项目，用户不配置智能体。运行时给每个智能体注册同一套工具（`shell` 与依赖它的 `read_image` 只在角色图声明 shell 胶囊时注册）；`AgentDefinition.tools` 目前只记录、不参与过滤，智能体按自己的角色提示词决定调用哪些工具。
+- **智能体管理**：控制平面 supervisor 决定每个智能体放到哪个常驻 `foundry-agentd` 进程；目前所有智能体共享一个 agentd，supervisor 通过本地控制通道单独启停某个智能体，不影响同进程其他智能体；每个项目有一个 Task Dispatcher 作为调度者，只处理本项目的 Ready 任务：按 role 和 assignment 分配 Agent，没有合适的就从平台模板创建，然后调用 `task_start` 把任务置为 `in_progress`；所有智能体都属于项目，用户不配置智能体。运行时给每个智能体注册同一套工具（依赖胶囊的 `shell`、`read_image` 与 `service_*` 只在角色图声明 shell 胶囊时注册）；`AgentDefinition.tools` 目前只记录、不参与过滤，智能体按自己的角色提示词决定调用哪些工具。
 - **通用锚点文档引擎**：描述文件定义章节树；文档、章节和列表项都是锚点，每个锚点有稳定键和 SHA-256 内容 ID；共享草案、不可变版本、操作日志、审批、按项标注和乐观并发。
 - 项目文档（承诺空间）：使用 `kind = project` 的锚点文档，包含定位（是什么、不是什么）、背景（现状、问题）、目标、非目标、分期计划、约束、风险和术语表。
 - 需求文档：每个项目一份锚点需求文档，包含领域模型、用户肖像、故事、子系统（含功能集和功能）、交互设计、UI设计；交互设计按子系统 → 功能集 → 功能组织并包含信息架构和页面清单，UI 设计按子系统 → 页面组织并包含设计稿图片；与项目文档分开审批和发布。
@@ -80,8 +80,8 @@ Foundry 不是 Jira 加一个 AI 字段，也不是 IDE 插件。它是所有工
 - 迭代任务清空池后会停在 `waiting` 阶段而不是退出；新的 Issue 进入对应池时，控制平面通过 `foundry_issue_changes` 通知唤醒它立即重新分派，因此不需要触发器或轮询。
 - 同一个触发器上一轮任务未结束（未 `Completed`）时不会创建新任务；手动运行和定时运行都受此限制。
 - 发布阶段约定项目工作区提供这些脚本（存在时执行）：`scripts/release.sh`、`scripts/verify.sh`、`scripts/deploy.sh`、`scripts/observe.sh`。没有部署/观察脚本时发布不会伪造成功。
-- 最终产物验收：测试执行智能体不跑单元测试，而是启动真实产物、操作并观察。项目设置里选择测试胶囊：`cli` / `api` / `web` / `desktop`；与产物相关的工具只有 `shell` 与 `read_image`（角色图声明 `capsule shell` 时才注册），服务端与客户端都在同一个测试胶囊里用 `shell` 后台启动（日志落 `/tmp`），用 `curl` 探测就绪、`tail` 读日志、`kill` 停止。
-- 运行时没有服务、产物、浏览器、桌面工具：`service_*`、`artifact_*`、`browser`、`desktop_*` 都未注册，调用只会得到 unknown tool。胶囊里没有可用的浏览器或截图命令时，可视验收记为阻塞，不能用 curl 输出冒充截图证据。
+- 最终产物验收：测试执行智能体不跑单元测试，而是启动真实产物、操作并观察。项目设置里选择测试胶囊：`cli` / `api` / `web` / `desktop`。与产物相关的工具是 `shell`、`read_image` 与服务胶囊工具 `service_start` / `service_status` / `service_logs` / `service_stop`（角色图声明 `capsule shell` 时才注册）。有服务端的产物必须把服务端放在独立服务胶囊：`service_start` 在共享 Podman 网络启动后端（绑定 0.0.0.0），返回容器 hostname/url；客户端在本角色胶囊里用 `shell` 启动并通过该 url 访问。不能把服务端塞进客户端胶囊。
+- 运行时没有产物、浏览器、桌面工具：`artifact_*`、`browser`、`desktop_*` 都未注册，调用只会得到 unknown tool。客户端用 `shell` 后台启动（日志落 `/tmp`，用 `curl` 探测就绪、`tail` 读日志、`kill` 停止）；胶囊里没有可用的浏览器或截图命令时，可视验收记为阻塞，不能用 curl 输出冒充截图证据。
 - 截图写成 PNG/JPEG 后用 `read_image` 交给多模态模型查看，`openai_model` 必须是支持视觉输入的模型。无法启动、操作或观察时测试失败，不能伪造通过。
 
 ## 快速开始
