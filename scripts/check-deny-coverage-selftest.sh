@@ -394,6 +394,35 @@ run_case_relative() {
   expect "$label" "$out" "$rc" "$want_rc" "$want_text"
 }
 
+# A directory that is not a workspace: the check reads both files from the directory it is given,
+# so a missing one has to be reported as `error: ...` with exit 1 - the same code as a missing
+# directory - and not as awk's own 2, which is what the contract reserves for a wrong command
+# line. Each case removes one of the two files from an otherwise complete fixture.
+run_case_missing_file() {
+  local label="$1" file="$2" want_text="$3"
+  local dir out rc=0
+  dir="$tmp/$label"
+  cp -R "$tmp/base" "$dir"
+  reset_deny
+  write_deny_toml "$dir/deny.toml"
+  rm "$dir/$file"
+  out="$("$CHECK" "$dir" 2>&1)" || rc=$?
+  expect "$label" "$out" "$rc" 1 "$want_text"
+}
+
+# `-h` is the one success path that prints text, so the text has to reach stdout and stderr has to
+# stay empty; a caller piping the help gets nothing when it is written to stderr.
+run_case_help() {
+  local out err rc=0
+  out="$("$CHECK" --help 2>"$tmp/help.stderr")" || rc=$?
+  err="$(cat "$tmp/help.stderr")"
+  if [[ -n "$err" ]]; then
+    echo "FAIL: help: --help wrote to stderr: $err" >&2
+    return 1
+  fi
+  expect help "$out" "$rc" 0 "usage: check-deny-coverage.sh"
+}
+
 fixture "$tmp/base"
 status=0
 
@@ -401,6 +430,11 @@ run_case deny covered "" "" 0 \
   "every layer names every workspace member it cannot see" || status=1
 run_case_relative covered-relative 0 \
   "every layer names every workspace member it cannot see" || status=1
+# The entry point, not the reader: these pin what a caller sees when the directory is not a
+# workspace, and that help is output rather than an error.
+run_case_missing_file no-cargo-toml Cargo.toml "has no Cargo.toml" || status=1
+run_case_missing_file no-deny-toml deny.toml "has no deny.toml" || status=1
+run_case_help || status=1
 run_case deny inherit-denies-ws inherit ws 1 \
   "layer inherit denies ws, which it depends on" || status=1
 run_case deny ws-denies-ren ws ren 1 \

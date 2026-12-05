@@ -4,13 +4,15 @@
 # may not see.
 #
 # usage: no argument checks this repository, one argument is the workspace directory to check
-# instead, and `-h` / `--help` prints that contract and exits 0; the `usage()` function below is
-# the one copy of the text.
+# instead, and `-h` / `--help` prints that contract on stdout and exits 0; the `usage()` function
+# below is the one copy of the text, and it writes to stderr when an error is what prints it.
 #
-# The workspace to check is the repository root, or the directory named on the command line: both
-# `Cargo.toml` (the members, and the renames the root applies under `[workspace.dependencies]`) and
-# `deny.toml` (the layer lists) are read from that directory, never from the repository this script
-# lives in. Only `scripts/check-deny-coverage-selftest.sh` passes one - a fixture workspace.
+# The workspace to check is the repository root, or the directory named on the command line, and it
+# has to hold both `Cargo.toml` (the members, and the renames the root applies under
+# `[workspace.dependencies]`) and `deny.toml` (the layer lists), which are read from that directory
+# and never from the repository this script lives in. A directory missing one of the two exits 1
+# like every other `error:` line below; 2 only ever means the command line was wrong. Only
+# `scripts/check-deny-coverage-selftest.sh` passes a directory - a fixture workspace.
 #
 # `deny.toml` is the only place the dependency direction of each layer is checked, and
 # `cargo deny check` can only report an edge whose package it is told about: a member that
@@ -42,11 +44,17 @@ set -euo pipefail
 
 # The one place the contract is spelled out: the workspace directory is the only argument, and an
 # argument that is not understood is a different error from a directory that does not exist, so the
-# two are not merged.
+# two are not merged. The text goes to stderr for an error and to stdout for `-h` (the second word
+# after the function name), because help is the one path whose output is the point - a caller that
+# pipes it (`| grep`, `| less`) gets nothing otherwise.
 usage() {
-  echo "usage: check-deny-coverage.sh [workspace-dir]" >&2
-  echo "  workspace-dir  the workspace to check, holding Cargo.toml and deny.toml" >&2
-  echo "                 (default: this repository)" >&2
+  local fd=2
+  [[ "${1:-}" == stdout ]] && fd=1
+  {
+    echo "usage: check-deny-coverage.sh [workspace-dir]"
+    echo "  workspace-dir  the workspace to check, holding Cargo.toml and deny.toml"
+    echo "                 (default: this repository)"
+  } >&"$fd"
 }
 
 if (( $# > 1 )); then
@@ -56,7 +64,7 @@ fi
 
 case "${1:-}" in
   -h | --help)
-    usage
+    usage stdout
     exit 0
     ;;
   -*)
@@ -73,6 +81,19 @@ esac
 
 if [[ ! -d "$WORKSPACE" ]]; then
   echo "error: $WORKSPACE is not a directory" >&2
+  exit 1
+fi
+# A directory that is not a workspace is the same kind of input as one that does not exist: both
+# files are needed, and both are read inside `$(...)` below, where a missing file would terminate
+# the script with awk's own exit code (2) and an awk message - the code the contract above keeps
+# for a wrong command line, so a caller could not tell the two apart. Naming the missing file here
+# also makes the `cannot read ...` messages below mean what they say (present, unreadable).
+if [[ ! -f "$WORKSPACE/Cargo.toml" ]]; then
+  echo "error: $WORKSPACE has no Cargo.toml" >&2
+  exit 1
+fi
+if [[ ! -f "$WORKSPACE/deny.toml" ]]; then
+  echo "error: $WORKSPACE has no deny.toml" >&2
   exit 1
 fi
 # Absolute before the `cd`: the root `Cargo.toml` is read again below (for the renames the root
