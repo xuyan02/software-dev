@@ -18,10 +18,13 @@
 #
 # Without these entries the build accepts the reversed edge (it is only a compile
 # error if the edge does not parse, and a `path` dependency always does) and
-# nothing else notices, so the rule lives here and the coverage check enforces it
-# against the graph cargo reports for the members (`cargo metadata --no-deps`), not
-# against one spelling of a dependency line: renames, the `[target.…]` tables and a
-# rename inherited from `[workspace.dependencies]` all count.
+# nothing else notices, so the rule lives here. The coverage check keeps this
+# declaration in step with the graph cargo reports for the members
+# (`cargo metadata --no-deps`), not with one spelling of a dependency line: renames,
+# the `[target.…]` tables and a rename inherited from `[workspace.dependencies]` all
+# count. An edge that contradicts a list fails that check until this file is edited
+# on purpose, so the declaration edit is part of the diff; whether the new direction
+# is acceptable is the review's call (ADR 0001 decision 2).
 #
 # Every package the root `Cargo.toml` lists as a member must be named in *every* layer
 # below: a member that appears nowhere is a hole in the rule (no edge into it is checked),

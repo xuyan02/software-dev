@@ -1,17 +1,25 @@
 #!/usr/bin/env bash
 #
-# Check that `deny-layers.toml` names, in every layer, exactly the workspace members that
-# layer may not see. That file is the authoritative description of the rule and of why it
-# is separate from `deny.toml`; this script is the check the gate runs on it.
+# Check that `deny-layers.toml` and the workspace dependency graph cargo reports agree: in
+# every layer, the list names exactly the members that layer cannot reach. That file is the
+# authoritative declaration of the rule and of why it is separate from `deny.toml`; this
+# script keeps the declaration in step with the graph and decides nothing beyond that.
 #
-# A layer's list is only a decision if it covers what the layer cannot see:
+# "In step" is a two-way condition:
 #
 #   1. every member is named by some layer, and every name is a member - a package no list
-#      mentions is a package no edge into it is checked against;
-#   2. every layer names every member it cannot reach (a layer that forgets one has no
-#      decision about the reversed edge into it), and no member it can reach (that edge is
-#      legal, and naming it would fail the gate on a legitimate dependency);
+#      mentions is a package no list makes a decision about;
+#   2. every layer names every member it cannot reach, and no member it can reach - a listed
+#      member that became reachable is a change of direction, not a stale line;
 #   3. no layer names itself.
+#
+# The point of the two-way condition is that a graph change cannot pass silently. A new edge
+# out of a layer puts the file out of step and fails here, and the only way back to green is
+# to edit the declaration on purpose - so the diff of any direction change carries the policy
+# edit the review has to see. Whether the new direction is allowed is not something this
+# script can decide: it knows no legal edge except "the file says so". That judgement belongs
+# to the review (ADR 0001 decision 2), the same split as the migration re-record evidence in
+# `docs/conventions.md`.
 #
 # "Can reach" is the transitive closure of the workspace-internal edges cargo reports for
 # each member, not something this script reads out of the manifests. The same edge has
@@ -196,6 +204,10 @@ if (( ${#layers[@]} == 0 )); then
   exit 1
 fi
 
+# Two-way comparison, one layer at a time. Neither branch below says which side to change: a
+# listed member that became reachable and an unreachable member with no entry are both "the
+# declaration and the graph disagree", and settling that is a policy edit in
+# `deny-layers.toml`, which the gate can require but cannot make for you.
 for layer in "${!layers[@]}"; do
   declare -A reach=()
   while IFS= read -r dep; do
@@ -206,13 +218,13 @@ for layer in "${!layers[@]}"; do
     [[ "$name" == "$layer" ]] && continue
     if [[ -n "${reach["$name"]:-}" ]]; then
       if [[ -n "${denied["$layer|$name"]:-}" ]]; then
-        echo "error: layer $layer denies $name, but it depends on it; remove the entry from that layer's list" >&2
+        echo "error: layer $layer depends on $name, but its list denies it; the edge and the declaration disagree - see the policy in deny-layers.toml" >&2
         status=1
       fi
       continue
     fi
     if [[ -z "${denied["$layer|$name"]:-}" ]]; then
-      echo "error: layer $layer has no entry for workspace member $name; a reversed edge into that layer is not checked" >&2
+      echo "error: layer $layer cannot reach $name but names no entry for it; the declaration and the graph disagree - see the policy in deny-layers.toml" >&2
       status=1
     fi
   done

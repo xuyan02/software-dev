@@ -29,5 +29,6 @@ multiple-versions = "warn"
 
 # The dependency direction of each layer is not expressed here: `[bans] deny` entries are
 # workspace-wide (a crate is banned, optionally unless a wrapper is a direct dependent), not
-# "this package may not see that one". It is declared in `deny-layers.toml` and enforced by
-# `scripts/check-deny-coverage.sh`; nothing in this file is read by that check.
+# "this package may not see that one". It is declared in `deny-layers.toml`, and
+# `scripts/check-deny-coverage.sh` keeps that declaration in step with the workspace-internal
+# graph; nothing in this file is read by that check.

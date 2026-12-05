@@ -29,8 +29,11 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
 # deny.toml (`licenses`, `advisories`) and deny-layers.toml (dependency direction)
 # are policy, not documentation: they only hold if a gate reads them. The layer
-# rule and why it lives in its own file are described in `deny-layers.toml`; this
-# is the check that enforces it against the dependency graph cargo reports. The
+# rule and why it lives in its own file are described in `deny-layers.toml`; the
+# check below fails while that declaration and the dependency graph cargo reports
+# disagree (a missing entry, an entry for a member the layer can reach, a layer
+# naming itself). It cannot tell a legitimate direction change from a violation, so
+# a direction change has to edit the declaration, and the review decides there. The
 # self-test pins one fixture per manifest shape that graph can carry, so a hole in
 # one of those shapes fails here instead of leaving the lists green.
 scripts/check-deny-coverage-selftest.sh

@@ -29,7 +29,7 @@
 
 - 共享依赖版本写在根 `[workspace.dependencies]`，成员 crate 用 `.workspace = true`。
 - 根 `rust-toolchain.toml` 固定工具链；`rustfmt.toml`、`clippy.toml`、`deny.toml`（cargo-deny 的 license/公告/重复版本策略）、`deny-layers.toml`（各层依赖方向）也在根目录。
-- 采用六边形架构：`domain` 是最内层，只依赖 `domain` 自己（按规则需要可以使用 I/O、async 运行时或 Web 框架，见 ADR 0001 的 2026-11-29 修订）；`app` 定义用例和端口，只依赖 `domain`；`adapters` 实现端口；`api-*` 是入站适配器。依赖方向由 `deny-layers.toml` 声明、`scripts/check-deny-coverage.sh` 按各 `Cargo.toml` 的实际依赖强制执行（`cargo-deny` 的 `[bans]` 只能全 workspace 禁用某个 crate，表达不了「某层不得依赖某包」）。
+- 采用六边形架构：`domain` 是最内层，只依赖 `domain` 自己（按规则需要可以使用 I/O、async 运行时或 Web 框架，见 ADR 0001 的 2026-11-29 修订）；`app` 定义用例和端口，只依赖 `domain`；`adapters` 实现端口；`api-*` 是入站适配器。依赖方向以 `deny-layers.toml` 为权威声明：`scripts/check-deny-coverage.sh` 只保证该声明与 `cargo metadata` 报出的 workspace 内依赖图一致（缺项、多余的条目、层点名自己都失败），因此改依赖方向必须显式改这份声明，diff 里会带上策略改动；方向本身是否合规由评审判定，不是门禁的一步（`cargo-deny` 的 `[bans]` 只能全 workspace 禁用某个 crate，表达不了「某层不得依赖某包」）。
 - 所有公开 API 的 DTO 与领域类型分离，避免把持久化或传输格式泄漏进 domain。
 - 错误用 `thiserror` 定义，边界层再转成用户可见的错误。
 
