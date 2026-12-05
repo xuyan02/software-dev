@@ -1,39 +1,40 @@
 #!/usr/bin/env bash
 #
-# Check that `deny.toml` names, in every layer, exactly the workspace members that layer
-# may not see.
+# Check that `deny-layers.toml` names, in every layer, exactly the workspace members that
+# layer may not see.
 #
 # usage: check-deny-coverage.sh [workspace-dir]
 #
 # The workspace to check is this repository, or the directory named on the command line; its
 # `Cargo.toml` (the members, and the renames the root applies under
-# `[workspace.dependencies]`) and its `deny.toml` (the layer lists) are read from there and never
-# from the repository this script lives in. Only `scripts/check-deny-coverage-selftest.sh` passes
-# a directory - a fixture workspace.
+# `[workspace.dependencies]`) and its `deny-layers.toml` (the layer lists) are read from there
+# and never from the repository this script lives in. Only
+# `scripts/check-deny-coverage-selftest.sh` passes a directory - a fixture workspace.
 #
-# `deny.toml` is the only place the dependency direction of each layer is checked, and
-# `cargo deny check` can only report an edge whose package it is told about: a member that
-# appears nowhere in a layer's list is a hole in the rule while the check stays green.
+# `deny-layers.toml` is the only place the dependency direction of each layer is checked
+# (`cargo-deny` cannot express a per-parent ban, so its `deny.toml` does not try): a member
+# that appears nowhere in a layer's list is a hole in the rule while the gate stays green.
 #
 # Two shapes of that hole are checked here, and both come from the same fact - the rule is
 # "this layer may not see that package", so the list is only a decision if it covers what
 # the layer cannot see:
 #
-#   1. every member is named by some layer (`cargo deny check` never looks at an unnamed
-#      package), and every name is a member;
+#   1. every member is named by some layer, and every name is a member: a package no list
+#      mentions is a package no edge into it is checked against;
 #   2. every layer names every member it cannot reach. A layer that lists three packages out
 #      of twenty-six has no decision about the other twenty-three, and a reversed edge into
-#      one of those is accepted by `cargo deny check`. A layer must also *not* name a member
-#      it can reach: that edge is legal, and `cargo deny check` would reject the file.
+#      one of those would go unnoticed. A layer must also *not* name a member it can reach:
+#      that edge is legal, and naming it would fail the gate on a legitimate dependency.
 #
 # "Can reach" is the transitive closure of the workspace-internal `dependencies`,
-# `dev-dependencies` and `build-dependencies` of each member, read from the manifests - which
-# is what `cargo deny check` checks against, and why a direct dependency alone is not enough.
-# Cargo accepts several shapes for those edges (a `[target.'cfg(unix)'.dependencies]` table, a
-# `[dependencies.<name>]` table, quoted keys, spaces inside the header, a `package = "..."`
-# rename, ...). Which of those shapes the reader below reads, and what a shape outside that list
-# costs, is stated once in the reader's own note; `scripts/check-deny-coverage-selftest.sh` (run
-# by `scripts/check-all.sh`) pins a case per shape it covers.
+# `dev-dependencies` and `build-dependencies` of each member, read from the manifests - the
+# edges the dependency direction rule is about, which is why a direct dependency alone is not
+# enough. Cargo accepts several shapes for those edges (a `[target.'cfg(unix)'.dependencies]`
+# table, a `[dependencies.<name>]` table, quoted keys, spaces inside the header, a
+# `package = "..."` rename, ...). Which of those shapes the reader below reads, and what a
+# shape outside that list costs, is stated once in the reader's own note;
+# `scripts/check-deny-coverage-selftest.sh` (run by `scripts/check-all.sh`) pins a case per
+# shape it covers.
 #
 # `scripts/new-project.sh` writes each new package name into every layer's list, so a
 # generated project starts out denied where the others are.
@@ -550,11 +551,11 @@ pairs="$(
         print layer "\t" substr($0, RSTART + 8, RLENGTH - 9)
       }
     }
-  ' deny.toml
+  ' deny-layers.toml
 )"
 
 if [[ -z "$pairs" ]]; then
-  echo "error: cannot read the [bans] crates lists from deny.toml" >&2
+  echo "error: cannot read the layer lists from deny-layers.toml" >&2
   exit 1
 fi
 
@@ -569,7 +570,7 @@ while IFS=$'\t' read -r layer entry; do
     continue
   fi
   if ! is_member "$layer"; then
-    echo "error: deny.toml has a layer for $layer, which is not a workspace member" >&2
+    echo "error: deny-layers.toml has a layer for $layer, which is not a workspace member" >&2
     status=1
     continue
   fi
@@ -587,7 +588,7 @@ while IFS=$'\t' read -r layer entry; do
 done <<<"$pairs"
 
 if (( ${#layers[@]} == 0 )); then
-  echo "error: deny.toml declares no layer ([bans] crates entries with a deny list)" >&2
+  echo "error: deny-layers.toml declares no layer (entries with a deny list)" >&2
   exit 1
 fi
 
@@ -601,7 +602,7 @@ for layer in "${!layers[@]}"; do
     [[ "$name" == "$layer" ]] && continue
     if [[ -n "${reach["$name"]:-}" ]]; then
       if [[ -n "${denied["$layer|$name"]:-}" ]]; then
-        echo "error: layer $layer denies $name, which it depends on; cargo deny would reject the edge" >&2
+        echo "error: layer $layer denies $name, which it depends on; the reversed edge must not exist" >&2
         status=1
       fi
       continue
@@ -615,7 +616,7 @@ for layer in "${!layers[@]}"; do
 done
 
 if (( ${#denied[@]} == 0 )); then
-  echo "error: deny.toml has no layer entries" >&2
+  echo "error: deny-layers.toml has no layer entries" >&2
   exit 1
 fi
 
@@ -623,4 +624,4 @@ if (( status != 0 )); then
   exit 1
 fi
 
-echo "deny.toml: every layer names every workspace member it cannot see"
+echo "deny-layers.toml: every layer names every workspace member it cannot see"

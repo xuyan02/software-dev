@@ -55,6 +55,6 @@ docs/                   # 跨工程约定（含 projects.md：工程登记处）
 - 每个工程的代码放在 `projects/<name>/`；文档、迁移、部署配置跟随工程。
 - 共享依赖版本在根 `[workspace.dependencies]` 中声明，crate 用 `.workspace = true` 继承。
 - 新建工程：`scripts/new-project.sh <name>`，脚本会把新 crate 插入根 workspace、把它写进
-  `deny.toml` 的每一层依赖列表，并在 `docs/projects.md` 登记一行。
+  `deny-layers.toml` 的每一层依赖列表，并在 `docs/projects.md` 登记一行。
 
 详见 [docs/conventions.md](docs/conventions.md)。

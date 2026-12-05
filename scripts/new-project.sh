@@ -62,7 +62,7 @@ if [[ -e "$ROOT/$PROJECT_DIR" ]]; then
 fi
 
 CARGO_TOML="$ROOT/Cargo.toml"
-DENY_TOML="$ROOT/deny.toml"
+DENY_LAYERS="$ROOT/deny-layers.toml"
 REGISTRY="$ROOT/docs/projects.md"
 MEMBER_MARKER="# new projects: insert member below this line"
 
@@ -72,22 +72,22 @@ MEMBER_MARKER="# new projects: insert member below this line"
 # replaced `Cargo.toml` left `projects/<name>` on disk with no member line, and the next run
 # refused to start ("already exists") while the gate failed on a member that was not there.
 CARGO_BACKUP="$(mktemp)"
-DENY_BACKUP="$(mktemp)"
+DENY_LAYERS_BACKUP="$(mktemp)"
 REGISTRY_BACKUP="$(mktemp)"
 # `mktemp` creates the backups empty, so a rollback that copies them before the real content
 # was written would replace the three files with nothing. Each flag records that the backup
 # of that one file has been written; the rollback restores only those, and leaves the others
 # exactly as they are.
 CARGO_BACKED_UP=0
-DENY_BACKED_UP=0
+DENY_LAYERS_BACKED_UP=0
 REGISTRY_BACKED_UP=0
 cleanup() {
-  rm -f "$CARGO_BACKUP" "$DENY_BACKUP" "$REGISTRY_BACKUP"
+  rm -f "$CARGO_BACKUP" "$DENY_LAYERS_BACKUP" "$REGISTRY_BACKUP"
 }
 rollback() {
   [[ -d "$ROOT/$PROJECT_DIR" ]] && rm -rf "$ROOT/$PROJECT_DIR"
   if [[ "$CARGO_BACKED_UP" == 1 ]]; then cp "$CARGO_BACKUP" "$CARGO_TOML"; fi
-  if [[ "$DENY_BACKED_UP" == 1 ]]; then cp "$DENY_BACKUP" "$DENY_TOML"; fi
+  if [[ "$DENY_LAYERS_BACKED_UP" == 1 ]]; then cp "$DENY_LAYERS_BACKUP" "$DENY_LAYERS"; fi
   if [[ "$REGISTRY_BACKED_UP" == 1 ]]; then cp "$REGISTRY_BACKUP" "$REGISTRY"; fi
   cleanup
 }
@@ -100,8 +100,8 @@ fail() {
 
 cp "$CARGO_TOML" "$CARGO_BACKUP" || fail "cannot back up $CARGO_TOML"
 CARGO_BACKED_UP=1
-cp "$DENY_TOML" "$DENY_BACKUP" || fail "cannot back up $DENY_TOML"
-DENY_BACKED_UP=1
+cp "$DENY_LAYERS" "$DENY_LAYERS_BACKUP" || fail "cannot back up $DENY_LAYERS"
+DENY_LAYERS_BACKED_UP=1
 cp "$REGISTRY" "$REGISTRY_BACKUP" || fail "cannot back up $REGISTRY"
 REGISTRY_BACKED_UP=1
 
@@ -136,16 +136,18 @@ sed -i "/$(printf '%s' "$MEMBER_MARKER" | sed 's/[][\.*^$/]/\\&/g')/i\\    \"$CR
 grep -qF "\"$CRATE_DIR\"," "$CARGO_TOML" ||
   fail "failed to add $CRATE_DIR to the root workspace members"
 
-# `deny.toml` is the only place the dependency direction of each layer is checked, and
-# `cargo deny check` cannot report a package its lists never mention - so a new member that
-# is missing from a layer's list is a hole in the rule, not a warning. Every layer block gets
-# the new package name, which is what makes the file true for the new layer too.
+# `deny-layers.toml` is the only place the dependency direction of each layer is checked
+# (`scripts/check-deny-coverage.sh` reads it, since `cargo-deny` cannot express a per-parent
+# ban), so a new member that is missing from a layer's list is a hole in the rule, not a
+# warning. Every layer block gets the new package name, which is what makes the file true for
+# the new layer too.
 awk -v entry="      { name = \"$NAME\" }," '
   { print }
   /deny = \[$/ { print entry }
-' "$DENY_BACKUP" > "$DENY_TOML" || fail "failed to add $NAME to the deny.toml layer lists"
-grep -qF "{ name = \"$NAME\" }" "$DENY_TOML" ||
-  fail "failed to add $NAME to the deny.toml layer lists"
+' "$DENY_LAYERS_BACKUP" > "$DENY_LAYERS" ||
+  fail "failed to add $NAME to the deny-layers.toml layer lists"
+grep -qF "{ name = \"$NAME\" }" "$DENY_LAYERS" ||
+  fail "failed to add $NAME to the deny-layers.toml layer lists"
 
 # The registry is the single list of projects; a project that is not in it can only be found
 # by reading the whole repository, and its build unit (root workspace or standalone) is what
@@ -210,5 +212,5 @@ trap cleanup EXIT
 echo "created $DEST"
 echo "registered    $REGISTRY"
 echo "added member  $CRATE_DIR (root Cargo.toml)"
-echo "added to      every deny.toml layer list"
+echo "added to      every deny-layers.toml layer list"
 echo "next: run scripts/check-all.sh"

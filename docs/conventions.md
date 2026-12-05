@@ -28,8 +28,8 @@
 ## Rust 工程
 
 - 共享依赖版本写在根 `[workspace.dependencies]`，成员 crate 用 `.workspace = true`。
-- 根 `rust-toolchain.toml` 固定工具链；`rustfmt.toml`、`clippy.toml`、`deny.toml` 也在根目录。
-- 采用六边形架构：`domain` 是最内层，只依赖 `domain` 自己（按规则需要可以使用 I/O、async 运行时或 Web 框架，见 ADR 0001 的 2026-11-29 修订）；`app` 定义用例和端口，只依赖 `domain`；`adapters` 实现端口；`api-*` 是入站适配器。依赖方向由 `deny.toml` 的 `[bans] crates` 强制执行。
+- 根 `rust-toolchain.toml` 固定工具链；`rustfmt.toml`、`clippy.toml`、`deny.toml`（cargo-deny 的许可/公告/依赖策略）、`deny-layers.toml`（各层依赖方向）也在根目录。
+- 采用六边形架构：`domain` 是最内层，只依赖 `domain` 自己（按规则需要可以使用 I/O、async 运行时或 Web 框架，见 ADR 0001 的 2026-11-29 修订）；`app` 定义用例和端口，只依赖 `domain`；`adapters` 实现端口；`api-*` 是入站适配器。依赖方向由 `deny-layers.toml` 声明、`scripts/check-deny-coverage.sh` 按各 `Cargo.toml` 的实际依赖强制执行（`cargo-deny` 的 `[bans]` 只能全 workspace 禁用某个 crate，表达不了「某层不得依赖某包」）。
 - 所有公开 API 的 DTO 与领域类型分离，避免把持久化或传输格式泄漏进 domain。
 - 错误用 `thiserror` 定义，边界层再转成用户可见的错误。
 
@@ -40,17 +40,17 @@ scripts/new-project.sh <name>
 ```
 
 脚本创建 `projects/<name>/crates/<name>/`，把该路径插入根 `Cargo.toml` 的 `members`、把新包名写进
-`deny.toml` 每一层 `[bans] crates` 列表、在 `docs/projects.md`（唯一的工程登记处）追加一行。任何一步
+`deny-layers.toml` 每一层的依赖方向列表、在 `docs/projects.md`（唯一的工程登记处）追加一行。任何一步
 失败都会把目录与这三个文件恢复到运行前，因此失败后可以直接重试。
 
 `<name>` 是 kebab-case，而且必须是 cargo 能当包名、换算出的 crate 名能过 lint 门禁的名称：不能有首尾或
 连续连字符（`demo--app` 的 crate 名 `demo__app` 不是 snake case，`clippy -D warnings` 直接失败），不能以
 数字开头，也不能是 Rust 关键字（`self`、`type`、`match` 等 cargo 会直接拒绝）。脚本在落盘前就拒绝这些
 形态，而不是等下一次 `scripts/check-all.sh` 在根 `Cargo.toml` 上报错。同一规则由
-`scripts/check-deny-coverage.sh` 在门禁里复核：`deny.toml` 的每一层都必须为每个 member 作出取舍
+`scripts/check-deny-coverage.sh` 在门禁里复核：`deny-layers.toml` 的每一层都必须为每个 member 作出取舍
 （层看不到的 member 必须被该层点名，层能到达的 member 不能点名），点名的名字必须是 member，也不能是
 该层自己；member 之间的可达性由各 `Cargo.toml` 的 workspace 内依赖推出，与 `cargo deny check`
-检查的那张图一致。
+检查的那张图一致。`deny.toml` 本身只放 cargo-deny 能接受的策略（license/公告/重复版本）。
 
 ## 分支与提交
 

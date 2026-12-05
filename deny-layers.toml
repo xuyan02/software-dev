@@ -1,0 +1,123 @@
+# Dependency direction, layer by layer.
+#
+# This file is read by `scripts/check-deny-coverage.sh` (part of
+# `scripts/check-all.sh` and `cargo xtask check`); `cargo deny` does not read it, and
+# must not: a per-parent ban ("`foundry-domain` may not depend on `graph-lang`") is
+# not something `[bans]` in `deny.toml` can express, so the decision is declared here
+# and checked against the real manifests by that script. `scripts/new-project.sh`
+# writes each new package name into every list below, so a generated project starts
+# out denied where the others are.
+#
+# Background: projects/foundry/docs/adr/0001-rust-workspace-and-hexagonal-architecture.md.
+#
+# `foundry-domain` is the innermost layer: it may not see anything else in the
+# workspace - not the application services, the adapters, the HTTP layer, the
+# composition roots, and not the other shared libraries either. `foundry-app`
+# owns the use cases: it may only see `foundry-domain` and itself. `arche-core`
+# is the storage/engine library; the CLI and the server are the composition
+# roots around it.
+#
+# Without these entries cargo accepts the reversed edge (it is only a compile
+# error if the edge does not parse, and a `path` dependency always does) and
+# nothing else in the build notices, so the rule lives here and
+# `scripts/check-deny-coverage.sh` enforces it against the member manifests.
+#
+# Every package the root `Cargo.toml` lists as a member must be named in *every*
+# layer below: a member that appears nowhere is a hole in the rule (no edge into
+# it is checked), and a layer that lists only a few members is the same
+# hole for the rest - the reversed edge into a layer that forgot to name it goes
+# unnoticed. So each layer declares a decision for every member except itself.
+# The rule is enforced, not documented: `scripts/check-deny-coverage.sh` (run by
+# `scripts/check-all.sh`, and by `xtask check`) fails when a member is missing
+# from a layer, when a name here is not a member, or when a layer names itself,
+# and `scripts/new-project.sh` writes the new package name into every layer list
+# below when it adds the member.
+crates = [
+  { name = "foundry-domain", deny = [
+      { name = "__project__" },
+      { name = "arche" },
+      { name = "arche-client" },
+      { name = "arche-core" },
+      { name = "arche-server" },
+      { name = "data-core" },
+      { name = "foundry-adapter-git" },
+      { name = "foundry-adapter-memory" },
+      { name = "foundry-adapter-policy" },
+      { name = "foundry-adapter-postgres" },
+      { name = "foundry-adapter-storage" },
+      { name = "foundry-agent-runtime" },
+      { name = "foundry-agentd" },
+      { name = "foundry-api-http" },
+      { name = "foundry-api-mcp" },
+      { name = "foundry-app" },
+      { name = "foundry-cli" },
+      { name = "foundry-control-plane" },
+      { name = "foundry-shared" },
+      { name = "foundry-web" },
+      { name = "foundry-worker" },
+      { name = "graph-lang" },
+      { name = "linux-capsule" },
+      { name = "template-core" },
+      { name = "xtask" },
+  ] },
+  { name = "foundry-app", deny = [
+      { name = "__project__" },
+      { name = "arche" },
+      { name = "arche-client" },
+      { name = "arche-core" },
+      { name = "arche-server" },
+      { name = "data-core" },
+      { name = "foundry-adapter-git" },
+      { name = "foundry-adapter-memory" },
+      { name = "foundry-adapter-policy" },
+      { name = "foundry-adapter-postgres" },
+      { name = "foundry-adapter-storage" },
+      { name = "foundry-agent-runtime" },
+      { name = "foundry-agentd" },
+      { name = "foundry-api-http" },
+      { name = "foundry-api-mcp" },
+      { name = "foundry-cli" },
+      { name = "foundry-control-plane" },
+      { name = "foundry-shared" },
+      { name = "foundry-web" },
+      { name = "foundry-worker" },
+      { name = "graph-lang" },
+      { name = "linux-capsule" },
+      { name = "template-core" },
+      { name = "xtask" },
+  ] },
+  # `arche-core` is the storage/engine library; the CLI and the server are the
+  # composition roots around it. It depends on nothing else in the workspace, so
+  # it denies every other member - the same granularity as the two layers above.
+  # A short list here would leave the reversed edge (a member it may not see
+  # being added as its dependency) unnoticed, which is the hole this file exists
+  # to close; `scripts/check-deny-coverage.sh` now requires every layer to name
+  # every member.
+  { name = "arche-core", deny = [
+      { name = "__project__" },
+      { name = "arche" },
+      { name = "arche-client" },
+      { name = "arche-server" },
+      { name = "data-core" },
+      { name = "foundry-adapter-git" },
+      { name = "foundry-adapter-memory" },
+      { name = "foundry-adapter-policy" },
+      { name = "foundry-adapter-postgres" },
+      { name = "foundry-adapter-storage" },
+      { name = "foundry-agent-runtime" },
+      { name = "foundry-agentd" },
+      { name = "foundry-api-http" },
+      { name = "foundry-api-mcp" },
+      { name = "foundry-app" },
+      { name = "foundry-cli" },
+      { name = "foundry-control-plane" },
+      { name = "foundry-domain" },
+      { name = "foundry-shared" },
+      { name = "foundry-web" },
+      { name = "foundry-worker" },
+      { name = "graph-lang" },
+      { name = "linux-capsule" },
+      { name = "template-core" },
+      { name = "xtask" },
+  ] },
+]
