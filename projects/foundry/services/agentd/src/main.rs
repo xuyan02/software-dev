@@ -1716,12 +1716,31 @@ mod tests {
         identifier && (name.contains('_') || TOOL_NAMES.contains(&name))
     }
 
+    /// The tool a `code` span names, if it names one.
+    ///
+    /// A span is normally the tool name alone (`` `task_links_list` ``), but the
+    /// instructions also write a whole call in one span
+    /// (`` `git_merge_request get_for_task` ``). Both forms name the tool in
+    /// their first word, so the first word is what this answers; a span whose
+    /// first word is not tool-shaped (`cargo build --release`) answers `None`.
+    /// Reading only the whole span would let a typo in the combined form - the
+    /// form the prompts use for `git_merge_request` - pass the registry test,
+    /// which is the failure the scan exists to catch.
+    fn tool_name_in_span(span: &str) -> Option<String> {
+        let span = span.trim();
+        if has_tool_name_shape(span) {
+            return Some(span.to_string());
+        }
+        let first = span.split_whitespace().next()?;
+        has_tool_name_shape(first).then(|| first.to_string())
+    }
+
     /// The tool names the shipped instructions ask a model to call.
     ///
     /// The scan is intentionally shallow: a fenced block is skipped (it holds
-    /// shell commands and payloads), then every inline `code` span that has a
-    /// tool-name shape is collected. It over-approximates - any other inline
-    /// identifier with an underscore has to be listed in `NOT_TOOLS` - because
+    /// shell commands and payloads), then every inline `code` span is asked for
+    /// the tool it names (see [`tool_name_in_span`]). It over-approximates - any
+    /// other tool-shaped first word has to be listed in `NOT_TOOLS` - because
     /// missing a referenced tool is the failure that matters here.
     fn tool_names_in_markdown(source: &str) -> BTreeSet<String> {
         let mut names = BTreeSet::new();
@@ -1740,10 +1759,12 @@ mod tests {
                 let Some(end) = after.find('`') else {
                     break;
                 };
-                let name = &after[..end];
+                let span = &after[..end];
                 rest = &after[end + 1..];
-                if has_tool_name_shape(name) && !NOT_TOOLS.contains(&name) {
-                    names.insert(name.to_string());
+                if let Some(name) = tool_name_in_span(span)
+                    && !NOT_TOOLS.contains(&name.as_str())
+                {
+                    names.insert(name);
                 }
             }
         }
@@ -1913,6 +1934,9 @@ mod tests {
             "1. `task_links_listt` 找到当前任务的 Issue。\n\
              2. `tasks_list`、`tasks_ready_list`、`read_file`、`write_file`、`edit_file`、`service_start`。\n\
              3. `issue_id` 是参数，不是工具。\n\
+             4. `git_merge_request get_for_task` 是一个调用，工具是第一个词；\n\
+                `git_merge_reqeust get_for_task` 里的拼写错误同样是一个名字。\n\
+             5. `cargo build --release` 的第一个词不是工具。\n\
              ```bash\n\
              `not_a_tool`\n\
              ```\n",
@@ -1925,6 +1949,8 @@ mod tests {
             "write_file",
             "edit_file",
             "service_start",
+            "git_merge_request",
+            "git_merge_reqeust",
         ] {
             assert!(
                 names.contains(name),
@@ -1932,6 +1958,8 @@ mod tests {
             );
         }
         assert!(!names.contains("issue_id"));
+        assert!(!names.contains("get_for_task"));
+        assert!(!names.contains("cargo"));
         assert!(!names.contains("not_a_tool"));
     }
 

@@ -23,7 +23,7 @@ pub struct AgentDefinition {
     /// itself is never stored in the database.
     pub api_key_env: String,
     pub system_prompt: String,
-    /// Tool names the process may register. Empty means the default set.
+    /// Tool names recorded with the definition. The runtime ignores the list.
     ///
     /// The agent runtime does not filter on this list yet: `agentd::build_tools`
     /// registers every implemented tool (the shell-backed ones only when the
