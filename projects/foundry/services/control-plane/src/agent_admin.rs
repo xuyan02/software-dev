@@ -4,7 +4,6 @@
 //! agents/templates and to create/assign agents for unassigned task roles.
 //! Human users do not configure agents.
 
-use crate::platform_agents;
 use crate::supervisor::AgentSupervisor;
 use foundry_adapter_postgres::PostgresStore;
 use foundry_app::{
@@ -13,8 +12,8 @@ use foundry_app::{
 };
 use foundry_domain::{
     Account, AccountKind, AccountRole, AccountStatus, Actor, AgentDefinition, AgentOverview,
-    AgentTemplateView, AssignAgentToTask, CreateAgentDefinition, CreateAgentFromTemplate,
-    ReadyTaskView, RoleKind, WorkflowVersionRef,
+    AssignAgentToTask, CreateAgentDefinition, CreateRoleAgent, ReadyTaskView, RoleKind,
+    WorkflowVersionRef,
 };
 use std::sync::Arc;
 use uuid::Uuid;
@@ -278,54 +277,23 @@ impl AgentAdminUseCases for PostgresAgentAdmin {
         Ok(self.store.list_ready_tasks(project_id).await?)
     }
 
-    async fn templates(
+    async fn create_role_agent(
         &self,
         actor: Actor,
-        role: Option<String>,
-    ) -> Result<Vec<AgentTemplateView>, ServiceError> {
-        self.require_admin(&actor).await?;
-        Ok(platform_agents::templates()
-            .iter()
-            .filter(|template| role.as_deref().is_none_or(|role| template.role == role))
-            .map(|template| AgentTemplateView {
-                id: template.id.to_string(),
-                name: template.name.to_string(),
-                role: template.role.to_string(),
-                description: template.description.to_string(),
-            })
-            .collect())
-    }
-
-    async fn create_from_template(
-        &self,
-        actor: Actor,
-        command: CreateAgentFromTemplate,
+        command: CreateRoleAgent,
     ) -> Result<AgentDefinition, ServiceError> {
         let account = self.require_admin(&actor).await?;
         let (project_id, workflow_id, role_name) = self
             .validate_task_role(command.task_id, &command.role)
             .await?;
         self.require_project_scope(&account, project_id).await?;
-        let template = platform_agents::template_for_role(&command.template_id, &command.role)
-            .ok_or_else(|| {
-                ServiceError::Validation(format!(
-                    "unknown agent template {} for {}",
-                    command.template_id, command.role
-                ))
-            })?;
-        if template.role != command.role {
-            return Err(ServiceError::Validation(format!(
-                "template {} fills {}, not {}",
-                template.id, template.role, command.role
-            )));
-        }
         let short = agent_handle_suffix();
         let handle = format!("agent-{short}");
         let password = new_session_token();
         let hash = hash_password(&password)?;
         let account = Account::new(
             handle.clone(),
-            template.name.to_string(),
+            command.role.clone(),
             AccountKind::Agent,
             AccountRole::Member,
             None,
@@ -333,11 +301,10 @@ impl AgentAdminUseCases for PostgresAgentAdmin {
         )
         .map_err(|error| ServiceError::Validation(error.to_string()))?;
 
-        let name = format!("{} {short}", template.name);
+        let name = format!("{} {short}", command.role);
         // The account, its project membership and its definition are written in one
         // transaction (and the "this project already has one for the role" check runs inside
-        // it): an account whose definition failed to insert is a login nobody can use, and
-        // the check-then-insert used to let two Dispatchers create two agents for one role.
+        // it): an account whose definition failed to insert is a login nobody can use.
         let definition = self
             .store
             .create_project_agent(
@@ -351,14 +318,12 @@ impl AgentAdminUseCases for PostgresAgentAdmin {
                     model_base_url: self.model_base_url.clone(),
                     model_name: self.model_name.clone(),
                     api_key_env: "OPENAI_API_KEY".to_string(),
-                    system_prompt: template.system_prompt.to_string(),
-                    tools: template.tools.iter().map(|tool| tool.to_string()).collect(),
-                    shell: template.shell,
-                    skills: template
-                        .skills
-                        .iter()
-                        .map(|skill| skill.to_string())
-                        .collect(),
+                    system_prompt: String::new(),
+                    // Every agent gets the same tools; the shell tool follows the
+                    // capsule the role's graph declares.
+                    tools: Vec::new(),
+                    shell: false,
+                    skills: Vec::new(),
                     enabled: true,
                 },
                 &name,

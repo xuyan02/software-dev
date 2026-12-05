@@ -7,8 +7,6 @@ use self::reconcile::reconcile_platform_agent_definitions;
 pub async fn ensure_project_agents(
     store: Arc<PostgresStore>,
     supervisor: Arc<AgentSupervisor>,
-    base_url: Option<String>,
-    model: Option<String>,
     has_api_key: bool,
 ) {
     loop {
@@ -22,9 +20,7 @@ pub async fn ensure_project_agents(
         tokio::time::sleep(Duration::from_secs(2)).await;
     }
 
-    let base_url = base_url.unwrap_or_else(|| "http://127.0.0.1:11434/v1".to_string());
-    let model = model.unwrap_or_else(|| "qwen2.5-coder".to_string());
-    reconcile_platform_agent_definitions(store.as_ref(), &supervisor, &base_url, &model).await;
+    reconcile_platform_agent_definitions(store.as_ref(), &supervisor).await;
 
     if !has_api_key {
         tracing::warn!(

@@ -19,11 +19,10 @@ pub struct CreateAgentDefinition {
 }
 
 #[derive(Debug, Clone)]
-pub struct CreateAgentFromTemplate {
+pub struct CreateRoleAgent {
     pub task_id: Uuid,
     /// Workflow role expected by the task, in `workflow_id:role` form.
     pub role: String,
-    pub template_id: String,
 }
 
 #[derive(Debug, Clone)]

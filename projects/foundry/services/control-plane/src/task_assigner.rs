@@ -9,7 +9,7 @@ use foundry_app::{
     AccountFilter, AccountRepository, AgentAdminUseCases, ServiceError, TaskUseCases,
 };
 use foundry_domain::{
-    Account, AccountKind, AccountRole, AccountStatus, AssignAgentToTask, CreateAgentFromTemplate,
+    Account, AccountKind, AccountRole, AccountStatus, AssignAgentToTask, CreateRoleAgent,
     OperationName, RoleKey, RoleKind, START_OPERATION,
 };
 use std::sync::Arc;
@@ -100,25 +100,12 @@ async fn assign_ready_tasks(
                         }
                     }
 
-                    let templates = agents
-                        .templates(actor.clone(), Some(role_key.clone()))
-                        .await?;
-                    let Some(template) = templates.first() else {
-                        tracing::warn!(
-                            task_id = %task.task_id,
-                            role = %role_key,
-                            "no agent template for role"
-                        );
-                        can_start = false;
-                        continue;
-                    };
                     let definition = agents
-                        .create_from_template(
+                        .create_role_agent(
                             actor.clone(),
-                            CreateAgentFromTemplate {
+                            CreateRoleAgent {
                                 task_id: task.task_id,
                                 role: role_key.clone(),
-                                template_id: template.id.clone(),
                             },
                         )
                         .await?;

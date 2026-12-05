@@ -5,8 +5,7 @@
 
 use crate::ServiceError;
 use foundry_domain::{
-    Actor, AgentDefinition, AgentOverview, AgentTemplateView, AssignAgentToTask,
-    CreateAgentFromTemplate, ReadyTaskView,
+    Actor, AgentDefinition, AgentOverview, AssignAgentToTask, CreateRoleAgent, ReadyTaskView,
 };
 use uuid::Uuid;
 
@@ -32,15 +31,10 @@ pub trait AgentAdminUseCases: Send + Sync {
         actor: Actor,
         project_id: Option<Uuid>,
     ) -> Result<Vec<ReadyTaskView>, ServiceError>;
-    async fn templates(
+    async fn create_role_agent(
         &self,
         actor: Actor,
-        role: Option<String>,
-    ) -> Result<Vec<AgentTemplateView>, ServiceError>;
-    async fn create_from_template(
-        &self,
-        actor: Actor,
-        command: CreateAgentFromTemplate,
+        command: CreateRoleAgent,
     ) -> Result<AgentDefinition, ServiceError>;
     async fn assign_task(
         &self,

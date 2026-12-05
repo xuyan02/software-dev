@@ -491,15 +491,11 @@ async fn main() -> anyhow::Result<()> {
     );
     let platform_store = Arc::clone(&store);
     let platform_supervisor = Arc::clone(&supervisor);
-    let platform_base = config.openai_base_url.clone();
-    let platform_model = config.openai_model.clone();
     let platform_has_key = config.openai_api_key.is_some();
     tokio::spawn(async move {
         platform_agents::ensure_project_agents(
             platform_store,
             platform_supervisor,
-            platform_base,
-            platform_model,
             platform_has_key,
         )
         .await;

@@ -37,12 +37,3 @@ pub struct AgentDefinition {
     #[serde(with = "time::serde::rfc3339")]
     pub updated_at: OffsetDateTime,
 }
-
-/// A template shown in the agent catalog.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct AgentTemplateView {
-    pub id: String,
-    pub name: String,
-    pub role: String,
-    pub description: String,
-}

@@ -150,6 +150,17 @@ impl gl::llm::Tool for FoundryTool {
 ///
 /// The future is not `Send` because graph-lang deliberately uses `Rc`; callers
 /// that need a `Send` future must run this on a dedicated thread.
+/// The capsule kinds a graph declares.
+pub async fn graph_capsules(path: &Path) -> Result<Vec<gl::def::CapsuleKind>, RunError> {
+    let builder =
+        gl::loader::GraphBuilder::new(std::sync::Arc::new(gl::loader::FileGraphRegistry::new()));
+    let graph = builder
+        .build(path)
+        .await
+        .map_err(|error| RunError::Graph(error.to_string()))?;
+    Ok(graph.capsules().to_vec())
+}
+
 pub async fn run_graph(
     name: &str,
     path: &Path,

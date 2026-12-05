@@ -14,28 +14,16 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 /// The graph file for a role, relative to the agent graph directory.
-pub fn graph_file_for_role(role: &str) -> Option<&'static str> {
-    Some(match role {
-        "triage:classifier" => "triage/classifier.graph",
-        "development_iteration:inspector" => "development_iteration/inspector.graph",
-        "development_iteration:planner" => "development_iteration/planner.graph",
-        "development_iteration:checker" => "development_iteration/checker.graph",
-        "code_develop:task_merge_request_creator" => {
-            "code_develop/task_merge_request_creator.graph"
-        }
-        "code_develop:task_developer" => "code_develop/task_developer.graph",
-        "code_develop:reviewer_l1" => "code_develop/reviewer_l1.graph",
-        "code_develop:reviewer_l2" => "code_develop/reviewer_l2.graph",
-        "code_develop:reviewer_l3" => "code_develop/reviewer_l3.graph",
-        "code_develop:reviewer_l4" => "code_develop/reviewer_l4.graph",
-        "code_develop:task_merger" => "code_develop/task_merger.graph",
-        "code_develop:resolver" => "code_develop/resolver.graph",
-        "code_review_l1_full:reviewer" => "code_review_l1_full/reviewer.graph",
-        "code_review_l2_full:reviewer" => "code_review_l2_full/reviewer.graph",
-        "code_review_l3_full:reviewer" => "code_review_l3_full/reviewer.graph",
-        "code_review_l4_full:reviewer" => "code_review_l4_full/reviewer.graph",
-        _ => return None,
-    })
+///
+/// A role key is `{workflow}:{role}`, so the graph is
+/// `agents/{workflow}/{role}.graph`. The workflow's role declaration is the
+/// only place a role is named; there is no separate role-to-graph table.
+pub fn graph_file_for_role(role: &str) -> Option<String> {
+    let (workflow, role_name) = role.split_once(':')?;
+    if workflow.is_empty() || role_name.is_empty() {
+        return None;
+    }
+    Some(format!("{workflow}/{role_name}.graph"))
 }
 
 #[derive(Debug, Clone)]

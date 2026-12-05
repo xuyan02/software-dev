@@ -421,14 +421,6 @@ pub fn router(state: AppState) -> Router {
             get(routes::dispatch_ready_tasks),
         )
         .route(
-            "/api/v1/agent-dispatch/templates",
-            get(routes::dispatch_templates),
-        )
-        .route(
-            "/api/v1/agent-dispatch/create",
-            post(routes::dispatch_create),
-        )
-        .route(
             "/api/v1/agent-dispatch/assign",
             post(routes::dispatch_assign),
         )

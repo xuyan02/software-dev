@@ -18,7 +18,7 @@ use foundry_agent_runtime::{
     IssueTransitionTool, IssueTriageBatchTool, IssueTriageResultTool, ProjectTool, Shell,
     ShellOutput, ShellTool, TaskAddLinkTool, TaskAllowedOperationsTool, TaskChildrenTool,
     TaskCommentTool, TaskCreateFollowUpTool, TaskGetTool, TaskHistoryTool, TaskOperationTool,
-    TaskSpawnChildrenTool, ToolError, ToolRegistry, compose_system_prompt,
+    TaskSpawnChildrenTool, ToolError, ToolRegistry,
 };
 use foundry_domain::{AgentDefinition, AgentdCommand, AgentdReply, CapsuleProfile};
 use graph_lang::llm::{OpenAiCompatibleConfig, OpenAiCompatibleModel, ProviderProfile};
@@ -454,8 +454,13 @@ async fn prepare_worker(
     ));
     let model = Arc::new(OpenAiCompatibleModel::new(model_config)?);
 
+    let relative = foundry_agent_runtime::graph_file_for_role(&definition.role)
+        .ok_or_else(|| anyhow::anyhow!("role {} has no agent graph", definition.role))?;
+    let capsules =
+        foundry_agent_runtime::graph_runtime::graph_capsules(&agents_dir().join(relative)).await?;
+    let needs_shell = capsules.contains(&graph_lang::def::CapsuleKind::Shell);
     let capsule_profile = CapsuleProfile::Cli;
-    let shell = if definition.shell {
+    let shell = if needs_shell {
         let shell = create_shell(&config, agent_id, capsule_profile).await?;
         install_arche_credential(&config, &definition, &token, &shell).await?;
         install_git_credential(&config, &definition, &token, &shell).await?;
@@ -468,7 +473,7 @@ async fn prepare_worker(
         agent = %definition.name,
         agent_id = %agent_id,
         role = %definition.role,
-        shell = definition.shell,
+        shell = needs_shell,
         "agent worker starting"
     );
 
@@ -1072,28 +1077,11 @@ async fn execute_task(
         token,
         task.project_id.to_string(),
     ));
-    // `build_tools`/`build_runtime`/`system_prompt_for` all mean the same thing when they
-    // fail - this round did not start - so they report it the same way the credential paths
-    // below do. Left as bare `?` they were the one early exit that reported nothing:
-    // `scan_assigned_tasks` already recorded the fingerprint, the task's stage/state never
-    // changed, and a `design_baseline`/`code_summary_group` task stayed in its stage with a
-    // single warn line instead of a visible failure (`build_runtime` refuses "role needs a
-    // shell but the definition says `shell = false`", which an admin can save).
-    let tools = match build_tools(definition, &client, shell.clone()) {
-        Ok(tools) => tools,
-        Err(error) => {
-            return Err(error);
-        }
-    };
-    let runtime = match build_runtime(definition, model, tools) {
-        Ok(runtime) => runtime,
-        Err(error) => {
-            return Err(error);
-        }
-    };
+    let tools = build_tools(&client, shell.clone());
+    let runtime = build_runtime(definition, model, tools)?;
 
     let mut credential_refresh: Option<GitCredentialRefresher> = None;
-    if definition.shell {
+    if shell.is_some() {
         let Some(shell) = shell.as_ref() else {
             anyhow::bail!("shell agent has no shell");
         };
@@ -1134,15 +1122,13 @@ async fn execute_task(
     }
 
     let task_id = task.task_id.to_string();
-    // A configured skill that no longer exists fails here (`skills::compose_system_prompt`
-    // refuses to drop one silently), and so does a definition whose prompt cannot be read.
-    // The task credentials are already in the shell at this point, so they are cleared
-    // before the round is reported as not started.
+    // The task credentials are already in the shell at this point, so they are
+    // cleared before a round that cannot start is reported.
     let system_prompt = match system_prompt_for(definition) {
         Ok(prompt) => prompt,
         Err(error) => {
             drop(credential_refresh);
-            if definition.shell {
+            if shell.is_some() {
                 clear_task_credentials(shell.as_ref()).await;
             }
             return Err(anyhow::anyhow!(error));
@@ -1178,7 +1164,7 @@ async fn execute_task(
     }
 
     drop(credential_refresh);
-    if definition.shell {
+    if shell.is_some() {
         clear_task_credentials(shell.as_ref()).await;
     }
     Ok(())
@@ -1479,8 +1465,7 @@ fn system_prompt_for(definition: &AgentDefinition) -> Result<String, String> {
         definition.name,
         definition.role
     );
-    let base = format!("{identity}{}", definition.system_prompt);
-    compose_system_prompt(&base, &definition.skills).map_err(|error| error.to_string())
+    Ok(format!("{identity}{}", definition.system_prompt))
 }
 
 #[cfg(unix)]
@@ -1507,14 +1492,9 @@ fn truncate(text: &str, limit: usize) -> String {
     truncated
 }
 
-fn build_runtime(
-    definition: &AgentDefinition,
-    model: Arc<OpenAiCompatibleModel>,
-    tools: ToolRegistry,
-) -> anyhow::Result<AgentRuntime> {
-    let relative = foundry_agent_runtime::graph_file_for_role(&definition.role)
-        .ok_or_else(|| anyhow::anyhow!("role {} has no agent graph", definition.role))?;
-    let directory = std::env::var("FOUNDRY_AGENT_DIR")
+/// The directory that holds every agent graph.
+fn agents_dir() -> PathBuf {
+    std::env::var("FOUNDRY_AGENT_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|_| {
             if Path::new("agents").is_dir() {
@@ -1522,99 +1502,53 @@ fn build_runtime(
             } else {
                 PathBuf::from("projects/foundry/agents")
             }
-        });
+        })
+}
+
+fn build_runtime(
+    definition: &AgentDefinition,
+    model: Arc<OpenAiCompatibleModel>,
+    tools: ToolRegistry,
+) -> anyhow::Result<AgentRuntime> {
+    let relative = foundry_agent_runtime::graph_file_for_role(&definition.role)
+        .ok_or_else(|| anyhow::anyhow!("role {} has no agent graph", definition.role))?;
     let model: Arc<dyn graph_lang::llm::ModelGateway + Send + Sync> = model;
     Ok(AgentRuntime::new(
         definition.role.clone(),
-        directory.join(relative),
+        agents_dir().join(relative),
         model,
         Arc::new(tools),
     ))
 }
 
-fn build_tools(
-    definition: &AgentDefinition,
-    client: &Arc<FoundryClient>,
-    shell: Option<Arc<dyn Shell>>,
-) -> anyhow::Result<ToolRegistry> {
+/// Every agent gets the same tools. Whether the shell tool exists depends on
+/// the capsule the role's graph declares, not on the agent definition.
+fn build_tools(client: &Arc<FoundryClient>, shell: Option<Arc<dyn Shell>>) -> ToolRegistry {
     let mut tools = ToolRegistry::new();
     let _ = tools.register(Arc::new(ProjectTool::new(Arc::clone(client))));
-
-    for tool in &definition.tools {
-        match tool.as_str() {
-            "task_get" => {
-                let _ = tools.register(Arc::new(TaskGetTool::new(Arc::clone(client))));
-            }
-            "task_allowed_operations" => {
-                let _ =
-                    tools.register(Arc::new(TaskAllowedOperationsTool::new(Arc::clone(client))));
-            }
-            "task_operation" => {
-                let _ = tools.register(Arc::new(TaskOperationTool::new(Arc::clone(client))));
-            }
-            "task_comment" => {
-                let _ = tools.register(Arc::new(TaskCommentTool::new(Arc::clone(client))));
-            }
-            "task_history" => {
-                let _ = tools.register(Arc::new(TaskHistoryTool::new(Arc::clone(client))));
-            }
-            "task_children" => {
-                let _ = tools.register(Arc::new(TaskChildrenTool::new(Arc::clone(client))));
-            }
-            "task_spawn_children" => {
-                let _ = tools.register(Arc::new(TaskSpawnChildrenTool::new(Arc::clone(client))));
-            }
-            "task_create_follow_up" => {
-                let _ = tools.register(Arc::new(TaskCreateFollowUpTool::new(Arc::clone(client))));
-            }
-            "task_add_link" => {
-                let _ = tools.register(Arc::new(TaskAddLinkTool::new(Arc::clone(client))));
-            }
-            "issue_get" => {
-                let _ = tools.register(Arc::new(IssueGetTool::new(Arc::clone(client))));
-            }
-            "issue_comment" => {
-                let _ = tools.register(Arc::new(IssueCommentTool::new(Arc::clone(client))));
-            }
-            "issue_create" => {
-                let _ = tools.register(Arc::new(IssueCreateTool::new(Arc::clone(client))));
-            }
-            "issue_list" => {
-                let _ = tools.register(Arc::new(IssueListTool::new(Arc::clone(client))));
-            }
-            "issue_triage_batch" => {
-                let _ = tools.register(Arc::new(IssueTriageBatchTool::new(Arc::clone(client))));
-            }
-            "issue_triage_result" => {
-                let _ = tools.register(Arc::new(IssueTriageResultTool::new(Arc::clone(client))));
-            }
-            "issue_transition" => {
-                let _ = tools.register(Arc::new(IssueTransitionTool::new(Arc::clone(client))));
-            }
-            "development_pool_batch" => {
-                let _ = tools.register(Arc::new(DevelopmentPoolBatchTool::new(Arc::clone(client))));
-            }
-            "git_merge_request" => {
-                let _ = tools.register(Arc::new(GitMergeRequestTool::new(Arc::clone(client))));
-            }
-            "code" => {
-                let _ = tools.register(Arc::new(CodeTool::new(Arc::clone(client))));
-            }
-            _ => {}
-        }
-    }
-
-    if definition.shell || definition.tools.iter().any(|tool| tool == "shell") {
-        let shell = shell.ok_or_else(|| {
-            anyhow::anyhow!(
-                "agent {} requires a shell but agentd did not create one",
-                definition.name
-            )
-        })?;
+    let _ = tools.register(Arc::new(TaskGetTool::new(Arc::clone(client))));
+    let _ = tools.register(Arc::new(TaskAllowedOperationsTool::new(Arc::clone(client))));
+    let _ = tools.register(Arc::new(TaskOperationTool::new(Arc::clone(client))));
+    let _ = tools.register(Arc::new(TaskCommentTool::new(Arc::clone(client))));
+    let _ = tools.register(Arc::new(TaskHistoryTool::new(Arc::clone(client))));
+    let _ = tools.register(Arc::new(TaskChildrenTool::new(Arc::clone(client))));
+    let _ = tools.register(Arc::new(TaskSpawnChildrenTool::new(Arc::clone(client))));
+    let _ = tools.register(Arc::new(TaskCreateFollowUpTool::new(Arc::clone(client))));
+    let _ = tools.register(Arc::new(TaskAddLinkTool::new(Arc::clone(client))));
+    let _ = tools.register(Arc::new(IssueGetTool::new(Arc::clone(client))));
+    let _ = tools.register(Arc::new(IssueCommentTool::new(Arc::clone(client))));
+    let _ = tools.register(Arc::new(IssueCreateTool::new(Arc::clone(client))));
+    let _ = tools.register(Arc::new(IssueListTool::new(Arc::clone(client))));
+    let _ = tools.register(Arc::new(IssueTriageBatchTool::new(Arc::clone(client))));
+    let _ = tools.register(Arc::new(IssueTriageResultTool::new(Arc::clone(client))));
+    let _ = tools.register(Arc::new(IssueTransitionTool::new(Arc::clone(client))));
+    let _ = tools.register(Arc::new(DevelopmentPoolBatchTool::new(Arc::clone(client))));
+    let _ = tools.register(Arc::new(GitMergeRequestTool::new(Arc::clone(client))));
+    let _ = tools.register(Arc::new(CodeTool::new(Arc::clone(client))));
+    if let Some(shell) = shell {
         let _ = tools.register(Arc::new(ShellTool::new(shell)));
     }
-
-    Ok(tools)
+    tools
 }
 
 #[cfg(test)]

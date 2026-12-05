@@ -7,8 +7,7 @@
 
 use foundry_app::{AgentAdminUseCases, ServiceError};
 use foundry_domain::{
-    Actor, AgentDefinition, AgentOverview, AgentTemplateView, AssignAgentToTask,
-    CreateAgentFromTemplate, ReadyTaskView,
+    Actor, AgentDefinition, AgentOverview, AssignAgentToTask, CreateRoleAgent, ReadyTaskView,
 };
 use uuid::Uuid;
 
@@ -49,18 +48,10 @@ impl AgentAdminUseCases for MemoryAgentAdmin {
         Ok(Vec::new())
     }
 
-    async fn templates(
+    async fn create_role_agent(
         &self,
         _actor: Actor,
-        _role: Option<String>,
-    ) -> Result<Vec<AgentTemplateView>, ServiceError> {
-        Ok(Vec::new())
-    }
-
-    async fn create_from_template(
-        &self,
-        _actor: Actor,
-        _command: CreateAgentFromTemplate,
+        _command: CreateRoleAgent,
     ) -> Result<AgentDefinition, ServiceError> {
         Err(ServiceError::Forbidden(
             "agent dispatch is not available in the memory adapter".to_string(),

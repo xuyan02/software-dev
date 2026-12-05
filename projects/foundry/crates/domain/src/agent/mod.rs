@@ -14,10 +14,8 @@ mod process;
 mod task_view;
 
 pub use binding::AgentBinding;
-pub use command::{
-    AssignAgentToTask, CreateAgentBinding, CreateAgentDefinition, CreateAgentFromTemplate,
-};
+pub use command::{AssignAgentToTask, CreateAgentBinding, CreateAgentDefinition, CreateRoleAgent};
 pub use control::{AgentdCommand, AgentdReply};
-pub use definition::{AgentDefinition, AgentTemplateView};
+pub use definition::AgentDefinition;
 pub use process::{AgentOverview, AgentProcess};
 pub use task_view::{AssignedAgentView, ReadyTaskRoleView, ReadyTaskView};

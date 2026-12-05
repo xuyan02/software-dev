@@ -2,19 +2,18 @@ use crate::ApiError;
 use crate::auth::{self, ApiSession, WebAccountSession, WebSession};
 use crate::dto::{
     AccountUpdateForm, AddMemberForm, AddMemberRequest, AddTaskLinkRequest, AgentListQuery,
-    AgentTemplateQuery, AssignAgentRequest, BindTaskActorRequest, CommentIssueForm,
-    CommentIssueRequest, CreateAccountRequest, CreateAgentFromTemplateRequest,
-    CreateInspectionRequest, CreateIssueRequest, CreateMergeRequestForm, CreateMergeRequestRequest,
-    CreateProjectRequest, CreateTriggerRequest, CreateWorkflowRequest, DeleteArcheBranchRequest,
-    FollowUpTaskRequest, IssueListQuery, IssueTransitionForm, LoginForm, LoginQuery, LoginRequest,
-    LoginResponse, MemberRoleForm, MergeRequestCommentForm, MergeRequestOperationForm,
-    NewAccountForm, NewInspectionForm, NewIssueForm, NewProjectForm, NewTriggerForm,
-    NewWorkflowForm, PageQuery, ProjectUpdateForm, PublishWorkflowForm, RenameWorkflowForm,
-    RenameWorkflowRequest, SaveDraftRequest, SelectProjectForm, SetMemberIdentityRequest,
-    SetMemberRoleRequest, SetupAdminForm, SetupLoginForm, SpawnChildTasksRequest,
-    TaskCommentRequest, TaskListQuery, TaskOperationForm, TaskOperationRequest,
-    TransitionIssueRequest, TriageIssueRequest, UpdateAccountRequest, UpdateProjectRequest,
-    UpdateTriggerRequest, ValidateWorkflowRequest,
+    AssignAgentRequest, BindTaskActorRequest, CommentIssueForm, CommentIssueRequest,
+    CreateAccountRequest, CreateInspectionRequest, CreateIssueRequest, CreateMergeRequestForm,
+    CreateMergeRequestRequest, CreateProjectRequest, CreateTriggerRequest, CreateWorkflowRequest,
+    DeleteArcheBranchRequest, FollowUpTaskRequest, IssueListQuery, IssueTransitionForm, LoginForm,
+    LoginQuery, LoginRequest, LoginResponse, MemberRoleForm, MergeRequestCommentForm,
+    MergeRequestOperationForm, NewAccountForm, NewInspectionForm, NewIssueForm, NewProjectForm,
+    NewTriggerForm, NewWorkflowForm, PageQuery, ProjectUpdateForm, PublishWorkflowForm,
+    RenameWorkflowForm, RenameWorkflowRequest, SaveDraftRequest, SelectProjectForm,
+    SetMemberIdentityRequest, SetMemberRoleRequest, SetupAdminForm, SetupLoginForm,
+    SpawnChildTasksRequest, TaskCommentRequest, TaskListQuery, TaskOperationForm,
+    TaskOperationRequest, TransitionIssueRequest, TriageIssueRequest, UpdateAccountRequest,
+    UpdateProjectRequest, UpdateTriggerRequest, ValidateWorkflowRequest,
 };
 use crate::error::workflow_error;
 use axum::Form;
@@ -750,31 +749,6 @@ pub async fn dispatch_ready_tasks(
         state
             .agents
             .ready_tasks(account.actor(), query.project_id)
-            .await?,
-    ))
-}
-
-pub async fn dispatch_templates(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Query(query): Query<AgentTemplateQuery>,
-) -> Result<Json<Vec<foundry_domain::AgentTemplateView>>, ApiError> {
-    let account = auth::api_account(&state, &headers).await?;
-    Ok(Json(
-        state.agents.templates(account.actor(), query.role).await?,
-    ))
-}
-
-pub async fn dispatch_create(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Json(body): Json<CreateAgentFromTemplateRequest>,
-) -> Result<Json<foundry_domain::AgentDefinition>, ApiError> {
-    let account = auth::api_account(&state, &headers).await?;
-    Ok(Json(
-        state
-            .agents
-            .create_from_template(account.actor(), body.into_command())
             .await?,
     ))
 }
@@ -4745,12 +4719,16 @@ pub async fn create_git_merge_request(
             .get(project_id, task_id, TaskViewer::system())
             .await?;
     }
-    // The merge request names a branch in the hosted repository. Create it at
-    // the base ref when it does not exist yet, and record the resolved commits
-    // instead of letting a ref name (such as `master`) into the row.
+    // A task's merge request names a branch that has to exist in the hosted
+    // repository. Create it at the base ref when it does not exist yet, and
+    // record resolved commits instead of letting a ref name (such as `master`)
+    // into the row.
     let mut base_commit = body.base_commit;
     let mut head_commit = body.head_commit;
-    if !body.source_branch.trim().is_empty() && !base_commit.trim().is_empty() {
+    if body.task_id.is_some()
+        && !body.source_branch.trim().is_empty()
+        && !base_commit.trim().is_empty()
+    {
         let branch = state
             .code
             .ensure_branch(project_id, &body.source_branch, &base_commit)

@@ -551,35 +551,6 @@ impl FoundryClient {
         self.get(&url).await
     }
 
-    pub async fn dispatch_templates(&self, role: &str) -> Result<Value, FoundryError> {
-        self.get(&format!(
-            "{}/api/v1/agent-dispatch/templates?role={role}",
-            self.base_url.trim_end_matches('/')
-        ))
-        .await
-    }
-
-    pub async fn create_agent_from_template(
-        &self,
-        task_id: Uuid,
-        role: &str,
-        template_id: &str,
-    ) -> Result<Value, FoundryError> {
-        self.post(
-            &format!(
-                "{}/api/v1/agent-dispatch/create",
-                self.base_url.trim_end_matches('/')
-            ),
-            serde_json::json!({
-                "task_id": task_id,
-                "role": role,
-                "template_id": template_id,
-            }),
-            None,
-        )
-        .await
-    }
-
     pub async fn assign_agent(
         &self,
         task_id: Uuid,
