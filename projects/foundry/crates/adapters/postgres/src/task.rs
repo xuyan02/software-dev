@@ -1543,7 +1543,7 @@ pub(crate) async fn insert_task(
 /// `tasks.parent_id` and `task_dependencies.depends_on_task_id` are keyed to `(id,
 /// project_id)`, so one `foreign_key_violation` on those keys covers two answers the memory
 /// adapter tells apart: a task that is not there (`NotFound`) and one of another project
-/// (`Invalid`, `MemoryTasks::write_task`). Both columns are still covered by their older
+/// (`Invalid`, `InMemoryStore::write_task`). Both columns are still covered by their older
 /// single-column key from 0006 as well, so a missing task violates two constraints and
 /// Postgres reports whichever trigger fires first - the constraint name alone cannot say
 /// which of the two answers applies. The rows are looked up here instead, in the order
