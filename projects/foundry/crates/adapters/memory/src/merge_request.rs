@@ -380,7 +380,7 @@ mod tests {
     ///
     /// The request's task is a task row like any other (`arche_merge_requests.task_id
     /// references tasks (id)`), so the call has to answer the question `tasks.parent_id`
-    /// asks before it writes anything: `MemoryTasks::write_task` answers `NotFound`. Postgres
+    /// asks before it writes anything: `InMemoryStore::write_task` answers `NotFound`. Postgres
     /// used to leave this write path to the two keys of 0086, where a missing parent and a
     /// parent of another project share one `foreign_key_violation` (and 0006's single-column
     /// key fires as well), so the answer depended on which constraint fired first.
