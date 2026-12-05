@@ -159,7 +159,8 @@ pub fn run_lua(source: &str, context: LuaContext<'_>) -> Result<LuaOutcome, Stri
         .map_err(lua_error)?;
 
     let counts = context.child_counts.clone();
-    let count_functions: [(&str, fn(&ChildCounts) -> i64); 4] = [
+    type CountFn = fn(&ChildCounts) -> i64;
+    let count_functions: [(&str, CountFn); 4] = [
         ("count_children", all_children),
         ("count_active_children", active_children),
         ("count_failed_children", failed_children),
@@ -167,9 +168,12 @@ pub fn run_lua(source: &str, context: LuaContext<'_>) -> Result<LuaOutcome, Stri
     ];
     for (name, pick) in count_functions {
         let counts = counts.clone();
+        // No workflow argument counts every child of the task; the argument
+        // narrows the count to one workflow.
         let function = lua
-            .create_function(move |_, workflow: String| {
-                Ok(counts.get(&workflow).map(pick).unwrap_or(0))
+            .create_function(move |_, workflow: Option<String>| match workflow {
+                Some(workflow) => Ok(counts.get(&workflow).map(pick).unwrap_or(0)),
+                None => Ok(counts.values().map(pick).sum()),
             })
             .map_err(lua_error)?;
         globals.set(name, function).map_err(lua_error)?;

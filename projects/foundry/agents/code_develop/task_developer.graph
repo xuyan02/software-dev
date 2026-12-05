@@ -65,7 +65,7 @@ def fn foundry.agent.code.publish {
     head_commit = head,
     body = patch
   })
-  tool("task_operation", { task_id = ctx.state.task_id, operation = "develop:completed" })
+  tool("task", { action = "operation", task_id = ctx.state.task_id, operation = "develop:completed" })
   return input
   """
 }

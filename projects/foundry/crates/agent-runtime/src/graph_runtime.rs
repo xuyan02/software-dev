@@ -58,9 +58,7 @@ impl gl::runtime::ToolRuntime for FoundryToolRuntime {
         if output.is_error {
             return Err(output.content);
         }
-        Ok(output
-            .structured
-            .unwrap_or_else(|| Value::String(output.content)))
+        Ok(output.structured.unwrap_or(Value::String(output.content)))
     }
 }
 

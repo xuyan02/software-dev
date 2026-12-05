@@ -112,40 +112,49 @@ async fn assign_ready_tasks(
                         continue;
                     }
                     let role_key = format!("{}:{}", task.workflow, role.name);
-                    let existing = project_agents
+                    // Agents of one role form a pool: try each idle agent and
+                    // only create another one when all of them are busy. The
+                    // cap keeps a project from growing agents without bound.
+                    const MAX_AGENTS_PER_ROLE: usize = 10;
+                    let role_agents: Vec<Uuid> = project_agents
                         .iter()
-                        .find(|definition| definition.enabled && definition.role == role_key)
-                        .map(|definition| definition.id);
-
-                    // A project has one enabled agent per role, and that agent
-                    // can serve one active task at a time. If it is busy, this
-                    // task waits instead of failing the sweep; the next sweep
-                    // tries again once the active task finishes.
-                    if let Some(agent_id) = existing {
+                        .filter(|definition| definition.enabled && definition.role == role_key)
+                        .map(|definition| definition.id)
+                        .collect();
+                    let mut assigned = false;
+                    for agent_id in &role_agents {
                         match agents
                             .assign_task(
                                 actor.clone(),
                                 AssignAgentToTask {
                                     task_id: task.task_id,
                                     role: role_key.clone(),
-                                    agent_definition_id: agent_id,
+                                    agent_definition_id: *agent_id,
                                 },
                             )
                             .await
                         {
-                            Ok(()) => continue,
+                            Ok(()) => {
+                                assigned = true;
+                                break;
+                            }
                             Err(error)
                                 if error
                                     .to_string()
                                     .contains("already assigned to an active task") =>
                             {
-                                can_start = false;
                                 continue;
                             }
                             Err(error) => return Err(error),
                         }
                     }
-
+                    if assigned {
+                        continue;
+                    }
+                    if role_agents.len() >= MAX_AGENTS_PER_ROLE {
+                        can_start = false;
+                        continue;
+                    }
                     let definition = agents
                         .create_role_agent(
                             actor.clone(),

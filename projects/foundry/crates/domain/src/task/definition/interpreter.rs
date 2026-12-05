@@ -453,13 +453,12 @@ impl DefinitionWorkflow {
         event: Option<EventData<'_>>,
         mut conn: Option<&mut sqlx::PgConnection>,
     ) -> Result<(), TaskError> {
-        if let Some(spec) = stage.events.iter().find(|event| event.event == kind) {
-            if self
+        if let Some(spec) = stage.events.iter().find(|event| event.event == kind)
+            && self
                 .run_lua_source(ctx, stage, &spec.action, event.clone(), reborrow(&mut conn))
                 .await?
-            {
-                return Ok(());
-            }
+        {
+            return Ok(());
         }
         self.run_lua_actions(ctx, stage, event, reborrow(&mut conn))
             .await?;
@@ -598,9 +597,10 @@ impl DefinitionWorkflow {
         Ok(true)
     }
 
-    /// A wait stage runs its Lua once no direct child is pending or running.
-    /// The code must move the task; otherwise it would run again on the next
-    /// child event and repeat its side effects.
+    /// A wait stage runs its Lua once at most `max_active` direct children are
+    /// pending or running (`0` when the stage did not set it). The code must
+    /// move the task; otherwise it would run again on the next child event and
+    /// repeat its side effects.
     async fn run_wait_stage(
         &self,
         ctx: &mut WorkflowContext<'_>,
@@ -620,6 +620,7 @@ impl DefinitionWorkflow {
             .filter(|child| matches!(child.state, TaskState::Pending | TaskState::InProgress))
             .map(|child| child.task_id)
             .collect();
+        let max_active = stage.wait_for_children_max_active.unwrap_or(0) as i64;
         let stored_active: i64 = match conn.as_deref_mut() {
             Some(conn) => sqlx::query_scalar::<_, i64>(
                 "select count(*) from tasks where parent_id = $1 \
@@ -637,7 +638,7 @@ impl DefinitionWorkflow {
                 .filter(|child| !created.contains(&child.task_id))
                 .count() as i64,
         };
-        if !created.is_empty() || stored_active > 0 {
+        if stored_active + created.len() as i64 > max_active {
             return Ok(false);
         }
         if !self

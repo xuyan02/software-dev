@@ -6,8 +6,7 @@ use foundry_app::{RepoError, TaskCommand, TaskDispatchError};
 use foundry_domain::{
     Account, AccountKind, Actor, ChildState, DomainEvent, DomainEventKind, Issue, IssueKind,
     IssuePool, IssueSource, IssueSourceKind, IssueStatus, TaskActorDAO, TaskAggregate, TaskDAO,
-    TaskEvent, TaskIssueCreate, TaskLink, TaskLinkKind, TaskLinkRelation, TaskMutation, TaskState,
-    TransitionEvidence,
+    TaskEvent, TaskIssueCreate, TaskMutation, TaskState, TransitionEvidence,
 };
 use serde_json::json;
 use std::sync::{Arc, Weak};
@@ -77,7 +76,8 @@ impl InMemoryStore {
         // that, instead of assigning the whole copy over the live store. The view numbers its
         // appends above the live store's last number, which is this boundary.
         let events_base = state.seq_base();
-        let mut new_issues: Vec<(foundry_domain::Issue, foundry_domain::TaskLink)> = Vec::new();
+        // (Issue, task id it is bound to by an issue_task_relation)
+        let mut new_issues: Vec<(foundry_domain::Issue, Uuid)> = Vec::new();
         // The tasks this partition creates. Recorded from the mutations instead of being
         // inferred from the snapshot at write-back time: the snapshot is the whole store, so
         // "in the snapshot, not in the live store" also holds the tasks another writer deleted
@@ -164,20 +164,61 @@ impl InMemoryStore {
         if !store.tasks.contains_key(&task_id) {
             return Ok(());
         }
-        // Links are inserted first: `insert_link` is the only step here that can fail
-        // (`RepoError::Duplicate`), and a failure has to leave none of this partition's rows
-        // behind - a retry rebuilds the issues with fresh ids, so a leftover copy would be
-        // added to rather than replaced (`build_task_issues`).
+        // Relations are inserted first: they are the only step here that can
+        // fail (`RepoError::Duplicate`), and a failure has to leave none of
+        // this partition's rows behind - a retry rebuilds the issues with fresh
+        // ids, so a leftover copy would be added to rather than replaced
+        // (`build_task_issues`).
         {
-            let mut links = self.task_links.write().expect("lock poisoned");
-            for (_, link) in &new_issues {
-                links.insert_link(link)?;
+            let mut relations = self.issue_task_relations.write().expect("lock poisoned");
+            for (issue, task_id) in &new_issues {
+                if relations
+                    .iter()
+                    .any(|relation| relation.issue_id == issue.id && relation.released_at.is_none())
+                {
+                    return Err(RepoError::Duplicate(format!("issue {}", issue.id)).into());
+                }
+                relations.push(foundry_domain::IssueTaskRelation {
+                    id: Uuid::now_v7(),
+                    issue_id: issue.id,
+                    task_id: *task_id,
+                    created_at: OffsetDateTime::now_utc(),
+                    released_at: None,
+                });
             }
         }
         {
             let mut issues = self.issues.write().expect("lock poisoned");
             for (issue, _) in &new_issues {
                 issues.insert(issue.id, issue.clone());
+            }
+        }
+        // The Postgres adapter does this with a trigger: a task that reaches a
+        // terminal state releases the relations it still holds.
+        if matches!(
+            aggregate.task.state,
+            TaskState::Completed | TaskState::Failed
+        ) {
+            let now = OffsetDateTime::now_utc();
+            for relation in self
+                .issue_task_relations
+                .write()
+                .expect("lock poisoned")
+                .iter_mut()
+            {
+                if relation.task_id == task_id && relation.released_at.is_none() {
+                    relation.released_at = Some(now);
+                }
+            }
+            for relation in self
+                .code_comment_task_relations
+                .write()
+                .expect("lock poisoned")
+                .iter_mut()
+            {
+                if relation.task_id == task_id && relation.released_at.is_none() {
+                    relation.released_at = Some(now);
+                }
             }
         }
         store.merge_partition(
@@ -324,16 +365,13 @@ impl InMemoryStore {
     pub(crate) fn build_task_issues(
         task: &TaskDAO,
         issues: &[TaskIssueCreate],
-    ) -> Result<Vec<(Issue, TaskLink)>, RepoError> {
+    ) -> Result<Vec<(Issue, Uuid)>, RepoError> {
         let mut built = Vec::with_capacity(issues.len());
         for spec in issues {
             let kind = IssueKind::parse(&spec.kind)
                 .ok_or_else(|| RepoError::Invalid(format!("unknown issue kind {:?}", spec.kind)))?;
-            let relation = TaskLinkRelation::parse(&spec.relation).ok_or_else(|| {
-                RepoError::Invalid(format!("unknown link relation {:?}", spec.relation))
-            })?;
-            // The link points at the task the issue was asked for; the source reference always
-            // names the task whose mutation asked for it.
+            // The relation points at the task the issue was asked for; the
+            // source reference always names the task whose mutation asked for it.
             let link_task_id = spec.link_task_id.unwrap_or(task.id);
             let mut issue = Issue::new(
                 task.project_id,
@@ -362,20 +400,7 @@ impl InMemoryStore {
                     )
                     .map_err(|error| RepoError::Invalid(error.to_string()))?;
             }
-            let link = TaskLink {
-                id: Uuid::now_v7(),
-                task_id: link_task_id,
-                kind: TaskLinkKind::Issue,
-                target_id: Some(issue.id),
-                url: None,
-                title: issue.title.clone(),
-                relation,
-                active: true,
-                created_by: Actor::System,
-                created_at: OffsetDateTime::now_utc(),
-                metadata: serde_json::json!({}),
-            };
-            built.push((issue, link));
+            built.push((issue, link_task_id));
         }
         Ok(built)
     }

@@ -23,8 +23,8 @@ use foundry_app::{
     AccountService, AgentAdminUseCases, ArcheGateway, AuthService, GitMergeRequestRepository,
     GitMergeRequestService, IssueService, MergeRequestRepository, MergeRequestService, NewTask,
     ProjectFilter, ProjectRepository, ProjectService, ProjectUseCases, TaskCommand, TaskDispatcher,
-    TaskFilter, TaskLinkService, TaskLinkUseCases, TaskRepository, TaskService, TaskUseCases,
-    TaskViewer, TriggerService, TriggerUseCases, WorkflowCatalog, WorkflowService,
+    TaskFilter, TaskRelationService, TaskRelationUseCases, TaskRepository, TaskService,
+    TaskUseCases, TaskViewer, TriggerService, TriggerUseCases, WorkflowCatalog, WorkflowService,
     WorkflowUseCases,
 };
 use foundry_domain::{TaskState, WorkflowId};
@@ -201,14 +201,8 @@ async fn main() -> anyhow::Result<()> {
         Arc::clone(&store),
         Arc::clone(&events),
     ));
-    let task_links: Arc<dyn TaskLinkUseCases> = Arc::new(TaskLinkService::new(
-        Arc::clone(&store),
-        Arc::clone(&store),
-        Arc::clone(&store),
-        Arc::clone(&store),
-        Arc::clone(&store),
-        Arc::clone(&events),
-    ));
+    let task_relations: Arc<dyn TaskRelationUseCases> =
+        Arc::new(TaskRelationService::new(Arc::clone(&store)));
     let auth = Arc::new(AuthService::new(
         Arc::clone(&store),
         Arc::clone(&store),
@@ -455,7 +449,7 @@ async fn main() -> anyhow::Result<()> {
         file_scores: Arc::new(foundry_app::FileQualityScoreService::new(Arc::clone(
             &store,
         ))),
-        task_links,
+        task_relations,
         auth,
         setup,
         editor: Arc::new(foundry_api_http::EditorAssets::new(resolve_editor_dir(

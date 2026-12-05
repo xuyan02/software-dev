@@ -10,10 +10,17 @@ use std::time::Duration;
 /// it is high enough that no real agent should reach it.
 pub const DEFAULT_MAX_TOOL_ROUNDS: usize = 32767;
 
+/// How many times a model may resend a final answer that is not valid JSON or
+/// does not match the output schema. The corrective message names the parse or
+/// validation error, so the model can fix it rather than repeat the guess.
+pub const DEFAULT_MAX_OUTPUT_RETRIES: u32 = 30;
+
 #[derive(Debug, Clone, Default)]
 pub struct LlmParams {
     pub temperature: Option<f32>,
     pub max_tokens: Option<u32>,
+    /// Overrides [`DEFAULT_MAX_OUTPUT_RETRIES`] for one node.
+    pub max_output_retries: Option<u32>,
     /// Per-request deadline. The gateway's own timeout is client-wide; this
     /// lets one node ask for a shorter or longer budget.
     pub timeout: Option<Duration>,
@@ -43,6 +50,11 @@ pub enum ModelError {
 
     #[error("invalid model response: {0}")]
     InvalidResponse(String),
+
+    /// The provider rejected the request because the prompt is larger than the
+    /// model's context window. The LLM node compacts its history and retries.
+    #[error("model context window exceeded: {0}")]
+    ContextWindow(String),
 }
 
 #[async_trait(?Send)]

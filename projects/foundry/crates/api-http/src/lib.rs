@@ -18,7 +18,7 @@ pub use routes::{
 };
 
 use axum::Router;
-use axum::routing::{delete, get, patch, post, put};
+use axum::routing::{get, patch, post, put};
 use std::sync::Arc;
 use tower_http::services::{ServeDir, ServeFile};
 use tower_http::trace::TraceLayer;
@@ -464,15 +464,23 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/api/v1/tasks/{id}/history", get(routes::task_history))
         .route(
-            "/api/v1/tasks/{id}/links",
-            get(routes::list_task_links).post(routes::add_task_link),
+            "/api/v1/tasks/{id}/relations",
+            get(routes::task_relations),
         )
         .route(
-            "/api/v1/tasks/{id}/links/{link_id}",
-            delete(routes::remove_task_link),
+            "/api/v1/tasks/{id}/bind",
+            post(routes::bind_task_relations),
+        )
+        .route(
+            "/api/v1/tasks/{id}/unbind",
+            post(routes::unbind_task_relations),
         )
         .route("/mcp", post(routes::mcp))
         .merge(editor)
+        // The merged editor router carries its own fallback; state the console
+        // fallback explicitly so an unknown API path is a 404 even when the
+        // editor has not been built.
+        .fallback(|| async { axum::http::StatusCode::NOT_FOUND })
         .layer(axum::middleware::from_fn_with_state(
             setup_state,
             routes::setup_guard,

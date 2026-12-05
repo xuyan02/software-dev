@@ -308,6 +308,7 @@ pub fn validate(body: &WorkflowBody, is_known: &dyn Fn(&str) -> bool) -> Validat
     validation
 }
 
+#[allow(clippy::too_many_arguments)]
 fn validate_stage(
     stage: &WorkflowStage,
     path: &str,
@@ -356,6 +357,13 @@ fn validate_stage(
                 format!("stage variable {name:?} collides with a task variable"),
             );
         }
+    }
+    if stage.wait_for_children.is_none() && stage.wait_for_children_max_active.is_some() {
+        validation.error(
+            format!("{path}.wait_for_children_max_active"),
+            "max_active_without_wait",
+            "wait_for_children_max_active requires a wait_for_children script",
+        );
     }
     if stage.wait_for_children.is_some() {
         if !lua {

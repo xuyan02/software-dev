@@ -40,10 +40,10 @@ impl CodeCommentRepository for InMemoryStore {
 
     async fn list_threads(
         &self,
-        task_id: Uuid,
+        project_id: Uuid,
         viewer_id: Uuid,
+        branch: &str,
         path: Option<&str>,
-        branch: Option<&str>,
         state: Option<CodeCommentState>,
         scope: CodeCommentScope,
     ) -> Result<Vec<CodeComment>, RepoError> {
@@ -54,14 +54,22 @@ impl CodeCommentRepository for InMemoryStore {
             .values()
             .cloned()
             .collect();
+        let bound: Vec<Uuid> = self
+            .code_comment_task_relations
+            .read()
+            .expect("lock poisoned")
+            .iter()
+            .filter(|relation| relation.released_at.is_none())
+            .map(|relation| relation.comment_id)
+            .collect();
         let mut comments: Vec<CodeCommentDAO> = self
             .code_comments
             .read()
             .expect("lock poisoned")
             .values()
-            .filter(|comment| comment.task_id == task_id)
+            .filter(|comment| comment.project_id == project_id && comment.branch == branch)
+            .filter(|comment| !bound.contains(&comment.id))
             .filter(|comment| path.is_none_or(|path| comment.path == path))
-            .filter(|comment| branch.is_none_or(|branch| comment.branch == branch))
             .filter(|comment| state.is_none_or(|state| comment.state == state))
             .filter(|comment| match scope {
                 CodeCommentScope::All => true,
@@ -84,30 +92,6 @@ impl CodeCommentRepository for InMemoryStore {
             .collect()
     }
 
-    async fn list_project_threads(
-        &self,
-        project_id: Uuid,
-        branch: &str,
-        path: Option<&str>,
-        state: Option<CodeCommentState>,
-    ) -> Result<Vec<CodeComment>, RepoError> {
-        let mut comments: Vec<CodeCommentDAO> = self
-            .code_comments
-            .read()
-            .expect("lock poisoned")
-            .values()
-            .filter(|comment| comment.project_id == project_id && comment.branch == branch)
-            .filter(|comment| path.is_none_or(|path| comment.path == path))
-            .filter(|comment| state.is_none_or(|state| comment.state == state))
-            .cloned()
-            .collect();
-        comments.sort_by_key(|comment| comment.created_at);
-        comments
-            .into_iter()
-            .map(|comment| self.thread_view(comment))
-            .collect()
-    }
-
     async fn get_thread(&self, id: Uuid) -> Result<Option<CodeComment>, RepoError> {
         let Some(comment) = self
             .code_comments
@@ -119,26 +103,6 @@ impl CodeCommentRepository for InMemoryStore {
             return Ok(None);
         };
         self.thread_view(comment).map(Some)
-    }
-
-    async fn update_anchor(
-        &self,
-        id: Uuid,
-        path: &str,
-        line: u32,
-        commit: &str,
-        outdated: bool,
-    ) -> Result<bool, RepoError> {
-        let mut comments = self.code_comments.write().expect("lock poisoned");
-        let Some(comment) = comments.get_mut(&id) else {
-            return Ok(false);
-        };
-        comment.path = path.to_string();
-        comment.line = line;
-        comment.commit = commit.to_string();
-        comment.outdated = outdated;
-        comment.updated_at = OffsetDateTime::now_utc();
-        Ok(true)
     }
 
     async fn save_state(
@@ -193,15 +157,12 @@ impl InMemoryStore {
         Ok(CodeComment {
             id: comment.id,
             project_id: comment.project_id,
-            task_id: comment.task_id,
             branch: comment.branch,
             path: comment.path,
             line: comment.line,
-            commit: comment.commit,
             body: comment.body,
             author,
             state: comment.state,
-            outdated: comment.outdated,
             created_at: comment.created_at,
             updated_at: comment.updated_at,
             replies,

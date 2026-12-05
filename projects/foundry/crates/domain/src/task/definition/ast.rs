@@ -177,6 +177,10 @@ pub struct WorkflowStage {
     /// immediately. The code must call `enter(...)`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wait_for_children: Option<String>,
+    /// Run the wait script once at most this many children are still active.
+    /// Absent means `0`: wait until every child has settled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait_for_children_max_active: Option<u32>,
     /// Lua conditional actions. Used by [`LUA_SCHEMA_VERSION`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub actions: Vec<ActionSpec>,

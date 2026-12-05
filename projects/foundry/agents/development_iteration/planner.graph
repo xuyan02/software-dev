@@ -1,7 +1,8 @@
 # development_iteration:planner
 #
-# A fixed guard exits when this round already has a child task. The LLM plans
-# one development task; a fixed node sends `plan:done` either way.
+# The fixed guard counts the active code_develop children. At five it ends the
+# run (waiting will report the free slot). Otherwise it tells the LLM how many
+# slots are free; the fixed done node sends `plan:done`.
 
 import "../agent.lib"
 
@@ -9,18 +10,19 @@ def fn foundry.agent.development.planning.guard {
   input lang.string
   output lang.string
   script lang.string """
-  local children = tool("task_children", {})
+  local children = tool("task", { action = "children" })
   local active = 0
   for _, child in ipairs(children or {}) do
     if child.state == "pending" or child.state == "in_progress" then
       active = active + 1
     end
   end
-  if active > 0 then
-    tool("task_operation", { task_id = ctx.state.task_id, operation = "plan:done" })
+  if active >= 5 then
+    tool("task", { action = "operation", task_id = ctx.state.task_id, operation = "plan:done" })
     return "done"
   end
-  return input
+  return "当前有 " .. active .. " 个活跃的开发任务，本轮最多还可以创建 "
+    .. (5 - active) .. " 个任务。\n\n" .. input
   """
 }
 
@@ -42,7 +44,7 @@ def fn foundry.agent.development.planning.done {
   input foundry.agent.result
   output lang.string
   script foundry.agent.result """
-  tool("task_operation", { task_id = ctx.state.task_id, operation = "plan:done" })
+  tool("task", { action = "operation", task_id = ctx.state.task_id, operation = "plan:done" })
   return "planned"
   """
 }

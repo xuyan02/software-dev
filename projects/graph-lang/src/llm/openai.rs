@@ -40,7 +40,7 @@ pub fn context_window_for_model(model: &str) -> Option<usize> {
     let model = model.to_ascii_lowercase();
 
     if model.contains("deepseek") {
-        Some(128_000)
+        Some(1_000_000)
     } else if model.contains("gpt-4.1") {
         Some(1_047_576)
     } else if model.contains("gpt-4o") {
@@ -230,6 +230,10 @@ impl ModelGateway for OpenAiCompatibleModel {
                         }
                         Err(error) => return Err(ModelError::Backend(error.to_string())),
                     };
+
+                    if status.as_u16() == 400 && is_context_window_error(&text) {
+                        return Err(ModelError::ContextWindow(text));
+                    }
 
                     if status.is_server_error() && transient_attempt < self.config.max_retries {
                         tracing::warn!(
@@ -588,5 +592,32 @@ mod tests {
         assert_eq!(response.message.tool_calls[0].name, "echo");
         assert_eq!(response.message.tool_calls[0].arguments["text"], "hi");
         assert!(response.message.tool_calls[0].argument_error.is_none());
+    }
+}
+
+/// Whether a provider error reports a prompt larger than the context window.
+/// DeepSeek answers 400 with a message containing "maximum context length";
+/// other OpenAI-compatible servers use "context window" or "too many tokens".
+fn is_context_window_error(text: &str) -> bool {
+    let text = text.to_ascii_lowercase();
+    text.contains("context")
+        && (text.contains("length")
+            || text.contains("window")
+            || text.contains("too long")
+            || text.contains("too many tokens")
+            || text.contains("maximum"))
+}
+
+#[cfg(test)]
+mod context_window_tests {
+    use super::is_context_window_error;
+
+    #[test]
+    fn deepseek_context_length_is_recognised() {
+        assert!(is_context_window_error(
+            "This model's maximum context length is 131072 tokens. However, you requested 140000 tokens."
+        ));
+        assert!(is_context_window_error("context window exceeded"));
+        assert!(!is_context_window_error("invalid api key"));
     }
 }

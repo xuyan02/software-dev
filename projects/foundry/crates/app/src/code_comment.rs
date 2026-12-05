@@ -1,8 +1,9 @@
 //! Code review comments: read, discuss, resolve and close.
 //!
 //! The `code` tool and the HTTP API both go through this service. Comments are
-//! independent of merge requests: reviewers never clone the repository, they
-//! read it through the control plane and attach comments to a path/line.
+//! independent of merge requests and of tasks: a comment is attached to a
+//! branch, a path and a line. Which task is handling a comment is recorded in
+//! `code_comment_task_relations`, not on the comment itself.
 
 use crate::error::{RepoError, ServiceError};
 use foundry_domain::{
@@ -18,34 +19,19 @@ pub trait CodeCommentRepository: Send + Sync {
     async fn insert_comment(&self, comment: &CodeCommentDAO) -> Result<(), RepoError>;
     async fn insert_reply(&self, reply: &CodeCommentReplyDAO) -> Result<(), RepoError>;
     async fn get_comment(&self, id: Uuid) -> Result<Option<CodeCommentDAO>, RepoError>;
-    /// Threads for a task with author details and replies, oldest first.
+    /// Threads on one branch of a project with author details and replies,
+    /// oldest first. Comments currently claimed by a task are left out: they
+    /// are already being worked on.
     async fn list_threads(
         &self,
-        task_id: Uuid,
-        viewer_id: Uuid,
-        path: Option<&str>,
-        branch: Option<&str>,
-        state: Option<CodeCommentState>,
-        scope: CodeCommentScope,
-    ) -> Result<Vec<CodeComment>, RepoError>;
-    /// Threads on one branch of a project, across all tasks.
-    async fn list_project_threads(
-        &self,
         project_id: Uuid,
+        viewer_id: Uuid,
         branch: &str,
         path: Option<&str>,
         state: Option<CodeCommentState>,
+        scope: CodeCommentScope,
     ) -> Result<Vec<CodeComment>, RepoError>;
     async fn get_thread(&self, id: Uuid) -> Result<Option<CodeComment>, RepoError>;
-    /// Move a comment to a new path/line/commit, or mark it outdated.
-    async fn update_anchor(
-        &self,
-        id: Uuid,
-        path: &str,
-        line: u32,
-        commit: &str,
-        outdated: bool,
-    ) -> Result<bool, RepoError>;
     /// Persist a state change and its audit columns.
     async fn save_state(
         &self,
@@ -57,34 +43,26 @@ pub trait CodeCommentRepository: Send + Sync {
 }
 
 #[async_trait::async_trait]
+#[allow(clippy::too_many_arguments)]
 pub trait CodeCommentUseCases: Send + Sync {
     async fn list(
         &self,
-        task_id: Uuid,
-        viewer_id: Uuid,
-        path: Option<String>,
-        branch: Option<String>,
-        state: Option<CodeCommentState>,
-        scope: CodeCommentScope,
-    ) -> Result<Vec<CodeComment>, ServiceError>;
-    async fn list_project(
-        &self,
         project_id: Uuid,
+        viewer_id: Uuid,
         branch: &str,
         path: Option<String>,
         state: Option<CodeCommentState>,
+        scope: CodeCommentScope,
     ) -> Result<Vec<CodeComment>, ServiceError>;
-    #[allow(clippy::too_many_arguments)]
+    async fn get(&self, comment_id: Uuid) -> Result<CodeComment, ServiceError>;
     async fn create(
         &self,
         author_id: Uuid,
         author_kind: &str,
         project_id: Uuid,
-        task_id: Uuid,
         branch: String,
         path: String,
         line: u32,
-        commit: String,
         body: String,
     ) -> Result<CodeComment, ServiceError>;
     async fn reply(
@@ -96,15 +74,8 @@ pub trait CodeCommentUseCases: Send + Sync {
     ) -> Result<CodeComment, ServiceError>;
     async fn resolve(&self, actor_id: Uuid, comment_id: Uuid) -> Result<CodeComment, ServiceError>;
     async fn close(&self, actor_id: Uuid, comment_id: Uuid) -> Result<CodeComment, ServiceError>;
-    /// Reopen a resolved comment when the fix is insufficient. Only the author
-    /// may reopen it.
+    /// Reopen a resolved comment when the fix is insufficient.
     async fn reopen(&self, actor_id: Uuid, comment_id: Uuid) -> Result<CodeComment, ServiceError>;
-    /// Re-anchor after a head update; `None` marks the comment outdated.
-    async fn reanchor(
-        &self,
-        comment_id: Uuid,
-        anchor: Option<(String, u32, String)>,
-    ) -> Result<(), ServiceError>;
 }
 
 pub struct CodeCommentService<R> {
@@ -132,42 +103,15 @@ impl<R> CodeCommentUseCases for CodeCommentService<R>
 where
     R: CodeCommentRepository,
 {
+    #[allow(clippy::too_many_arguments)]
     async fn list(
         &self,
-        task_id: Uuid,
-        viewer_id: Uuid,
-        path: Option<String>,
-        branch: Option<String>,
-        state: Option<CodeCommentState>,
-        scope: CodeCommentScope,
-    ) -> Result<Vec<CodeComment>, ServiceError> {
-        let path = path
-            .as_deref()
-            .map(str::trim)
-            .filter(|path| !path.is_empty());
-        let branch = branch
-            .as_deref()
-            .map(str::trim)
-            .filter(|branch| !branch.is_empty());
-        if let Some(path) = path
-            && !valid_path(path)
-        {
-            return Err(ServiceError::Validation(format!(
-                "invalid comment path: {path}"
-            )));
-        }
-        Ok(self
-            .comments
-            .list_threads(task_id, viewer_id, path, branch, state, scope)
-            .await?)
-    }
-
-    async fn list_project(
-        &self,
         project_id: Uuid,
+        viewer_id: Uuid,
         branch: &str,
         path: Option<String>,
         state: Option<CodeCommentState>,
+        scope: CodeCommentScope,
     ) -> Result<Vec<CodeComment>, ServiceError> {
         let branch = branch.trim();
         if branch.is_empty() {
@@ -188,8 +132,12 @@ where
         }
         Ok(self
             .comments
-            .list_project_threads(project_id, branch, path, state)
+            .list_threads(project_id, viewer_id, branch, path, state, scope)
             .await?)
+    }
+
+    async fn get(&self, comment_id: Uuid) -> Result<CodeComment, ServiceError> {
+        self.thread(comment_id).await
     }
 
     async fn create(
@@ -197,11 +145,9 @@ where
         author_id: Uuid,
         author_kind: &str,
         project_id: Uuid,
-        task_id: Uuid,
         branch: String,
         path: String,
         line: u32,
-        commit: String,
         body: String,
     ) -> Result<CodeComment, ServiceError> {
         let branch = branch.trim().to_string();
@@ -227,25 +173,17 @@ where
                 "comment body is required".to_string(),
             ));
         }
-        if commit.trim().is_empty() {
-            return Err(ServiceError::Validation(
-                "comment commit is required".to_string(),
-            ));
-        }
         let now = OffsetDateTime::now_utc();
         let comment = CodeCommentDAO {
             id: Uuid::now_v7(),
             project_id,
-            task_id,
             branch,
             path,
             line,
-            commit: commit.trim().to_string(),
             body,
             author_id,
             author_kind: author_kind.to_string(),
             state: CodeCommentState::Open,
-            outdated: false,
             created_at: now,
             updated_at: now,
             resolved_by: None,
@@ -322,11 +260,6 @@ where
             .get_comment(comment_id)
             .await?
             .ok_or_else(|| ServiceError::not_found("code comment", comment_id))?;
-        if comment.author_id != actor_id {
-            return Err(ServiceError::Forbidden(
-                "only the author may close this comment".to_string(),
-            ));
-        }
         if comment.state != CodeCommentState::Resolved {
             return Err(ServiceError::Validation(
                 "the comment must be resolved before it can be closed".to_string(),
@@ -349,11 +282,6 @@ where
             .get_comment(comment_id)
             .await?
             .ok_or_else(|| ServiceError::not_found("code comment", comment_id))?;
-        if comment.author_id != actor_id {
-            return Err(ServiceError::Forbidden(
-                "only the author may reopen this comment".to_string(),
-            ));
-        }
         if comment.state != CodeCommentState::Resolved {
             return Err(ServiceError::Validation(
                 "only a resolved comment can be reopened".to_string(),
@@ -368,51 +296,5 @@ where
             )
             .await?;
         self.thread(comment_id).await
-    }
-
-    async fn reanchor(
-        &self,
-        comment_id: Uuid,
-        anchor: Option<(String, u32, String)>,
-    ) -> Result<(), ServiceError> {
-        let comment = self
-            .comments
-            .get_comment(comment_id)
-            .await?
-            .ok_or_else(|| ServiceError::not_found("code comment", comment_id))?;
-        match anchor {
-            Some((path, line, commit)) => {
-                if !valid_path(&path) || line == 0 || commit.trim().is_empty() {
-                    return Err(ServiceError::Validation(format!(
-                        "invalid comment anchor for {comment_id}"
-                    )));
-                }
-                if !self
-                    .comments
-                    .update_anchor(comment_id, &path, line, commit.trim(), false)
-                    .await?
-                {
-                    return Err(ServiceError::not_found("code comment", comment_id));
-                }
-            }
-            None => {
-                // Keep the last known anchor for history but stop treating it
-                // as current.
-                if !self
-                    .comments
-                    .update_anchor(
-                        comment_id,
-                        &comment.path,
-                        comment.line,
-                        &comment.commit,
-                        true,
-                    )
-                    .await?
-                {
-                    return Err(ServiceError::not_found("code comment", comment_id));
-                }
-            }
-        }
-        Ok(())
     }
 }

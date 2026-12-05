@@ -1,0 +1,72 @@
+# code_develop:verifier
+#
+# Runs after the merge. The LLM checks every Issue and code comment bound to
+# the task, closes/resolves the achieved ones and explains the others. A fixed
+# node then releases every relation and sends `verify:done`, so an unfinished
+# relation always returns to the development pool.
+
+import "../agent.lib"
+
+def llm foundry.agent.code.verifier {
+  input lang.string
+  output foundry.agent.result
+  llm foundry.agent.result
+  system "../prompts/context.md"
+  system "../prompts/development_verifier.md"
+  user lang.string """
+  {{input}}
+  """
+  transform {
+    message: llm.message
+  }
+}
+
+def fn foundry.agent.code.verify.done {
+  input foundry.agent.result
+  output foundry.agent.result
+  script foundry.agent.result """
+  local task = tool("task", { action = "get", task_id = ctx.state.task_id })
+  local issues = {}
+  local comments = {}
+  local relations = (task or {}).relations or {}
+  for _, entry in ipairs(relations.issues or {}) do
+    local relation = entry.relation or {}
+    if relation.released_at == nil and relation.issue_id ~= nil then
+      issues[#issues + 1] = relation.issue_id
+    end
+  end
+  for _, entry in ipairs(relations.comments or {}) do
+    local relation = entry.relation or {}
+    if relation.released_at == nil and relation.comment_id ~= nil then
+      comments[#comments + 1] = relation.comment_id
+    end
+  end
+  if #issues > 0 then
+    tool("task", {
+      action = "unbind_issue",
+      task_id = ctx.state.task_id,
+      issue_ids = issues,
+    })
+  end
+  if #comments > 0 then
+    tool("task", {
+      action = "unbind_comment",
+      task_id = ctx.state.task_id,
+      comment_ids = comments,
+    })
+  end
+  tool("task", {
+    action = "operation",
+    task_id = ctx.state.task_id,
+    operation = "verify:done",
+  })
+  return input
+  """
+}
+
+node foundry.agent.code.verifier agent
+node foundry.agent.code.verify.done done
+entry agent
+exit foundry.agent.result
+edge agent -> done
+edge done -> exit

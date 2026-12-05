@@ -181,13 +181,13 @@ impl ValidatorKind {
                     }
                 }
 
-                if let Some(pattern) = &rule.pattern {
-                    if !pattern.is_match(text) {
-                        return Err(error(
-                            pointer,
-                            format!("does not match pattern `{}`", pattern.as_str()),
-                        ));
-                    }
+                if let Some(pattern) = &rule.pattern
+                    && !pattern.is_match(text)
+                {
+                    return Err(error(
+                        pointer,
+                        format!("does not match pattern `{}`", pattern.as_str()),
+                    ));
                 }
 
                 Ok(())
@@ -256,37 +256,37 @@ impl NumberRule {
             .as_f64()
             .ok_or_else(|| error(pointer, "expected number"))?;
 
-        if let Some(min) = self.minimum {
-            if number < min {
-                return Err(error(
-                    pointer,
-                    format!("expected number >= {min}, got {number}"),
-                ));
-            }
+        if let Some(min) = self.minimum
+            && number < min
+        {
+            return Err(error(
+                pointer,
+                format!("expected number >= {min}, got {number}"),
+            ));
         }
-        if let Some(max) = self.maximum {
-            if number > max {
-                return Err(error(
-                    pointer,
-                    format!("expected number <= {max}, got {number}"),
-                ));
-            }
+        if let Some(max) = self.maximum
+            && number > max
+        {
+            return Err(error(
+                pointer,
+                format!("expected number <= {max}, got {number}"),
+            ));
         }
-        if let Some(min) = self.exclusive_minimum {
-            if number <= min {
-                return Err(error(
-                    pointer,
-                    format!("expected number > {min}, got {number}"),
-                ));
-            }
+        if let Some(min) = self.exclusive_minimum
+            && number <= min
+        {
+            return Err(error(
+                pointer,
+                format!("expected number > {min}, got {number}"),
+            ));
         }
-        if let Some(max) = self.exclusive_maximum {
-            if number >= max {
-                return Err(error(
-                    pointer,
-                    format!("expected number < {max}, got {number}"),
-                ));
-            }
+        if let Some(max) = self.exclusive_maximum
+            && number >= max
+        {
+            return Err(error(
+                pointer,
+                format!("expected number < {max}, got {number}"),
+            ));
         }
 
         Ok(())
@@ -315,21 +315,21 @@ impl ArrayRule {
             .as_array()
             .ok_or_else(|| error(pointer, "expected array"))?;
 
-        if let Some(min) = self.min_items {
-            if items.len() < min {
-                return Err(error(
-                    pointer,
-                    format!("expected at least {min} items, got {}", items.len()),
-                ));
-            }
+        if let Some(min) = self.min_items
+            && items.len() < min
+        {
+            return Err(error(
+                pointer,
+                format!("expected at least {min} items, got {}", items.len()),
+            ));
         }
-        if let Some(max) = self.max_items {
-            if items.len() > max {
-                return Err(error(
-                    pointer,
-                    format!("expected at most {max} items, got {}", items.len()),
-                ));
-            }
+        if let Some(max) = self.max_items
+            && items.len() > max
+        {
+            return Err(error(
+                pointer,
+                format!("expected at most {max} items, got {}", items.len()),
+            ));
         }
 
         for (index, item) in items.iter().enumerate() {
@@ -371,21 +371,21 @@ impl ObjectRule {
             .as_object()
             .ok_or_else(|| error(pointer, "expected object"))?;
 
-        if let Some(min) = self.min_properties {
-            if object.len() < min {
-                return Err(error(
-                    pointer,
-                    format!("expected at least {min} properties, got {}", object.len()),
-                ));
-            }
+        if let Some(min) = self.min_properties
+            && object.len() < min
+        {
+            return Err(error(
+                pointer,
+                format!("expected at least {min} properties, got {}", object.len()),
+            ));
         }
-        if let Some(max) = self.max_properties {
-            if object.len() > max {
-                return Err(error(
-                    pointer,
-                    format!("expected at most {max} properties, got {}", object.len()),
-                ));
-            }
+        if let Some(max) = self.max_properties
+            && object.len() > max
+        {
+            return Err(error(
+                pointer,
+                format!("expected at most {max} properties, got {}", object.len()),
+            ));
         }
 
         for required in &self.required {
@@ -816,7 +816,7 @@ fn strip_comments(input: &str) -> Result<String, SchemaError> {
             in_string = true;
             output.push(ch);
         } else if ch == '#' {
-            while let Some(next) = chars.next() {
+            for next in chars.by_ref() {
                 if next == '\n' {
                     output.push('\n');
                     break;

@@ -1,6 +1,6 @@
 use crate::{
-    PostgresStore, backend, enum_text, insert_issue_row, insert_task_link_row, map_write_error,
-    parse_enum,
+    PostgresStore, backend, enum_text, insert_issue_relation_row, insert_issue_row,
+    map_write_error, parse_enum,
 };
 use async_trait::async_trait;
 use foundry_app::{
@@ -10,9 +10,8 @@ use foundry_app::{
 use foundry_domain::{
     AccountKind, Actor, ChildState, DependencyState, DomainEvent, DomainEventKind, Issue,
     IssueKind, IssuePool, IssueSource, IssueSourceKind, IssueStatus, RoleKind, TaskActorDAO,
-    TaskAggregate, TaskCommentDAO, TaskDAO, TaskError, TaskEvent, TaskIssueCreate, TaskLink,
-    TaskLinkKind, TaskLinkRelation, TaskMutation, TaskOperation, TaskResult, TaskState,
-    TaskWorkflow, TransitionEvidence, WorkflowId,
+    TaskAggregate, TaskCommentDAO, TaskDAO, TaskError, TaskEvent, TaskIssueCreate, TaskMutation,
+    TaskOperation, TaskResult, TaskState, TaskWorkflow, TransitionEvidence, WorkflowId,
 };
 use serde_json::{Value, json};
 use sqlx::postgres::PgPool;
@@ -1340,9 +1339,6 @@ async fn persist_created_issues(
     for spec in issues {
         let kind = IssueKind::parse(&spec.kind)
             .ok_or_else(|| RepoError::Invalid(format!("unknown issue kind {:?}", spec.kind)))?;
-        let relation = TaskLinkRelation::parse(&spec.relation).ok_or_else(|| {
-            RepoError::Invalid(format!("unknown link relation {:?}", spec.relation))
-        })?;
         let mut issue = Issue::new(
             task.project_id,
             spec.title.clone(),
@@ -1371,20 +1367,13 @@ async fn persist_created_issues(
                 .map_err(|error| RepoError::Invalid(error.to_string()))?;
         }
         insert_issue_row(tx, &issue).await?;
-        let link = TaskLink {
-            id: Uuid::now_v7(),
-            task_id: spec.link_task_id.unwrap_or(task.id),
-            kind: TaskLinkKind::Issue,
-            target_id: Some(issue.id),
-            url: None,
-            title: issue.title.clone(),
-            relation,
-            active: true,
-            created_by: Actor::System,
-            created_at: OffsetDateTime::now_utc(),
-            metadata: json!({}),
-        };
-        insert_task_link_row(tx, &link).await?;
+        insert_issue_relation_row(
+            tx,
+            issue.id,
+            spec.link_task_id.unwrap_or(task.id),
+            OffsetDateTime::now_utc(),
+        )
+        .await?;
     }
     Ok(())
 }

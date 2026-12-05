@@ -159,6 +159,7 @@ impl FoundryClient {
         &self,
         task_id: Uuid,
         level: u8,
+        revision: &str,
         files: &[(String, String)],
     ) -> Result<Value, FoundryError> {
         let files: Vec<Value> = files
@@ -170,17 +171,22 @@ impl FoundryClient {
                 "{}/api/v1/tasks/{task_id}/code/scores",
                 self.base_url.trim_end_matches('/')
             ),
-            serde_json::json!({ "level": level, "files": files }),
+            serde_json::json!({ "level": level, "revision": revision, "files": files }),
             None,
         )
         .await
     }
 
-    pub async fn prune_code_scores(&self, task_id: Uuid) -> Result<Value, FoundryError> {
+    pub async fn prune_code_scores(
+        &self,
+        task_id: Uuid,
+        revision: &str,
+    ) -> Result<Value, FoundryError> {
         self.post(
             &format!(
-                "{}/api/v1/tasks/{task_id}/code/scores/prune",
-                self.base_url.trim_end_matches('/')
+                "{}/api/v1/tasks/{task_id}/code/scores/prune?revision={}",
+                self.base_url.trim_end_matches('/'),
+                encode_component(revision)
             ),
             serde_json::json!({}),
             None,
@@ -191,21 +197,15 @@ impl FoundryClient {
     pub async fn code_diff(
         &self,
         task_id: Uuid,
-        from: Option<&str>,
-        to: Option<&str>,
+        from: &str,
+        to: &str,
     ) -> Result<Value, FoundryError> {
-        let mut url = format!(
-            "{}/api/v1/tasks/{task_id}/code/diff",
-            self.base_url.trim_end_matches('/')
+        let url = format!(
+            "{}/api/v1/tasks/{task_id}/code/diff?from={}&to={}",
+            self.base_url.trim_end_matches('/'),
+            encode_component(from),
+            encode_component(to)
         );
-        let mut separator = '?';
-        if let Some(from) = from.filter(|value| !value.is_empty()) {
-            url.push_str(&format!("{separator}from={}", encode_component(from)));
-            separator = '&';
-        }
-        if let Some(to) = to.filter(|value| !value.is_empty()) {
-            url.push_str(&format!("{separator}to={}", encode_component(to)));
-        }
         self.get(&url).await
     }
 
@@ -240,20 +240,29 @@ impl FoundryClient {
         self.get(&url).await
     }
 
-    /// Open comments on one branch of the whole project, across tasks.
+    /// Comments on one branch of the whole project. A comment belongs to a
+    /// branch, not to a task.
     pub async fn project_code_comments(
         &self,
-        branch: &str,
+        revision: &str,
+        path: Option<&str>,
         state: Option<&str>,
+        scope: Option<&str>,
     ) -> Result<Value, FoundryError> {
         let mut url = format!(
-            "{}/api/v1/projects/{}/code/comments?branch={}",
+            "{}/api/v1/projects/{}/code/comments?revision={}",
             self.base_url.trim_end_matches('/'),
             self.project_id,
-            encode_component(branch)
+            encode_component(revision)
         );
+        if let Some(path) = path.filter(|value| !value.is_empty()) {
+            url.push_str(&format!("&path={}", encode_component(path)));
+        }
         if let Some(state) = state.filter(|value| !value.is_empty()) {
             url.push_str(&format!("&state={}", encode_component(state)));
+        }
+        if let Some(scope) = scope.filter(|value| !value.is_empty()) {
+            url.push_str(&format!("&scope={}", encode_component(scope)));
         }
         self.get(&url).await
     }
@@ -264,7 +273,7 @@ impl FoundryClient {
         path: &str,
         line: u32,
         body: &str,
-        reference: Option<&str>,
+        revision: &str,
     ) -> Result<Value, FoundryError> {
         self.post(
             &format!(
@@ -275,7 +284,7 @@ impl FoundryClient {
                 "path": path,
                 "line": line,
                 "body": body,
-                "revision": reference,
+                "revision": revision,
             }),
             None,
         )
@@ -613,6 +622,51 @@ impl FoundryClient {
                 "{}/api/v1/tasks/{task_id}",
                 self.base_url.trim_end_matches('/')
             ),
+            None,
+        )
+        .await
+    }
+
+    pub async fn task_relations(&self, task_id: Uuid) -> Result<Value, FoundryError> {
+        self.get_scoped(
+            &format!(
+                "{}/api/v1/tasks/{task_id}/relations",
+                self.base_url.trim_end_matches('/')
+            ),
+            None,
+        )
+        .await
+    }
+
+    pub async fn bind_task_relations(
+        &self,
+        task_id: Uuid,
+        issues: &[Uuid],
+        comments: &[Uuid],
+    ) -> Result<Value, FoundryError> {
+        self.post(
+            &format!(
+                "{}/api/v1/tasks/{task_id}/bind",
+                self.base_url.trim_end_matches('/')
+            ),
+            serde_json::json!({ "issues": issues, "comments": comments }),
+            None,
+        )
+        .await
+    }
+
+    pub async fn unbind_task_relations(
+        &self,
+        task_id: Uuid,
+        issues: &[Uuid],
+        comments: &[Uuid],
+    ) -> Result<Value, FoundryError> {
+        self.post(
+            &format!(
+                "{}/api/v1/tasks/{task_id}/unbind",
+                self.base_url.trim_end_matches('/')
+            ),
+            serde_json::json!({ "issues": issues, "comments": comments }),
             None,
         )
         .await

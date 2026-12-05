@@ -19,6 +19,7 @@ workflow code_develop {
   role acceptor human code_reviewer
   role task_merger agent code_develop
   role resolver agent code_develop
+  role verifier agent code_develop
 
   stage merge_request {
     active task_merge_request_creator
@@ -181,8 +182,7 @@ workflow code_develop {
       "本次任务相关代码评论已回复并 resolve。"
       by resolver
     {
-      vars.result = "completed"
-      enter("ended")
+      enter("verify")
     }
 
     operation failed
@@ -191,6 +191,19 @@ workflow code_develop {
       by resolver
     {
       enter("develop")
+    }
+  }
+
+  stage verify {
+    active verifier
+
+    operation done
+      "验证完成"
+      "关联的 Issue 和代码评论已逐条核对：达成的关闭/解决，未达成的写清原因后解绑。"
+      by verifier
+    {
+      vars.result = "completed"
+      enter("ended")
     }
   }
 }

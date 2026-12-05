@@ -21,9 +21,11 @@ def fn foundry.agent.code.gate.l2 {
   input foundry.agent.result
   output foundry.agent.result
   script foundry.agent.result """
-  local comments = tool("code", { action = "comments", state = "open", scope = "mine" })
+  local mr = tool("git_merge_request", { action = "get_for_task", task_id = ctx.state.task_id })
+  local branch = (mr or {}).source_branch
+  local comments = tool("code", { action = "comments", revision = branch, state = "open", scope = "mine" })
   local operation = (#comments > 0) and "rejected" or "approved"
-  tool("task_operation", { task_id = ctx.state.task_id, operation = "review_l2:" .. operation })
+  tool("task", { action = "operation", task_id = ctx.state.task_id, operation = "review_l2:" .. operation })
   return input
   """
 }

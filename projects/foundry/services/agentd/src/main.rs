@@ -14,9 +14,7 @@ use foundry_agent_runtime::{
     AgentRunRequest, AgentRuntime, CodeTool, DevelopmentPoolBatchTool, FoundryClient,
     GitMergeRequestTool, IssueCommentTool, IssueCreateTool, IssueGetTool, IssueListTool,
     IssueTransitionTool, IssueTriageBatchTool, IssueTriageResultTool, ProjectTool, Shell,
-    ShellOutput, ShellTool, TaskAddLinkTool, TaskAllowedOperationsTool, TaskChildrenTool,
-    TaskCommentTool, TaskCreateFollowUpTool, TaskGetTool, TaskHistoryTool, TaskOperationTool,
-    TaskSpawnChildrenTool, ToolError, ToolRegistry,
+    ShellOutput, ShellTool, TaskTool, ToolError, ToolRegistry,
 };
 use foundry_domain::{AgentDefinition, AgentdCommand, AgentdReply, CapsuleProfile};
 use graph_lang::llm::{OpenAiCompatibleConfig, OpenAiCompatibleModel, ProviderProfile};
@@ -1033,7 +1031,6 @@ async fn task_context(client: &FoundryClient, task_id: Uuid, account_id: Uuid) -
         "input": task.get("input"),
         "role_specs": task.get("role_specs"),
         "actors": task.get("actors"),
-        "allowed_operations": task.get("allowed_operations"),
     });
     serde_json::to_string_pretty(&details).ok()
 }
@@ -1507,15 +1504,7 @@ fn build_runtime(
 fn build_tools(client: &Arc<FoundryClient>, shell: Option<Arc<dyn Shell>>) -> ToolRegistry {
     let mut tools = ToolRegistry::new();
     let _ = tools.register(Arc::new(ProjectTool::new(Arc::clone(client))));
-    let _ = tools.register(Arc::new(TaskGetTool::new(Arc::clone(client))));
-    let _ = tools.register(Arc::new(TaskAllowedOperationsTool::new(Arc::clone(client))));
-    let _ = tools.register(Arc::new(TaskOperationTool::new(Arc::clone(client))));
-    let _ = tools.register(Arc::new(TaskCommentTool::new(Arc::clone(client))));
-    let _ = tools.register(Arc::new(TaskHistoryTool::new(Arc::clone(client))));
-    let _ = tools.register(Arc::new(TaskChildrenTool::new(Arc::clone(client))));
-    let _ = tools.register(Arc::new(TaskSpawnChildrenTool::new(Arc::clone(client))));
-    let _ = tools.register(Arc::new(TaskCreateFollowUpTool::new(Arc::clone(client))));
-    let _ = tools.register(Arc::new(TaskAddLinkTool::new(Arc::clone(client))));
+    let _ = tools.register(Arc::new(TaskTool::new(Arc::clone(client))));
     let _ = tools.register(Arc::new(IssueGetTool::new(Arc::clone(client))));
     let _ = tools.register(Arc::new(IssueCommentTool::new(Arc::clone(client))));
     let _ = tools.register(Arc::new(IssueCreateTool::new(Arc::clone(client))));

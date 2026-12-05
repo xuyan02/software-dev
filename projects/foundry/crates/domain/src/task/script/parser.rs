@@ -317,15 +317,10 @@ impl Parser {
                 format!("unknown issue kind {kind:?}"),
             ));
         }
+        // `relation` is kept for the script grammar but no longer feeds a task
+        // link: issues are associated with the task through
+        // `issue_task_relations`, which has no relation kind.
         let relation = relation.unwrap_or_else(|| "clarifies".to_string());
-        if crate::TaskLinkRelation::parse(&relation).is_none() {
-            return Err(ScriptIssue::new(
-                "script_invalid_link_relation",
-                keyword.line,
-                keyword.column,
-                format!("unknown link relation {relation:?}"),
-            ));
-        }
         if let Some(pool) = &pool
             && crate::IssuePool::parse(pool).is_none()
         {

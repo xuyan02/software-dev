@@ -584,7 +584,12 @@ impl LinuxCapsule {
         };
 
         for volume in &spec.volumes {
-            tokio::fs::create_dir_all(&volume.host).await?;
+            // Volume hosts may be directories (workspace) or files (cargo
+            // lock files). Only create a directory when the host is not an
+            // existing file.
+            if !volume.host.is_file() {
+                tokio::fs::create_dir_all(&volume.host).await?;
+            }
         }
 
         let id = uuid::Uuid::new_v4().simple().to_string();

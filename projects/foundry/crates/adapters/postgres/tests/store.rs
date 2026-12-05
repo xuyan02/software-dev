@@ -17,14 +17,13 @@ use foundry_adapter_postgres::{
 };
 use foundry_app::{
     AccountRepository, EventSink, IssueFilter, IssueRepository, ProjectRepository, RepoError,
-    TaskDispatcher, TaskFilter, TaskLinkRepository, TaskRepository, TaskService, TaskViewer,
+    TaskDispatcher, TaskFilter, TaskRelationRepository, TaskRepository, TaskService, TaskViewer,
     WorkflowCatalog,
 };
 use foundry_domain::{
     Account, AccountKind, AccountRole, Actor, CreateAgentDefinition, DomainEvent, DomainEventKind,
     Issue, IssueComment, IssueKind, IssueSource, IssueSourceKind, OperationName, Project,
-    ProjectRole, RoleKey, StageKey, TaskDAO, TaskLink, TaskLinkKind, TaskLinkRelation, TaskState,
-    WorkflowId,
+    ProjectRole, RoleKey, StageKey, TaskDAO, TaskState, WorkflowId,
 };
 use serde_json::json;
 use std::sync::Arc;
@@ -297,12 +296,14 @@ async fn task_workflow_persists_effects_events_and_input_idempotency() {
         .find(|issue| issue.title == "Project clarification: Project goal")
         .expect("clarification issue");
     assert_eq!(issue.kind, IssueKind::Question);
-    let links = TaskLinkRepository::list(&*store, child.id).await.unwrap();
-    assert!(links.iter().any(|link| {
-        link.kind == TaskLinkKind::Issue
-            && link.relation == TaskLinkRelation::Clarifies
-            && link.target_id == Some(issue.id)
-    }));
+    let relations = TaskRelationRepository::task_issue_relations(&*store, child.id)
+        .await
+        .unwrap();
+    assert!(
+        relations
+            .iter()
+            .any(|relation| { relation.issue_id == issue.id && relation.released_at.is_none() })
+    );
 
     // The clarifier role is an agent role with no actor bound and no
     // assignment. The Task Dispatcher sees the Ready task itself and decides.
@@ -610,24 +611,9 @@ async fn deleting_a_project_removes_scoped_rows_and_events() {
         )])
         .await
         .unwrap();
-    TaskLinkRepository::insert(
-        &store,
-        &TaskLink {
-            id: Uuid::now_v7(),
-            task_id: root.id,
-            kind: TaskLinkKind::Url,
-            target_id: None,
-            url: Some("https://example.com/delete".to_string()),
-            title: "Reference".to_string(),
-            relation: TaskLinkRelation::References,
-            active: false,
-            created_by: Actor::System,
-            created_at: OffsetDateTime::now_utc(),
-            metadata: json!({}),
-        },
-    )
-    .await
-    .unwrap();
+    TaskRelationRepository::bind_issue(&store, issue.id, root.id, OffsetDateTime::now_utc())
+        .await
+        .unwrap();
 
     let stale = ProjectRepository::delete(&store, project.id, project.version + 1).await;
     assert!(matches!(stale, Err(RepoError::Conflict { .. })));

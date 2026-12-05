@@ -79,10 +79,14 @@ impl ProjectRepository for InMemoryStore {
             .write()
             .expect("lock poisoned")
             .delete_project(id);
-        self.task_links
+        self.issue_task_relations
             .write()
             .expect("lock poisoned")
-            .delete_tasks(&task_ids);
+            .retain(|relation| !task_ids.contains(&relation.task_id));
+        self.code_comment_task_relations
+            .write()
+            .expect("lock poisoned")
+            .retain(|relation| !task_ids.contains(&relation.task_id));
         self.issues
             .write()
             .expect("lock poisoned")

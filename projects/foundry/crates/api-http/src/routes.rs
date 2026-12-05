@@ -1,19 +1,19 @@
 use crate::ApiError;
 use crate::auth::{self, ApiSession, WebAccountSession, WebSession};
 use crate::dto::{
-    AccountUpdateForm, AddMemberForm, AddMemberRequest, AddTaskLinkRequest, AgentListQuery,
-    AssignAgentRequest, BindTaskActorRequest, CommentIssueForm, CommentIssueRequest,
-    CreateAccountRequest, CreateInspectionRequest, CreateIssueRequest, CreateMergeRequestForm,
-    CreateMergeRequestRequest, CreateProjectRequest, CreateTriggerRequest, CreateWorkflowRequest,
-    DeleteArcheBranchRequest, FollowUpTaskRequest, IssueListQuery, IssueTransitionForm, LoginForm,
-    LoginQuery, LoginRequest, LoginResponse, MemberRoleForm, MergeRequestCommentForm,
-    MergeRequestOperationForm, NewAccountForm, NewInspectionForm, NewIssueForm, NewProjectForm,
-    NewTriggerForm, NewWorkflowForm, PageQuery, ProjectUpdateForm, PublishWorkflowForm,
-    RenameWorkflowForm, RenameWorkflowRequest, SaveDraftRequest, SelectProjectForm,
-    SetMemberIdentityRequest, SetMemberRoleRequest, SetupAdminForm, SetupLoginForm,
-    SpawnChildTasksRequest, TaskCommentRequest, TaskListQuery, TaskOperationForm,
-    TaskOperationRequest, TransitionIssueRequest, TriageIssueRequest, UpdateAccountRequest,
-    UpdateProjectRequest, UpdateTriggerRequest, ValidateWorkflowRequest,
+    AccountUpdateForm, AddMemberForm, AddMemberRequest, AgentListQuery, AssignAgentRequest,
+    BindTaskActorRequest, CommentIssueForm, CommentIssueRequest, CreateAccountRequest,
+    CreateInspectionRequest, CreateIssueRequest, CreateMergeRequestForm, CreateMergeRequestRequest,
+    CreateProjectRequest, CreateTriggerRequest, CreateWorkflowRequest, DeleteArcheBranchRequest,
+    FollowUpTaskRequest, IssueListQuery, IssueTransitionForm, LoginForm, LoginQuery, LoginRequest,
+    LoginResponse, MemberRoleForm, MergeRequestCommentForm, MergeRequestOperationForm,
+    NewAccountForm, NewInspectionForm, NewIssueForm, NewProjectForm, NewTriggerForm,
+    NewWorkflowForm, PageQuery, ProjectUpdateForm, PublishWorkflowForm, RenameWorkflowForm,
+    RenameWorkflowRequest, SaveDraftRequest, SelectProjectForm, SetMemberIdentityRequest,
+    SetMemberRoleRequest, SetupAdminForm, SetupLoginForm, SpawnChildTasksRequest,
+    TaskCommentRequest, TaskListQuery, TaskOperationForm, TaskOperationRequest,
+    TransitionIssueRequest, TriageIssueRequest, UpdateAccountRequest, UpdateProjectRequest,
+    UpdateTriggerRequest, ValidateWorkflowRequest,
 };
 use crate::error::workflow_error;
 use axum::Form;
@@ -22,15 +22,14 @@ use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use foundry_app::{
-    AccountFilter, AccountUseCases, AddTaskLink, AgentAdminUseCases, AuthUseCases, CreateTrigger,
-    IssueFilter, IssueUseCases, NewTask, ProjectDetail, ProjectUseCases, PublishWorkflow,
-    RemoveProjectMember, RemoveTaskLink, SaveWorkflowLayout, ServiceError, TaskFilter,
-    TaskLinkUseCases, TaskUseCases, TaskViewer, UpdateTrigger, WorkflowUseCases, hash_token,
-    new_session_token,
+    AccountFilter, AccountUseCases, AgentAdminUseCases, AuthUseCases, CreateTrigger, IssueFilter,
+    IssueUseCases, NewTask, ProjectDetail, ProjectUseCases, PublishWorkflow, RemoveProjectMember,
+    SaveWorkflowLayout, ServiceError, TaskFilter, TaskUseCases, TaskViewer, UpdateTrigger,
+    WorkflowUseCases, hash_token, new_session_token,
 };
 use foundry_domain::{
-    AccountRole, Actor, AllowedOperation, MergeRequestStatus, OperationName, Project, ProjectRole,
-    Task, TaskLinkKind, TaskLinkRelation, WorkflowId, WorkflowLayout, WorkflowOwner,
+    AccountRole, Actor, AllowedOperation, GitMergeRequestDiffDAO, MergeRequestStatus,
+    OperationName, Project, ProjectRole, Task, WorkflowId, WorkflowLayout, WorkflowOwner,
 };
 use foundry_web::MemberInfo;
 use serde_json::{Value, json};
@@ -186,7 +185,7 @@ pub struct AppState {
     /// Per-file code quality scores used to rotate review candidates.
     pub file_scores: Arc<dyn foundry_app::FileQualityScoreUseCases>,
     pub quality: Arc<dyn foundry_app::QualityUseCases>,
-    pub task_links: Arc<dyn TaskLinkUseCases>,
+    pub task_relations: Arc<dyn foundry_app::TaskRelationUseCases>,
     pub auth: Arc<dyn AuthUseCases>,
     pub setup: Arc<SetupState>,
     pub editor: Arc<EditorAssets>,
@@ -3067,12 +3066,26 @@ pub async fn list_issues(
         .limit
         .unwrap_or(DEFAULT_ISSUE_LIST_LIMIT)
         .clamp(1, MAX_ISSUE_LIST_LIMIT) as usize;
+    let virtual_in_process = query.status.as_deref() == Some("in_process");
+    let status = match query.status.as_deref() {
+        None => None,
+        Some("in_process") => Some(foundry_domain::IssueStatus::Pooled),
+        Some(value) => Some(
+            serde_json::from_value::<foundry_domain::IssueStatus>(json!(value)).map_err(|_| {
+                ApiError::new(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_issue_status",
+                    format!("unknown issue status {value}"),
+                )
+            })?,
+        ),
+    };
     let mut issues = state
         .issues
         .list(
             project_id,
             IssueFilter {
-                status: query.status,
+                status,
                 kind: query.kind,
                 source: query.source,
                 assignee: query.assignee,
@@ -3085,7 +3098,38 @@ pub async fn list_issues(
         .await?;
     let truncated = issues.len() > limit;
     issues.truncate(limit);
-    let mut response = Json(issues).into_response();
+    // A bound Issue is not available for another task. `status=pooled` is the
+    // scheduler's question ("what can be picked up?") and therefore excludes
+    // them; `status=in_process` is the UI's question and keeps only them.
+    let bound: std::collections::HashSet<Uuid> = state
+        .task_relations
+        .active_issue_ids(project_id)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .collect();
+    if virtual_in_process {
+        issues.retain(|issue| bound.contains(&issue.id));
+    } else if status == Some(foundry_domain::IssueStatus::Pooled) {
+        issues.retain(|issue| !bound.contains(&issue.id));
+    }
+    let mut values = Vec::with_capacity(issues.len());
+    for issue in issues {
+        let in_process =
+            bound.contains(&issue.id) && issue.status == foundry_domain::IssueStatus::Pooled;
+        let mut value = serde_json::to_value(&issue).map_err(|error| {
+            ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "issue_serialize",
+                error.to_string(),
+            )
+        })?;
+        if in_process {
+            value["status"] = json!("in_process");
+        }
+        values.push(value);
+    }
+    let mut response = Json(values).into_response();
     if truncated {
         response.headers_mut().insert(
             HeaderName::from_static("x-foundry-truncated"),
@@ -3213,22 +3257,38 @@ pub async fn issue_page(
     };
     match state.issues.get(session.project.id, id).await {
         Ok(issue) => {
-            let linked = state
-                .task_links
-                .linked_issue_tasks(session.account.actor(), session.project.id, id)
-                .await
-                .unwrap_or_default()
-                .into_iter()
-                .map(|task| foundry_web::IssueLinkedTask {
-                    id: task.id.to_string(),
-                    title: task.title,
-                    workflow: task.workflow,
-                    stage: task.stage.unwrap_or_default(),
-                    state: task.state,
-                    result: task.result.unwrap_or_default(),
-                    active: task.active,
-                })
-                .collect::<Vec<_>>();
+            let mut linked = Vec::new();
+            if let Ok(relations) = state.task_relations.issue_tasks(id).await {
+                for relation in relations {
+                    if let Ok(task) = state
+                        .tasks
+                        .get(
+                            session.project.id,
+                            relation.task_id,
+                            web_task_viewer(&session),
+                        )
+                        .await
+                    {
+                        linked.push(foundry_web::IssueLinkedTask {
+                            id: relation.task_id.to_string(),
+                            title: task.title,
+                            workflow: task.workflow.as_str().to_string(),
+                            stage: task
+                                .stage
+                                .as_ref()
+                                .map(|stage| stage.as_str().to_string())
+                                .unwrap_or_default(),
+                            state: task.state.as_str().to_string(),
+                            result: task
+                                .result
+                                .as_ref()
+                                .map(|result| result.as_str().to_string())
+                                .unwrap_or_default(),
+                            active: relation.released_at.is_none(),
+                        });
+                    }
+                }
+            }
             Html(foundry_web::issue_page(&session.context, &issue, &linked)).into_response()
         }
         Err(ServiceError::NotFound { .. } | ServiceError::NotFoundNamed { .. }) => (
@@ -3351,7 +3411,21 @@ pub async fn issue_index(State(state): State<AppState>, headers: HeaderMap) -> R
         .list(session.project.id, IssueFilter::default())
         .await
     {
-        Ok(issues) => Html(foundry_web::issue_dashboard(&session.context, &issues)).into_response(),
+        Ok(issues) => {
+            let in_process: std::collections::BTreeSet<Uuid> = state
+                .task_relations
+                .active_issue_ids(session.project.id)
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .collect();
+            Html(foundry_web::issue_dashboard(
+                &session.context,
+                &issues,
+                &in_process,
+            ))
+            .into_response()
+        }
         Err(error) => auth::web_error(error),
     }
 }
@@ -3412,12 +3486,44 @@ pub async fn task_page(
         }
         Err(error) => return auth::web_error(error),
     };
-    let links = state
-        .task_links
-        .list(session.account.actor(), id)
-        .await
-        .unwrap_or_default();
-    Html(foundry_web::task_page(&session.context, &task, &links)).into_response()
+    let mut issue_links = Vec::new();
+    if let Ok(relations) = state.task_relations.task_issues(id).await {
+        for relation in relations {
+            if let Ok(issue) = state
+                .issues
+                .get(session.project.id, relation.issue_id)
+                .await
+            {
+                issue_links.push(foundry_web::TaskIssueLink {
+                    id: issue.id.to_string(),
+                    title: issue.title.clone(),
+                    state: issue.status.as_str().to_string(),
+                    active: relation.released_at.is_none(),
+                });
+            }
+        }
+    }
+    let mut comment_links = Vec::new();
+    if let Ok(relations) = state.task_relations.task_comments(id).await {
+        for relation in relations {
+            if let Ok(comment) = state.code_comments.get(relation.comment_id).await {
+                comment_links.push(foundry_web::TaskCommentLink {
+                    id: comment.id.to_string(),
+                    path: comment.path.clone(),
+                    line: comment.line,
+                    state: comment.state.as_str().to_string(),
+                    active: relation.released_at.is_none(),
+                });
+            }
+        }
+    }
+    Html(foundry_web::task_page(
+        &session.context,
+        &task,
+        &issue_links,
+        &comment_links,
+    ))
+    .into_response()
 }
 
 pub async fn send_task_operation_form(
@@ -3652,8 +3758,6 @@ pub async fn mcp(
     let services = foundry_api_mcp::Services {
         issues: state.issues.as_ref(),
         workflows: state.workflows.as_ref(),
-        task_links: state.task_links.as_ref(),
-        tasks: state.tasks.as_ref(),
     };
     let response = foundry_api_mcp::handle(&services, &caller, body).await;
     if response.is_null() {
@@ -3716,6 +3820,81 @@ pub async fn get_task(
             .get(session.project.id, id, task_viewer(&session))
             .await?,
     ))
+}
+
+#[derive(Debug, serde::Deserialize, Default)]
+pub struct TaskRelationsRequest {
+    #[serde(default)]
+    pub issues: Vec<Uuid>,
+    #[serde(default)]
+    pub comments: Vec<Uuid>,
+}
+
+pub async fn task_relations(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+) -> Result<Json<Value>, ApiError> {
+    let session = task_api_session(&state, &headers, id).await?;
+    state
+        .tasks
+        .get(session.project.id, id, task_viewer(&session))
+        .await?;
+    let mut issues = Vec::new();
+    for relation in state.task_relations.task_issues(id).await? {
+        if let Ok(issue) = state
+            .issues
+            .get(session.project.id, relation.issue_id)
+            .await
+        {
+            issues.push(json!({ "relation": relation, "issue": issue }));
+        }
+    }
+    let mut comments = Vec::new();
+    for relation in state.task_relations.task_comments(id).await? {
+        if let Ok(comment) = state.code_comments.get(relation.comment_id).await {
+            comments.push(json!({ "relation": relation, "comment": comment }));
+        }
+    }
+    Ok(Json(json!({ "issues": issues, "comments": comments })))
+}
+
+pub async fn bind_task_relations(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+    Json(body): Json<TaskRelationsRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let session = task_api_session(&state, &headers, id).await?;
+    state
+        .tasks
+        .get(session.project.id, id, task_viewer(&session))
+        .await?;
+    let issues = state.task_relations.bind_issues(id, &body.issues).await?;
+    let comments = state
+        .task_relations
+        .bind_comments(id, &body.comments)
+        .await?;
+    Ok(Json(json!({ "issues": issues, "comments": comments })))
+}
+
+pub async fn unbind_task_relations(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+    Json(body): Json<TaskRelationsRequest>,
+) -> Result<StatusCode, ApiError> {
+    let session = task_api_session(&state, &headers, id).await?;
+    state
+        .tasks
+        .get(session.project.id, id, task_viewer(&session))
+        .await?;
+    state.task_relations.unbind_issues(id, &body.issues).await?;
+    state
+        .task_relations
+        .unbind_comments(id, &body.comments)
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 pub async fn bind_task_actor(
@@ -3909,20 +4088,8 @@ pub async fn create_follow_up_task(
         )
         .await?;
     state
-        .task_links
-        .add(
-            session.account.actor(),
-            AddTaskLink {
-                task_id: created.id,
-                kind: TaskLinkKind::Issue,
-                target_id: Some(issue.id),
-                url: None,
-                title: issue.title.clone(),
-                relation: TaskLinkRelation::References,
-                active: true,
-                metadata: json!({ "issue_id": issue.id, "source": "triage" }),
-            },
-        )
+        .task_relations
+        .bind_issues(created.id, &[issue.id])
         .await?;
     Ok((StatusCode::CREATED, Json(created)))
 }
@@ -4161,9 +4328,6 @@ pub async fn start_task(
             ),
         )
         .await?;
-    // Starting a task makes it the Issue's current handler; previous handlers
-    // stay in the link list as history.
-    state.task_links.handoff_task_issues(id).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -4445,62 +4609,6 @@ pub async fn save_workflow_layout(
     Ok(Json(workflow_error(
         state.workflows.save_layout(account.actor(), command).await,
     )?))
-}
-
-pub async fn list_task_links(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Path(task_id): Path<Uuid>,
-) -> Result<Json<Vec<foundry_domain::TaskLink>>, ApiError> {
-    let account = auth::api_account(&state, &headers).await?;
-    Ok(Json(state.task_links.list(account.actor(), task_id).await?))
-}
-
-pub async fn add_task_link(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Path(task_id): Path<Uuid>,
-    Json(body): Json<AddTaskLinkRequest>,
-) -> Result<Json<foundry_domain::TaskLink>, ApiError> {
-    let account = auth::api_account(&state, &headers).await?;
-    let kind = TaskLinkKind::parse(&body.kind).ok_or_else(|| {
-        ApiError::new(
-            StatusCode::BAD_REQUEST,
-            "invalid_task_link_kind",
-            format!("unknown task link kind {}", body.kind),
-        )
-    })?;
-    let relation = TaskLinkRelation::parse(&body.relation).ok_or_else(|| {
-        ApiError::new(
-            StatusCode::BAD_REQUEST,
-            "invalid_task_link_relation",
-            format!("unknown task link relation {}", body.relation),
-        )
-    })?;
-    let command = AddTaskLink {
-        task_id,
-        kind,
-        target_id: body.target_id,
-        url: body.url,
-        title: body.title,
-        relation,
-        active: body.active,
-        metadata: body.metadata,
-    };
-    Ok(Json(state.task_links.add(account.actor(), command).await?))
-}
-
-pub async fn remove_task_link(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Path((task_id, link_id)): Path<(Uuid, Uuid)>,
-) -> Result<StatusCode, ApiError> {
-    let account = auth::api_account(&state, &headers).await?;
-    state
-        .task_links
-        .remove(account.actor(), RemoveTaskLink { task_id, link_id })
-        .await?;
-    Ok(StatusCode::NO_CONTENT)
 }
 
 pub async fn workflows_index(State(state): State<AppState>, headers: HeaderMap) -> Response {
@@ -4992,10 +5100,17 @@ pub async fn create_git_merge_request_form(
     .into_response()
 }
 
+#[derive(serde::Deserialize)]
+pub struct GitMergeRequestPageQuery {
+    from: Option<String>,
+    to: Option<String>,
+}
+
 pub async fn git_merge_request_page(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path((id, merge_request_id)): Path<(Uuid, Uuid)>,
+    Query(query): Query<GitMergeRequestPageQuery>,
 ) -> Response {
     let session = match auth::web_account_session(&state, &headers).await {
         Ok(session) => session,
@@ -5024,14 +5139,109 @@ pub async fn git_merge_request_page(
         Ok(revisions) => revisions,
         Err(error) => return auth::web_error(error),
     };
+    // `?from=<revision|base>&to=<revision>` shows the diff between two stored
+    // revisions, so every round's change can be read without keeping a patch
+    // viewer on each card. Without a selection the live MR diff is shown.
+    let mut detail = detail;
+    let mut selection_error = None;
+    let selection = revision_selection(&query, &detail, &revisions);
+    if let Some((from, to)) = selection {
+        let from_commit = revision_commit(&detail, &revisions, from);
+        let to_commit = revision_commit(&detail, &revisions, Some(to));
+        match state
+            .code
+            .diff_commits(project.id, &from_commit, &to_commit)
+            .await
+        {
+            Ok(patch) => {
+                detail.diff = Some(GitMergeRequestDiffDAO {
+                    id: Uuid::now_v7(),
+                    project_id: project.id,
+                    merge_request_id,
+                    base_commit: from_commit,
+                    head_commit: to_commit,
+                    patch,
+                    created_at: OffsetDateTime::now_utc(),
+                });
+            }
+            Err(error) => {
+                selection_error = Some(format!("无法生成所选版本的 diff：{error}"));
+            }
+        }
+    }
     Html(foundry_web::git_merge_request_page(
         &session.context,
         &project,
         &detail,
         &revisions,
-        None,
+        selection,
+        selection_error.as_deref(),
     ))
     .into_response()
+}
+
+/// Parse `?from=&to=` into revision numbers. `None` means "keep the live diff":
+/// either the query named no selection, or it did not resolve to stored
+/// revisions (a stale link), or it is exactly the live base..head range.
+fn revision_selection(
+    query: &GitMergeRequestPageQuery,
+    detail: &foundry_domain::GitMergeRequestDetail,
+    revisions: &[foundry_domain::GitMergeRequestRevisionDAO],
+) -> Option<(Option<u32>, u32)> {
+    if query.from.is_none() && query.to.is_none() {
+        return None;
+    }
+    let latest = revisions.iter().map(|revision| revision.revision).max()?;
+    let from = match query.from.as_deref() {
+        None | Some("") | Some("base") => None,
+        Some(value) => match value.parse::<u32>() {
+            Ok(number) if revisions.iter().any(|revision| revision.revision == number) => {
+                Some(number)
+            }
+            _ => return None,
+        },
+    };
+    let to = match query.to.as_deref() {
+        None | Some("") => latest,
+        Some(value) => match value.parse::<u32>() {
+            Ok(number) if revisions.iter().any(|revision| revision.revision == number) => number,
+            _ => return None,
+        },
+    };
+    // The live diff already covers base..head; keep its stored patch and inline
+    // threads when the selection names that same range.
+    if from.is_none() && to == latest && rev_is_current(detail, revisions, to) {
+        return None;
+    }
+    Some((from, to))
+}
+
+/// The commit a selection side resolves to: `None` is the MR base, a revision
+/// number is that revision's head.
+fn revision_commit(
+    detail: &foundry_domain::GitMergeRequestDetail,
+    revisions: &[foundry_domain::GitMergeRequestRevisionDAO],
+    number: Option<u32>,
+) -> String {
+    match number {
+        None => detail.merge_request.base_commit.clone(),
+        Some(number) => revisions
+            .iter()
+            .find(|revision| revision.revision == number)
+            .map(|revision| revision.head_commit.clone())
+            .unwrap_or_else(|| detail.merge_request.head_commit.clone()),
+    }
+}
+
+fn rev_is_current(
+    detail: &foundry_domain::GitMergeRequestDetail,
+    revisions: &[foundry_domain::GitMergeRequestRevisionDAO],
+    number: u32,
+) -> bool {
+    revisions
+        .iter()
+        .find(|revision| revision.revision == number)
+        .is_some_and(|revision| revision.head_commit == detail.merge_request.head_commit)
 }
 
 pub async fn create_git_merge_request_comment(
@@ -5566,8 +5776,8 @@ pub async fn merge_git_merge_request_form(
 pub struct CodeTreeQuery {
     #[serde(default)]
     pub path: String,
-    #[serde(default, alias = "ref")]
-    pub revision: Option<String>,
+    #[serde(alias = "ref")]
+    pub revision: String,
     #[serde(default)]
     pub recursive: bool,
 }
@@ -5575,28 +5785,34 @@ pub struct CodeTreeQuery {
 #[derive(Debug, serde::Deserialize)]
 pub struct CodeFileQuery {
     pub path: String,
-    #[serde(default, alias = "ref")]
-    pub revision: Option<String>,
+    #[serde(alias = "ref")]
+    pub revision: String,
     #[serde(default)]
     pub offset: Option<u32>,
     #[serde(default)]
     pub limit: Option<u32>,
 }
 
-#[derive(Debug, serde::Deserialize, Default)]
+#[derive(Debug, serde::Deserialize)]
 pub struct CodeDiffQuery {
-    #[serde(default)]
-    pub from: Option<String>,
-    #[serde(default)]
-    pub to: Option<String>,
+    pub from: String,
+    pub to: String,
 }
 
-#[derive(Debug, serde::Deserialize, Default)]
+#[derive(Debug, serde::Deserialize)]
+pub struct CodeRevisionQuery {
+    #[serde(alias = "ref")]
+    pub revision: String,
+}
+
+#[derive(Debug, serde::Deserialize)]
 pub struct CodeCommentsQuery {
+    /// Branch the comments belong to. Comments are scoped by branch; a
+    /// commit is not accepted here.
+    #[serde(alias = "branch", alias = "ref")]
+    pub revision: String,
     #[serde(default)]
     pub path: Option<String>,
-    #[serde(default)]
-    pub branch: Option<String>,
     #[serde(default)]
     pub state: Option<String>,
     #[serde(default)]
@@ -5608,11 +5824,10 @@ pub struct CreateCodeCommentRequest {
     pub path: String,
     pub line: u32,
     pub body: String,
-    /// Commit, branch or tag the comment is anchored to. A branch/tag name
-    /// also labels the comment's branch; a commit falls back to the task's MR
-    /// branch, then to the project's configured branch.
-    #[serde(default, alias = "ref")]
-    pub revision: Option<String>,
+    /// Branch the comment is written against. Required; commits are not a
+    /// comment scope.
+    #[serde(alias = "ref")]
+    pub revision: String,
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -5632,30 +5847,6 @@ fn code_error(error: String) -> ApiError {
     ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, "code", error)
 }
 
-async fn task_code_reference(
-    state: &AppState,
-    session: &ApiSession,
-    task_id: Uuid,
-    requested: Option<&str>,
-) -> Result<String, ApiError> {
-    // A task with an open merge request always reads that MR's head. This is
-    // what makes a review read the branch under review without naming any
-    // workflow or stage, and a caller cannot override it with `revision`.
-    if let Ok(Some(merge_request)) = state
-        .git_merge_requests
-        .find_open_for_task(session.project.id, task_id)
-        .await
-    {
-        return Ok(merge_request.head_commit);
-    }
-
-    if let Some(reference) = requested.map(str::trim).filter(|value| !value.is_empty()) {
-        return Ok(reference.to_string());
-    }
-
-    Ok(session.project.git_branch.clone())
-}
-
 pub async fn code_tree(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -5667,11 +5858,14 @@ pub async fn code_tree(
         .tasks
         .get(session.project.id, task_id, task_viewer(&session))
         .await?;
-    let reference =
-        task_code_reference(&state, &session, task_id, query.revision.as_deref()).await?;
     let tree = state
         .code
-        .tree(session.project.id, &reference, &query.path, query.recursive)
+        .tree(
+            session.project.id,
+            &query.revision,
+            &query.path,
+            query.recursive,
+        )
         .await
         .map_err(code_error)?;
     Ok(Json(tree))
@@ -5688,13 +5882,11 @@ pub async fn code_file(
         .tasks
         .get(session.project.id, task_id, task_viewer(&session))
         .await?;
-    let reference =
-        task_code_reference(&state, &session, task_id, query.revision.as_deref()).await?;
     let file = state
         .code
         .file(
             session.project.id,
-            &reference,
+            &query.revision,
             &query.path,
             query.offset,
             query.limit,
@@ -5711,39 +5903,30 @@ pub async fn code_diff(
     Query(query): Query<CodeDiffQuery>,
 ) -> Result<Json<CodeDiffView>, ApiError> {
     let session = task_api_session(&state, &headers, task_id).await?;
+    state
+        .tasks
+        .get(session.project.id, task_id, task_viewer(&session))
+        .await?;
     let merge_request = state
         .git_merge_requests
         .find_open_for_task(session.project.id, task_id)
         .await?;
-    let Some(merge_request) = merge_request else {
-        return Ok(Json(CodeDiffView {
-            merge_request_id: None,
-            base_commit: String::new(),
-            head_commit: String::new(),
-            patch: String::new(),
-        }));
-    };
-    let from = query
-        .from
-        .as_deref()
-        .filter(|value| !value.is_empty() && *value != "base")
-        .unwrap_or(&merge_request.base_commit)
-        .to_string();
-    let to = query
-        .to
-        .as_deref()
-        .filter(|value| !value.is_empty() && *value != "head")
-        .unwrap_or(&merge_request.head_commit)
-        .to_string();
+    if query.from.trim().is_empty() || query.to.trim().is_empty() {
+        return Err(ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "code_diff_revision",
+            "diff requires both from and to revisions",
+        ));
+    }
     let patch = state
         .code
-        .diff_commits(session.project.id, &from, &to)
+        .diff_commits(session.project.id, query.from.trim(), query.to.trim())
         .await
         .map_err(code_error)?;
     Ok(Json(CodeDiffView {
-        merge_request_id: Some(merge_request.id),
-        base_commit: from,
-        head_commit: to,
+        merge_request_id: merge_request.map(|merge_request| merge_request.id),
+        base_commit: query.from,
+        head_commit: query.to,
         patch,
     }))
 }
@@ -5759,6 +5942,27 @@ pub async fn list_code_comments(
         .tasks
         .get(session.project.id, task_id, task_viewer(&session))
         .await?;
+    Ok(Json(
+        list_comments(&state, session.project.id, session.account.id, &query).await?,
+    ))
+}
+
+/// Shared by the task- and project-scoped comment listings: a comment belongs
+/// to a branch, not to a task.
+async fn list_comments(
+    state: &AppState,
+    project_id: Uuid,
+    viewer_id: Uuid,
+    query: &CodeCommentsQuery,
+) -> Result<Vec<foundry_domain::CodeComment>, ApiError> {
+    let revision = query.revision.trim();
+    if revision.is_empty() || foundry_domain::valid_blob_sha(revision) {
+        return Err(ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "code_comment_branch",
+            "comments are scoped by branch; pass a branch name as revision",
+        ));
+    }
     let state_filter = match query.state.as_deref() {
         Some(value) => Some(
             foundry_domain::CodeCommentState::parse(value).ok_or_else(|| {
@@ -5781,19 +5985,17 @@ pub async fn list_code_comments(
         })?,
         None => foundry_domain::CodeCommentScope::All,
     };
-    Ok(Json(
-        state
-            .code_comments
-            .list(
-                task_id,
-                session.account.id,
-                query.path,
-                query.branch,
-                state_filter,
-                scope,
-            )
-            .await?,
-    ))
+    Ok(state
+        .code_comments
+        .list(
+            project_id,
+            viewer_id,
+            revision,
+            query.path.clone(),
+            state_filter,
+            scope,
+        )
+        .await?)
 }
 
 pub async fn project_git_import_status(
@@ -5872,37 +6074,10 @@ pub async fn list_project_code_comments(
     Path(project_id): Path<Uuid>,
     Query(query): Query<CodeCommentsQuery>,
 ) -> Result<Json<Vec<foundry_domain::CodeComment>>, ApiError> {
-    let session = auth::api_account(&state, &headers).await?;
-    state.projects.get(session.actor(), project_id).await?;
-    let branch = query
-        .branch
-        .as_deref()
-        .map(str::trim)
-        .filter(|branch| !branch.is_empty())
-        .ok_or_else(|| {
-            ApiError::new(
-                StatusCode::UNPROCESSABLE_ENTITY,
-                "code_comment_branch",
-                "branch is required",
-            )
-        })?;
-    let state_filter = match query.state.as_deref() {
-        Some(value) => Some(
-            foundry_domain::CodeCommentState::parse(value).ok_or_else(|| {
-                ApiError::new(
-                    StatusCode::UNPROCESSABLE_ENTITY,
-                    "code_comment_state",
-                    format!("unknown code comment state {value}"),
-                )
-            })?,
-        ),
-        None => None,
-    };
+    let account = auth::api_account(&state, &headers).await?;
+    state.projects.get(account.actor(), project_id).await?;
     Ok(Json(
-        state
-            .code_comments
-            .list_project(project_id, branch, query.path, state_filter)
-            .await?,
+        list_comments(&state, project_id, account.id, &query).await?,
     ))
 }
 
@@ -5917,42 +6092,23 @@ pub async fn create_code_comment(
         .tasks
         .get(session.project.id, task_id, task_viewer(&session))
         .await?;
-    let reference =
-        task_code_reference(&state, &session, task_id, body.revision.as_deref()).await?;
-    let commit = state
-        .code
-        .resolve_commit(session.project.id, &reference)
-        .await
-        .map_err(code_error)?;
-    // A branch/tag revision is also the comment's branch label. A commit or no
-    // revision uses the task's MR branch, then the project's configured branch.
-    let branch = match body
-        .revision
-        .as_deref()
-        .map(str::trim)
-        .filter(|revision| !revision.is_empty() && !foundry_domain::valid_blob_sha(revision))
-    {
-        Some(revision) => revision.to_owned(),
-        None => match state
-            .git_merge_requests
-            .find_open_for_task(session.project.id, task_id)
-            .await
-        {
-            Ok(Some(merge_request)) => merge_request.source_branch,
-            _ => session.project.git_branch.clone(),
-        },
-    };
+    let branch = body.revision.trim();
+    if branch.is_empty() || foundry_domain::valid_blob_sha(branch) {
+        return Err(ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "code_comment_branch",
+            "comments are scoped by branch; pass a branch name as revision",
+        ));
+    }
     let comment = state
         .code_comments
         .create(
             session.account.id,
             session.account.kind.as_str(),
             session.project.id,
-            task_id,
-            branch,
+            branch.to_string(),
             body.path,
             body.line,
-            commit,
             body.body,
         )
         .await?;
@@ -5966,7 +6122,7 @@ pub async fn reply_code_comment(
     Json(body): Json<ReplyCodeCommentRequest>,
 ) -> Result<Json<foundry_domain::CodeComment>, ApiError> {
     let session = task_api_session(&state, &headers, task_id).await?;
-    ensure_code_comment(&state, task_id, comment_id, session.account.id).await?;
+    ensure_code_comment(&state, session.project.id, comment_id).await?;
     Ok(Json(
         state
             .code_comments
@@ -5986,7 +6142,7 @@ pub async fn resolve_code_comment(
     Path((task_id, comment_id)): Path<(Uuid, Uuid)>,
 ) -> Result<Json<foundry_domain::CodeComment>, ApiError> {
     let session = task_api_session(&state, &headers, task_id).await?;
-    ensure_code_comment(&state, task_id, comment_id, session.account.id).await?;
+    ensure_code_comment(&state, session.project.id, comment_id).await?;
     Ok(Json(
         state
             .code_comments
@@ -6001,7 +6157,7 @@ pub async fn close_code_comment(
     Path((task_id, comment_id)): Path<(Uuid, Uuid)>,
 ) -> Result<Json<foundry_domain::CodeComment>, ApiError> {
     let session = task_api_session(&state, &headers, task_id).await?;
-    ensure_code_comment(&state, task_id, comment_id, session.account.id).await?;
+    ensure_code_comment(&state, session.project.id, comment_id).await?;
     Ok(Json(
         state
             .code_comments
@@ -6016,7 +6172,7 @@ pub async fn reopen_code_comment(
     Path((task_id, comment_id)): Path<(Uuid, Uuid)>,
 ) -> Result<Json<foundry_domain::CodeComment>, ApiError> {
     let session = task_api_session(&state, &headers, task_id).await?;
-    ensure_code_comment(&state, task_id, comment_id, session.account.id).await?;
+    ensure_code_comment(&state, session.project.id, comment_id).await?;
     Ok(Json(
         state
             .code_comments
@@ -6027,22 +6183,11 @@ pub async fn reopen_code_comment(
 
 async fn ensure_code_comment(
     state: &AppState,
-    task_id: Uuid,
+    project_id: Uuid,
     comment_id: Uuid,
-    viewer_id: Uuid,
 ) -> Result<(), ApiError> {
-    let comments = state
-        .code_comments
-        .list(
-            task_id,
-            viewer_id,
-            None,
-            None,
-            None,
-            foundry_domain::CodeCommentScope::All,
-        )
-        .await?;
-    if comments.iter().any(|comment| comment.id == comment_id) {
+    let comment = state.code_comments.get(comment_id).await?;
+    if comment.project_id == project_id {
         Ok(())
     } else {
         Err(ApiError::new(
@@ -6060,8 +6205,8 @@ async fn ensure_code_comment(
 #[derive(Debug, serde::Deserialize)]
 pub struct CodeFilesQuery {
     pub level: u8,
-    #[serde(default)]
-    pub revision: Option<String>,
+    #[serde(alias = "ref")]
+    pub revision: String,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -6087,6 +6232,8 @@ pub struct ScoreFileRef {
 #[derive(Debug, serde::Deserialize)]
 pub struct AwardCodeScoresRequest {
     pub level: u8,
+    #[serde(alias = "ref")]
+    pub revision: String,
     #[serde(default)]
     pub files: Vec<ScoreFileRef>,
 }
@@ -6115,11 +6262,9 @@ pub async fn code_files(
         .tasks
         .get(session.project.id, task_id, task_viewer(&session))
         .await?;
-    let reference =
-        task_code_reference(&state, &session, task_id, query.revision.as_deref()).await?;
     let commit = state
         .code
-        .resolve_commit(session.project.id, &reference)
+        .resolve_commit(session.project.id, &query.revision)
         .await
         .map_err(code_error)?;
     let tree = state
@@ -6181,10 +6326,9 @@ pub async fn award_code_scores(
         .tasks
         .get(session.project.id, task_id, task_viewer(&session))
         .await?;
-    let reference = task_code_reference(&state, &session, task_id, None).await?;
     let commit = state
         .code
-        .resolve_commit(session.project.id, &reference)
+        .resolve_commit(session.project.id, &body.revision)
         .await
         .map_err(code_error)?;
     let mut blobs = std::collections::BTreeSet::new();
@@ -6223,12 +6367,12 @@ pub async fn prune_code_scores(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path(task_id): Path<Uuid>,
+    Query(query): Query<CodeRevisionQuery>,
 ) -> Result<StatusCode, ApiError> {
     let session = task_api_session(&state, &headers, task_id).await?;
-    let reference = task_code_reference(&state, &session, task_id, None).await?;
     let commit = state
         .code
-        .resolve_commit(session.project.id, &reference)
+        .resolve_commit(session.project.id, &query.revision)
         .await
         .map_err(code_error)?;
     let tree = state

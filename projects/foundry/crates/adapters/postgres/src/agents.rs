@@ -356,22 +356,9 @@ impl PostgresStore {
         if locked.is_none() {
             return Err(RepoError::NotFound);
         }
-        let existing: Option<Uuid> = sqlx::query_scalar(
-            "select id from agent_definitions \
-             where project_id = $1 and role = $2 and enabled limit 1",
-        )
-        .bind(project_id)
-        .bind(&command.role)
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(backend)?;
-        if let Some(id) = existing {
-            tx.commit().await.map_err(map_write_error)?;
-            return self
-                .agent_definition(id)
-                .await?
-                .ok_or_else(|| RepoError::Backend(format!("agent definition {id} disappeared")));
-        }
+        // A project may have a pool of agents for one role: the assigner
+        // creates another one when every existing agent is busy. The caller
+        // looks up an idle agent first; creating always inserts a new row.
         crate::account::insert_account_row(&mut *tx, account).await?;
         insert_project_member_row(&mut *tx, project_id, account.id).await?;
         let id = insert_definition_row(&mut *tx, command, account.id, name).await?;

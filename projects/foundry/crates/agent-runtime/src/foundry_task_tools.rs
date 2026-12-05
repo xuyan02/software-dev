@@ -186,12 +186,173 @@ impl Tool for TaskGetTool {
         _context: &ToolContext,
     ) -> Result<ToolOutput, ToolError> {
         let task_id = parse_uuid(&arguments, "task_id")?;
-        let task = self
+        let mut task = self
             .client
             .get_task(task_id)
             .await
             .map_err(|error| ToolError::Failed(error.to_string()))?;
+        // Associations are a separate query; merge them into the task view so
+        // `task get` is the single read for "what is this task handling".
+        if let Ok(relations) = self.client.task_relations(task_id).await
+            && let Value::Object(map) = &mut task
+        {
+            map.insert("relations".to_string(), relations);
+        }
         pretty(task)
+    }
+}
+
+/// One tool for every task action. The planner and the verifier use the
+/// `bind_*`/`unbind_*` actions to relate a task to the Issues and code comments
+/// it handles; the rest dispatch to the action-specific implementations below.
+pub struct TaskTool {
+    client: Arc<FoundryClient>,
+}
+
+impl TaskTool {
+    pub fn new(client: Arc<FoundryClient>) -> Self {
+        Self { client }
+    }
+
+    fn delegated(&self, action: &str) -> Option<Arc<dyn Tool>> {
+        let client = Arc::clone(&self.client);
+        let tool: Arc<dyn Tool> = match action {
+            "ready_list" => Arc::new(TasksReadyListTool::new(client)),
+            "start" => Arc::new(TaskStartTool::new(client)),
+            "list" => Arc::new(TasksListTool::new(client)),
+            "get" => Arc::new(TaskGetTool::new(client)),
+            "allowed_operations" => Arc::new(TaskAllowedOperationsTool::new(client)),
+            "operation" => Arc::new(TaskOperationTool::new(client)),
+            "comment" => Arc::new(TaskCommentTool::new(client)),
+            "history" => Arc::new(TaskHistoryTool::new(client)),
+            "assign_agent" => Arc::new(TaskAssignAgentTool::new(client)),
+            "spawn_children" => Arc::new(TaskSpawnChildrenTool::new(client)),
+            "children" => Arc::new(TaskChildrenTool::new(client)),
+            "create_follow_up" => Arc::new(TaskCreateFollowUpTool::new(client)),
+            "bind_actor" => Arc::new(TaskBindActorTool::new(client)),
+            _ => return None,
+        };
+        Some(tool)
+    }
+
+    fn ids(arguments: &Value, plural: &str, singular: &str) -> Vec<Uuid> {
+        let mut ids = Vec::new();
+        if let Some(list) = arguments.get(plural).and_then(Value::as_array) {
+            for value in list {
+                if let Some(id) = value.as_str().and_then(|id| id.parse().ok()) {
+                    ids.push(id);
+                }
+            }
+        }
+        if let Some(id) = arguments
+            .get(singular)
+            .and_then(Value::as_str)
+            .and_then(|id| id.parse().ok())
+        {
+            ids.push(id);
+        }
+        ids
+    }
+}
+
+#[async_trait]
+impl Tool for TaskTool {
+    fn definition(&self) -> ToolSpec {
+        ToolSpec {
+            name: "task".to_string(),
+            description: "Read and operate a task: get/children/history/operations/comments, \
+                          spawn children, and bind or unbind the Issues and code comments the \
+                          task is handling."
+                .to_string(),
+            input_schema: json!({
+                "type": "object",
+                "required": ["action"],
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": [
+                            "ready_list", "start", "list", "get", "allowed_operations",
+                            "operation", "comment", "history", "assign_agent",
+                            "spawn_children", "children", "create_follow_up", "bind_actor",
+                            "bind_issue", "unbind_issue", "bind_comment", "unbind_comment"
+                        ]
+                    },
+                    "task_id": { "type": "string", "format": "uuid" },
+                    "issue_ids": { "type": "array", "items": { "type": "string", "format": "uuid" } },
+                    "comment_ids": { "type": "array", "items": { "type": "string", "format": "uuid" } },
+                    "issue_id": { "type": "string", "format": "uuid" },
+                    "comment_id": { "type": "string", "format": "uuid" },
+                    "operation": { "type": "string", "description": "Stage-qualified operation for action=operation, e.g. plan:done." },
+                    "body": { "type": "string" },
+                    "role": { "type": "string" },
+                    "account_id": { "type": "string", "format": "uuid" },
+                    "agent_definition_id": { "type": "string", "format": "uuid" },
+                    "workflow": { "type": "string" },
+                    "title": { "type": "string" },
+                    "description": { "type": "string" },
+                    "input": { "type": "object" },
+                    "sequential": { "type": "boolean" },
+                    "tasks": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "required": ["workflow", "title", "description"],
+                            "properties": {
+                                "workflow": { "type": "string" },
+                                "title": { "type": "string" },
+                                "description": { "type": "string" },
+                                "depends_on": {
+                                    "type": "array",
+                                    "items": { "type": "integer", "minimum": 0 }
+                                }
+                            }
+                        }
+                    }
+                }
+            }),
+        }
+    }
+
+    async fn call(&self, arguments: Value, context: &ToolContext) -> Result<ToolOutput, ToolError> {
+        let action = arguments
+            .get("action")
+            .and_then(Value::as_str)
+            .ok_or_else(|| ToolError::InvalidArguments("missing action".to_string()))?;
+        if let Some(tool) = self.delegated(action) {
+            return tool.call(arguments, context).await;
+        }
+        let task_id = parse_uuid(&arguments, "task_id")?;
+        match action {
+            "bind_issue" | "unbind_issue" => {
+                let issues = Self::ids(&arguments, "issue_ids", "issue_id");
+                let value = if action == "bind_issue" {
+                    self.client.bind_task_relations(task_id, &issues, &[]).await
+                } else {
+                    self.client
+                        .unbind_task_relations(task_id, &issues, &[])
+                        .await
+                }
+                .map_err(|error| ToolError::Failed(error.to_string()))?;
+                pretty(value)
+            }
+            "bind_comment" | "unbind_comment" => {
+                let comments = Self::ids(&arguments, "comment_ids", "comment_id");
+                let value = if action == "bind_comment" {
+                    self.client
+                        .bind_task_relations(task_id, &[], &comments)
+                        .await
+                } else {
+                    self.client
+                        .unbind_task_relations(task_id, &[], &comments)
+                        .await
+                }
+                .map_err(|error| ToolError::Failed(error.to_string()))?;
+                pretty(value)
+            }
+            other => Err(ToolError::InvalidArguments(format!(
+                "unknown task action `{other}`"
+            ))),
+        }
     }
 }
 
@@ -413,103 +574,6 @@ impl Tool for TaskHistoryTool {
             .await
             .map_err(|error| ToolError::Failed(error.to_string()))?;
         pretty(history)
-    }
-}
-
-pub struct TaskAddLinkTool {
-    client: Arc<FoundryClient>,
-}
-
-impl TaskAddLinkTool {
-    pub fn new(client: Arc<FoundryClient>) -> Self {
-        Self { client }
-    }
-}
-
-#[async_trait]
-impl Tool for TaskAddLinkTool {
-    fn definition(&self) -> ToolSpec {
-        ToolSpec {
-            name: "task_add_link".to_string(),
-            description: "Add a link from a task to an Issue, document or URL.".to_string(),
-            input_schema: json!({
-                "type": "object",
-                "required": ["task_id", "kind", "title", "relation"],
-                "properties": {
-                    "task_id": { "type": "string", "format": "uuid" },
-                    "kind": { "type": "string" },
-                    "target_id": { "type": "string", "format": "uuid" },
-                    "url": { "type": "string" },
-                    "title": { "type": "string" },
-                    "relation": { "type": "string" },
-                    "active": { "type": "boolean", "description": "Make this Issue link the current handling task; previous handlers become history." },
-                    "metadata": { "type": "object" }
-                }
-            }),
-        }
-    }
-
-    async fn call(
-        &self,
-        arguments: Value,
-        _context: &ToolContext,
-    ) -> Result<ToolOutput, ToolError> {
-        let task_id = parse_uuid(&arguments, "task_id")?;
-        let mut body = arguments.clone();
-        if let Some(object) = body.as_object_mut() {
-            object.remove("task_id");
-        }
-        let link = self
-            .client
-            .add_task_link(task_id, body)
-            .await
-            .map_err(|error| ToolError::Failed(error.to_string()))?;
-        pretty(link)
-    }
-}
-
-pub struct TaskRemoveLinkTool {
-    client: Arc<FoundryClient>,
-}
-
-impl TaskRemoveLinkTool {
-    pub fn new(client: Arc<FoundryClient>) -> Self {
-        Self { client }
-    }
-}
-
-#[async_trait]
-impl Tool for TaskRemoveLinkTool {
-    fn definition(&self) -> ToolSpec {
-        ToolSpec {
-            name: "task_remove_link".to_string(),
-            description: "Remove a link from a task.".to_string(),
-            input_schema: json!({
-                "type": "object",
-                "required": ["task_id", "link_id"],
-                "properties": {
-                    "task_id": { "type": "string", "format": "uuid" },
-                    "link_id": { "type": "string", "format": "uuid" }
-                }
-            }),
-        }
-    }
-
-    async fn call(
-        &self,
-        arguments: Value,
-        _context: &ToolContext,
-    ) -> Result<ToolOutput, ToolError> {
-        let task_id = parse_uuid(&arguments, "task_id")?;
-        let link_id = parse_uuid(&arguments, "link_id")?;
-        let result = self
-            .client
-            .remove_task_link(task_id, link_id)
-            .await
-            .map_err(|error| ToolError::Failed(error.to_string()))?;
-        Ok(ToolOutput::success(
-            serde_json::to_string_pretty(&result).unwrap_or_default(),
-        ))
     }
 }
 

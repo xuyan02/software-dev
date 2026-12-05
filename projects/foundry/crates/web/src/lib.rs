@@ -11,14 +11,75 @@ use foundry_domain::{
     GitReviewThread, GitReviewThreadStatus, Issue, IssueClassification, IssueConfidence, IssueKind,
     IssueSeverity, IssueSourceKind, IssueStatus, MergeRequestChangeStatus, MergeRequestDetail,
     MergeRequestReview, MergeRequestStatus, Project, ProjectQuality, ProjectRole, ProjectStatus,
-    QualityStage, RoleKind, Task, TaskDispatchState, TaskLink, TaskLinkKind, TaskLinkRelation,
-    TaskState, Trigger, WorkflowDefinition, WorkflowOption, WorkflowOwner,
+    QualityStage, RoleKind, Task, TaskDispatchState, TaskState, Trigger, WorkflowDefinition,
+    WorkflowOption, WorkflowOwner,
 };
 use serde::Serialize;
 use std::collections::BTreeSet;
 
 /// Vendored Mermaid bundle served at `/assets/mermaid.min.js`.
 pub const MERMAID_SCRIPT: &str = include_str!("../../../web/vendor/mermaid.min.js");
+
+/// Revision comparison without a full page load: fetch the page for the
+/// selected `?from=&to=`, then replace only the diff and thread sections.
+/// Falls back to a normal navigation when the fetch or parse fails.
+const REVISION_COMPARE_SCRIPT: &str = r#"<script>
+(function () {
+  const diff = document.getElementById('revision-diff');
+  const threads = document.getElementById('revision-threads');
+  if (!diff) return;
+  let current = null;
+
+  function replace(target, parsed) {
+    if (!target) return;
+    const next = parsed.getElementById(target.id);
+    if (next) target.innerHTML = next.innerHTML;
+  }
+
+  async function load(url, push) {
+    if (current) current.abort();
+    current = new AbortController();
+    diff.classList.add('loading');
+    diff.setAttribute('aria-busy', 'true');
+    try {
+      const response = await fetch(url, {
+        credentials: 'same-origin',
+        signal: current.signal,
+      });
+      if (!response.ok) throw new Error(String(response.status));
+      const parsed = new DOMParser().parseFromString(await response.text(), 'text/html');
+      replace(diff, parsed);
+      replace(threads, parsed);
+      if (push) history.pushState({ revision: url }, '', url);
+    } catch (error) {
+      if (error.name !== 'AbortError') window.location.assign(url);
+    } finally {
+      diff.classList.remove('loading');
+      diff.removeAttribute('aria-busy');
+    }
+  }
+
+  function targetUrl(form) {
+    const url = new URL(form.action, window.location.href);
+    for (const [key, value] of new FormData(form)) url.searchParams.set(key, value);
+    return url.toString();
+  }
+
+  document.addEventListener('submit', function (event) {
+    const form = event.target.closest && event.target.closest('form.revision-compare');
+    if (!form) return;
+    event.preventDefault();
+    load(targetUrl(form), true);
+  });
+
+  document.addEventListener('change', function (event) {
+    const select = event.target.closest && event.target.closest('form.revision-compare select');
+    if (select) select.form.requestSubmit();
+  });
+
+  window.addEventListener('popstate', function () { load(window.location.href, false); });
+})();
+</script>"#;
 
 /// One arche element as sent to the tree endpoint and rendered in the
 /// console. `hash` addresses the immutable element object.
@@ -257,9 +318,46 @@ table.field-diff td.diff-after { background:rgba(46,160,67,.10); }
   .diff-row.removed { background:rgba(248,81,73,.22); }
   .diff-row.hunk { color:#8b949e; }
   .diff-thread { border-left-color:#30363d; }
+  .revision-card.current { border-color:#3fb950; box-shadow:inset 3px 0 0 #3fb950; }
+  .revision-card.current .revision-badge { background:#238636; border-color:#238636; }
+  .revision-current { color:#3fb950; }
+  .revision-meta .rev-add { color:#3fb950; }
+  .revision-meta .rev-del { color:#ff7b72; }
 }
 .diff-thread .comment-card { margin:4px 0; padding:6px 8px; border:1px solid var(--line);
                              border-radius:6px; background:var(--bg); }
+.revision-list { list-style:none; margin:10px 0 0; padding:0; display:flex;
+                 flex-direction:column; gap:10px; }
+.revision-card { border:1px solid var(--line); border-radius:10px; background:var(--panel);
+                 padding:10px 12px; }
+.revision-card.current { border-color:#2da44e; box-shadow:inset 3px 0 0 #2da44e; }
+.revision-head { display:flex; align-items:center; gap:8px; flex-wrap:wrap; }
+.revision-badge { display:inline-block; padding:1px 8px; border-radius:999px;
+                  background:var(--bg); border:1px solid var(--line);
+                  font-family:ui-monospace, SFMono-Regular, Menlo, monospace;
+                  font-size:12px; color:inherit; text-decoration:none; }
+.revision-badge:hover { border-color:var(--muted); }
+.revision-card.current .revision-badge { background:#2da44e; border-color:#2da44e; color:#fff; }
+.revision-range { font-family:ui-monospace, SFMono-Regular, Menlo, monospace; font-size:12.5px; }
+.revision-range .arrow { color:var(--muted); margin:0 4px; }
+.revision-current { font-size:12px; color:#2da44e; font-weight:600; }
+.revision-time { margin-left:auto; color:var(--muted); font-size:12px; }
+.revision-meta { display:flex; gap:10px; flex-wrap:wrap; margin-top:6px;
+                 color:var(--muted); font-size:12px; }
+.revision-meta .rev-add { color:#1a7f37; font-weight:600; }
+.revision-meta .rev-del { color:#b42318; font-weight:600; }
+.revision-compare { display:flex; align-items:center; gap:8px; flex-wrap:wrap;
+                    margin:10px 0 0; padding:8px 10px; border:1px solid var(--line);
+                    border-radius:10px; background:var(--panel); font-size:13px; }
+.revision-compare label { display:flex; align-items:center; gap:6px; color:var(--muted); }
+.revision-compare select { padding:4px 8px; border:1px solid var(--line); border-radius:6px;
+                           background:var(--bg); color:inherit; font:inherit; }
+.revision-compare .compare-arrow { color:var(--muted); font-weight:600; }
+.revision-compare button { margin-left:auto; padding:4px 12px; border-radius:6px;
+                           border:1px solid var(--line); background:var(--bg);
+                           color:inherit; font:inherit; cursor:pointer; }
+.revision-compare button:hover { border-color:var(--muted); }
+#revision-diff.loading { opacity:.55; pointer-events:none; transition:opacity .15s; }
 .markdown > :first-child { margin-top:0; }
 .markdown > :last-child { margin-bottom:0; }
 .markdown p { margin:8px 0; }
@@ -2103,7 +2201,29 @@ fn render_task_tree(
     }
 }
 
-pub fn task_page(ctx: &ConsoleContext, task: &Task, links: &[TaskLink]) -> String {
+#[derive(Debug, Clone)]
+pub struct TaskIssueLink {
+    pub id: String,
+    pub title: String,
+    pub state: String,
+    pub active: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct TaskCommentLink {
+    pub id: String,
+    pub path: String,
+    pub line: u32,
+    pub state: String,
+    pub active: bool,
+}
+
+pub fn task_page(
+    ctx: &ConsoleContext,
+    task: &Task,
+    issues: &[TaskIssueLink],
+    comments: &[TaskCommentLink],
+) -> String {
     let actor_name = |actor: &foundry_domain::TaskActor| {
         let name = escape(&actor.display_name);
         match (ctx.viewer.is_admin(), actor.agent_definition_id) {
@@ -2196,29 +2316,35 @@ pub fn task_page(ctx: &ConsoleContext, task: &Task, links: &[TaskLink]) -> Strin
             .join("\n")
     };
 
-    let link_rows = if links.is_empty() {
-        r#"<tr><td colspan="4" class="empty">没有关联对象。</td></tr>"#.to_string()
+    let issue_rows = if issues.is_empty() {
+        r#"<tr><td colspan="3" class="empty">没有关联 Issue。</td></tr>"#.to_string()
     } else {
-        links
+        issues
             .iter()
-            .map(|link| {
-                let target = match (link.kind, link.target_id, link.url.as_deref()) {
-                    (TaskLinkKind::Issue, Some(id), _) => {
-                        format!(r#"<a href="/issues/{id}">打开议题</a>"#)
-                    }
-                    (TaskLinkKind::Url, _, Some(url)) => format!(
-                        r#"<a href="{url}" rel="noreferrer">打开链接</a>"#,
-                        url = escape(url)
-                    ),
-                    (_, Some(id), _) => format!("<code>{id}</code>"),
-                    _ => "—".to_string(),
-                };
+            .map(|issue| {
                 format!(
-                    r#"<tr><td>{kind}</td><td>{relation}</td><td>{title}</td><td>{target}</td></tr>"#,
-                    kind = task_link_kind_label(link.kind),
-                    relation = task_link_relation_label(link.relation),
-                    title = escape(&link.title),
-                    target = target,
+                    r#"<tr><td><a href="/issues/{id}">{title}</a></td><td>{state}</td><td>{binding}</td></tr>"#,
+                    id = escape(&issue.id),
+                    title = escape(&issue.title),
+                    state = escape(&issue.state),
+                    binding = if issue.active { "当前" } else { "历史" },
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let comment_rows = if comments.is_empty() {
+        r#"<tr><td colspan="3" class="empty">没有关联代码评论。</td></tr>"#.to_string()
+    } else {
+        comments
+            .iter()
+            .map(|comment| {
+                format!(
+                    r#"<tr><td><code>{path}:{line}</code></td><td>{state}</td><td>{binding}</td></tr>"#,
+                    path = escape(&comment.path),
+                    line = comment.line,
+                    state = escape(&comment.state),
+                    binding = if comment.active { "当前" } else { "历史" },
                 )
             })
             .collect::<Vec<_>>()
@@ -2348,10 +2474,15 @@ pub fn task_page(ctx: &ConsoleContext, task: &Task, links: &[TaskLink]) -> Strin
 <thead><tr><th>角色</th><th>类型</th><th>指派</th><th>Actor</th></tr></thead>
 <tbody>{role_rows}</tbody>
 </table>
-<h2>关联对象</h2>
+<h2>关联 Issue</h2>
 <table>
-<thead><tr><th>类型</th><th>关系</th><th>标题</th><th>目标</th></tr></thead>
-<tbody>{link_rows}</tbody>
+<thead><tr><th>标题</th><th>状态</th><th>关联</th></tr></thead>
+<tbody>{issue_rows}</tbody>
+</table>
+<h2>关联代码评论</h2>
+<table>
+<thead><tr><th>位置</th><th>状态</th><th>关联</th></tr></thead>
+<tbody>{comment_rows}</tbody>
 </table>
 <h2>依赖</h2>
 <table>
@@ -2387,14 +2518,21 @@ pub fn task_page(ctx: &ConsoleContext, task: &Task, links: &[TaskLink]) -> Strin
     layout(ctx, Section::Tasks, &task.title, &body)
 }
 
-pub fn issue_dashboard(ctx: &ConsoleContext, issues: &[Issue]) -> String {
+pub fn issue_dashboard(
+    ctx: &ConsoleContext,
+    issues: &[Issue],
+    in_process: &BTreeSet<uuid::Uuid>,
+) -> String {
     let fresh = issues
         .iter()
         .filter(|issue| issue.status == IssueStatus::Open)
         .count();
     let active = issues
         .iter()
-        .filter(|issue| issue.status == IssueStatus::InProgress)
+        .filter(|issue| {
+            issue.status == IssueStatus::InProgress
+                || (issue.status == IssueStatus::Pooled && in_process.contains(&issue.id))
+        })
         .count();
     let resolved = issues
         .iter()
@@ -2421,7 +2559,12 @@ pub fn issue_dashboard(ctx: &ConsoleContext, issues: &[Issue]) -> String {
                     id = issue.id,
                     title = escape(&issue.title),
                     kind = issue_kind_label(issue.kind),
-                    status = issue_status_label(issue.status),
+                    status =
+                        if issue.status == IssueStatus::Pooled && in_process.contains(&issue.id) {
+                            "进行中（任务处理）"
+                        } else {
+                            issue_status_label(issue.status)
+                        },
                     severity = issue.severity.map(issue_severity_label).unwrap_or("—"),
                     assignee = issue
                         .assignee
@@ -5884,32 +6027,6 @@ fn role_kind_label(kind: RoleKind) -> &'static str {
     }
 }
 
-fn task_link_kind_label(kind: TaskLinkKind) -> &'static str {
-    match kind {
-        TaskLinkKind::Issue => "议题",
-        TaskLinkKind::Requirement => "需求",
-        TaskLinkKind::Design => "设计",
-        TaskLinkKind::Adr => "ADR",
-        TaskLinkKind::Contract => "契约",
-        TaskLinkKind::Decision => "决策",
-        TaskLinkKind::Task => "任务",
-        TaskLinkKind::Artifact => "产物",
-        TaskLinkKind::Url => "链接",
-    }
-}
-
-fn task_link_relation_label(relation: TaskLinkRelation) -> &'static str {
-    match relation {
-        TaskLinkRelation::Clarifies => "澄清",
-        TaskLinkRelation::Implements => "实现",
-        TaskLinkRelation::DependsOn => "依赖",
-        TaskLinkRelation::References => "引用",
-        TaskLinkRelation::Produces => "产出",
-        TaskLinkRelation::Verifies => "验证",
-        TaskLinkRelation::Related => "相关",
-    }
-}
-
 fn issue_status_label(status: IssueStatus) -> &'static str {
     use IssueStatus::*;
     match status {
@@ -6097,9 +6214,25 @@ pub fn git_merge_request_page(
     project: &Project,
     detail: &GitMergeRequestDetail,
     revisions: &[GitMergeRequestRevisionDAO],
+    selection: Option<(Option<u32>, u32)>,
     error: Option<&str>,
 ) -> String {
     let request = &detail.merge_request;
+    let latest = revisions
+        .iter()
+        .map(|revision| revision.revision)
+        .max()
+        .unwrap_or(0);
+    let (selected_from, selected_to) = selection.unwrap_or((None, latest));
+    // Inline review threads are anchored to the live MR head; on a historical
+    // range they would land on unrelated lines, so only the current view shows
+    // them inside the diff. The thread list below always shows them.
+    let showing_current = selected_from.is_none() && selected_to == latest;
+    let inline_threads: &[GitReviewThread] = if showing_current {
+        &detail.threads
+    } else {
+        &[]
+    };
     let error = error
         .map(|message| format!(r#"<div class="card error">{}</div>"#, escape(message)))
         .unwrap_or_default();
@@ -6137,13 +6270,8 @@ pub fn git_merge_request_page(
         .diff
         .as_ref()
         .map(|diff| {
-            let (lines, rendered) = render_git_diff(
-                project,
-                request,
-                diff,
-                ctx.can_contribute(),
-                &detail.threads,
-            );
+            let (lines, rendered) =
+                render_git_diff(project, request, diff, ctx.can_contribute(), inline_threads);
             (
                 format!(
                     r#"<p class="hint"><code>{base}</code> → <code>{head}</code></p>{lines}"#,
@@ -6225,39 +6353,103 @@ pub fn git_merge_request_page(
         String::new()
     };
     let short = |commit: &str| commit.chars().take(10).collect::<String>();
-    let revisions_html = if revisions.is_empty() {
-        r#"<p class="hint">还没有 revision；head 前进后会出现。</p>"#.to_string()
+    let (revisions_html, compare_html) = if revisions.is_empty() {
+        (
+            r#"<p class="hint">还没有 revision；head 前进后会出现。</p>"#.to_string(),
+            String::new(),
+        )
     } else {
-        let rows = revisions
+        // Newest first: the current head is what a reader opens the page for.
+        let items = revisions
             .iter()
+            .rev()
             .map(|revision| {
+                let (files, added, removed) = patch_stats(&revision.patch);
+                let current = if revision.revision == latest {
+                    r#"<span class="revision-current">当前</span>"#
+                } else {
+                    ""
+                };
                 format!(
-                    r#"<tr>
-<td>r{revision}</td>
-<td><code>{base}…</code> → <code>{head}…</code></td>
-<td>{bytes} 字节</td>
-<td>{at}</td>
-</tr>
-<tr><td colspan="4"><details><summary>patch</summary><pre>{patch}</pre></details></td></tr>"#,
+                    r#"<li class="revision-card{current_class}">
+<div class="revision-head">
+<a class="revision-badge" href="/projects/{project}/git-merge-requests/{request}?from=base&to={revision}">r{revision}</a>{current}
+<span class="revision-range"><code>{base}</code><span class="arrow">→</span><code>{head}</code></span>
+<time class="revision-time">{at}</time>
+</div>
+<div class="revision-meta"><span>{files} 个文件</span><span class="rev-add">+{added}</span><span class="rev-del">−{removed}</span><span>{bytes}</span></div>
+</li>"#,
+                    current_class = if revision.revision == latest {
+                        " current"
+                    } else {
+                        ""
+                    },
+                    project = project.id,
+                    request = request.id,
                     revision = revision.revision,
+                    current = current,
                     base = escape(&short(&revision.base_commit)),
                     head = escape(&short(&revision.head_commit)),
-                    bytes = revision.patch.len(),
-                    at = revision
-                        .created_at
-                        .format(&time::format_description::well_known::Rfc3339)
-                        .unwrap_or_default(),
-                    patch = escape(&revision.patch),
+                    at = revision_time(revision.created_at),
+                    files = files,
+                    added = added,
+                    removed = removed,
+                    bytes = patch_size(revision.patch.len()),
                 )
             })
             .collect::<Vec<_>>()
             .join("\n");
-        format!(
-            r#"<table>
-<thead><tr><th>版本</th><th>提交范围</th><th>patch</th><th>时间</th></tr></thead>
-<tbody>{rows}</tbody>
-</table>"#
+        let base = escape(&short(&request.base_commit));
+        let mut from_options = vec![format!(
+            r#"<option value="base"{selected}>base · {base}</option>"#,
+            selected = if selected_from.is_none() {
+                " selected"
+            } else {
+                ""
+            },
+        )];
+        let mut to_options = Vec::new();
+        for revision in revisions {
+            let head = escape(&short(&revision.head_commit));
+            let number = revision.revision;
+            from_options.push(format!(
+                r#"<option value="{number}"{selected}>r{number} · {head}</option>"#,
+                selected = if selected_from == Some(number) {
+                    " selected"
+                } else {
+                    ""
+                },
+            ));
+            to_options.push(format!(
+                r#"<option value="{number}"{selected}>r{number} · {head}</option>"#,
+                selected = if selected_to == number {
+                    " selected"
+                } else {
+                    ""
+                },
+            ));
+        }
+        let compare = format!(
+            r#"<form class="revision-compare" method="get" action="/projects/{project}/git-merge-requests/{request}">
+<label>基础 <select name="from">{from_options}</select></label>
+<span class="compare-arrow">→</span>
+<label>当前 <select name="to">{to_options}</select></label>
+<button type="submit">查看改动</button>
+</form>"#,
+            project = project.id,
+            request = request.id,
+            from_options = from_options.join(""),
+            to_options = to_options.join(""),
+        );
+        (
+            format!(r#"<ol class="revision-list">{items}</ol>"#),
+            compare,
         )
+    };
+    let revision_script = if revisions.is_empty() {
+        ""
+    } else {
+        REVISION_COMPARE_SCRIPT
     };
     let body = format!(
         r#"<p><a href="/projects/{project}/git-merge-requests">← 返回 Git 合并请求</a></p>
@@ -6274,12 +6466,16 @@ pub fn git_merge_request_page(
 <h2>版本</h2>
 {revisions}
 <h2>变更</h2>
+<div id="revision-diff">
+{compare}
 {diff}
+</div>
 <h2>检查</h2>
 {checks}
 <h2>评审线程</h2>
-{threads}
-{comment_form}"#,
+<div id="revision-threads">{threads}</div>
+{comment_form}
+{revision_script}"#,
         project = project.id,
         title = escape(&request.title),
         status = git_merge_request_status_label(request.status),
@@ -6299,6 +6495,8 @@ pub fn git_merge_request_page(
         checks = checks,
         threads = threads,
         revisions = revisions_html,
+        compare = compare_html,
+        revision_script = revision_script,
         comment_form = comment_form,
     );
     layout(ctx, Section::MergeRequests, &request.title, &body)
@@ -7196,8 +7394,8 @@ mod tests {
 mod git_merge_request_web_tests {
     use super::*;
     use foundry_domain::{
-        GitMergeRequestCheckDAO, GitMergeRequestDAO, GitMergeRequestDiffDAO, GitReviewCommentDAO,
-        GitReviewSide,
+        GitMergeRequestCheckDAO, GitMergeRequestDAO, GitMergeRequestDiffDAO,
+        GitMergeRequestRevisionDAO, GitReviewCommentDAO, GitReviewSide,
     };
     use time::OffsetDateTime;
     use uuid::Uuid;
@@ -7303,7 +7501,28 @@ mod git_merge_request_web_tests {
             }),
         };
 
-        let html = git_merge_request_page(&ctx, &project, &detail, &[], None);
+        let revision = GitMergeRequestRevisionDAO {
+            id: Uuid::now_v7(),
+            project_id: project.id,
+            merge_request_id: request_id,
+            revision: 1,
+            base_commit: "aaaaaaaa".to_string(),
+            head_commit: "bbbbbbbb".to_string(),
+            patch: "diff --git a/README.md b/README.md\n--- a/README.md\n+++ b/README.md\n@@ -1 +1 @@\n-old\n+new\n".to_string(),
+            created_at: now,
+        };
+        let html = git_merge_request_page(&ctx, &project, &detail, &[revision], None, None);
+        assert!(html.contains(r#"class="revision-list""#));
+        assert!(html.contains(r#"class="revision-badge""#));
+        assert!(html.contains(r#"<span class="revision-current">当前</span>"#));
+        assert!(html.contains(r#"<span class="rev-add">+1</span>"#));
+        assert!(html.contains(r#"<span class="rev-del">−1</span>"#));
+        assert!(html.contains(r#"class="revision-compare""#));
+        assert!(html.contains(r#"<select name="from">"#));
+        assert!(html.contains(r#"<select name="to">"#));
+        assert!(html.contains(r#"id="revision-diff""#));
+        assert!(html.contains(r#"id="revision-threads""#));
+        assert!(html.contains("DOMParser"));
         assert!(html.contains("src/login.rs:12 (head)"));
         assert!(html.contains("Please keep the error path."));
         assert!(html.contains("Fix &lt;login&gt;"));
@@ -7500,18 +7719,20 @@ fn render_diff_comment_dialog(project: &Project, request: &GitMergeRequest) -> S
   const close = () => { if (dialog.open) dialog.close(); form.reset(); };
   document.getElementById('diff-comment-cancel').addEventListener('click', close);
   dialog.addEventListener('click', (event) => { if (event.target === dialog) close(); });
-  document.querySelectorAll('.diff-view .diff-row[data-path]').forEach((row) => {
-    row.addEventListener('click', (event) => {
-      if (event.target.closest('a, button, textarea, input, form, details, .diff-thread')) return;
-      if (String(window.getSelection ? window.getSelection() : '').length > 0) return;
-      form.elements.path.value = row.dataset.path;
-      form.elements.line.value = row.dataset.line;
-      form.elements.side.value = row.dataset.side;
-      form.elements.blob_sha.value = row.dataset.blob;
-      target.textContent = row.dataset.path + ':' + row.dataset.line;
-      if (!dialog.open) dialog.showModal();
-      form.elements.body.focus();
-    });
+  // Delegated: the revision comparator replaces the diff without reloading
+  // the page, so rows created later must still open the dialog.
+  document.addEventListener('click', (event) => {
+    const row = event.target.closest && event.target.closest('.diff-view .diff-row[data-path]');
+    if (!row) return;
+    if (event.target.closest('a, button, textarea, input, form, details, .diff-thread')) return;
+    if (String(window.getSelection ? window.getSelection() : '').length > 0) return;
+    form.elements.path.value = row.dataset.path;
+    form.elements.line.value = row.dataset.line;
+    form.elements.side.value = row.dataset.side;
+    form.elements.blob_sha.value = row.dataset.blob;
+    target.textContent = row.dataset.path + ':' + row.dataset.line;
+    if (!dialog.open) dialog.showModal();
+    form.elements.body.focus();
   });
 })();
 </script>"#;
@@ -7933,4 +8154,39 @@ fn render_git_review_thread_compact(
         comments = comments,
         reply = reply,
     )
+}
+
+fn revision_time(at: time::OffsetDateTime) -> String {
+    let text = at
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap_or_default();
+    text.get(..16).unwrap_or(&text).replace('T', " ")
+}
+
+fn patch_size(bytes: usize) -> String {
+    if bytes >= 1024 {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+/// Files, additions and deletions in a unified diff. `---`/`+++` are file
+/// headers, not changes; `diff --git` starts one file.
+fn patch_stats(patch: &str) -> (usize, usize, usize) {
+    let mut files = 0;
+    let mut added = 0;
+    let mut removed = 0;
+    for line in patch.lines() {
+        if line.starts_with("diff --git ") {
+            files += 1;
+        } else if line.starts_with("+++ ") || line.starts_with("--- ") {
+            continue;
+        } else if line.starts_with('+') {
+            added += 1;
+        } else if line.starts_with('-') {
+            removed += 1;
+        }
+    }
+    (files, added, removed)
 }

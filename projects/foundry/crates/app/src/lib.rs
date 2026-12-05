@@ -28,7 +28,7 @@ pub mod ports;
 pub mod project_service;
 pub mod quality_service;
 pub mod task;
-pub mod task_link;
+pub mod task_relation;
 pub mod trigger;
 pub mod workflow;
 
@@ -62,8 +62,8 @@ pub use task::{
     TaskDispatchError, TaskDispatcher, TaskFilter, TaskListRow, TaskRepository, TaskService,
     TaskUseCases, TaskViewer,
 };
-pub use task_link::{
-    AddTaskLink, RemoveTaskLink, TaskLinkRepository, TaskLinkService, TaskLinkUseCases,
+pub use task_relation::{
+    BindOutcome, BindResult, TaskRelationRepository, TaskRelationService, TaskRelationUseCases,
 };
 pub use trigger::{
     CreateTrigger, TriggerRepository, TriggerService, TriggerUseCases, UpdateTrigger,

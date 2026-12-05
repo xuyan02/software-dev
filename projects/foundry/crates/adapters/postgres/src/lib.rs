@@ -38,7 +38,7 @@ mod project;
 mod quality;
 mod session;
 mod task;
-mod task_link;
+mod task_relation;
 mod trigger;
 mod workflow;
 
@@ -52,7 +52,7 @@ pub use agents::{
 pub use event_sink::PostgresEventSink;
 
 pub(crate) use issue::insert_issue_row;
-pub(crate) use task_link::insert_task_link_row;
+pub(crate) use task_relation::insert_issue_relation_row;
 
 #[derive(Clone)]
 pub struct PostgresStore {

@@ -23,13 +23,13 @@ impl StringTemplate {
     }
 
     pub fn eval(&self, scope: &Scope) -> Result<Value, TemplateError> {
-        if self.parts.len() == 1 {
-            if let StringPart::Expr(path) = &self.parts[0] {
-                return Ok(path
-                    .eval(scope)
-                    .map_err(|error| TemplateError::Evaluation(error.to_string()))?
-                    .clone());
-            }
+        if self.parts.len() == 1
+            && let StringPart::Expr(path) = &self.parts[0]
+        {
+            return Ok(path
+                .eval(scope)
+                .map_err(|error| TemplateError::Evaluation(error.to_string()))?
+                .clone());
         }
 
         let mut output = String::new();

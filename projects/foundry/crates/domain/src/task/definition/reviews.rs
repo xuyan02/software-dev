@@ -170,6 +170,7 @@ fn review_stage(level: &Level, next: &str, reject_to: &str) -> WorkflowStage {
         events: Vec::new(),
         created: Vec::new(),
         wait_for_children: None,
+        wait_for_children_max_active: None,
         actions: Vec::new(),
         transitions: vec![
             TransitionSpec {

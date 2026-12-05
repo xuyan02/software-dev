@@ -2,22 +2,19 @@
 #
 # Idle:
 #   - a fixed inspector checks the development pool and open comments on the
-#     main branch every ten minutes;
+#     main branch;
 #   - it sends `done` only when there is work.
 #
 # Plan:
-#   - selects the comments and Issues for this round, creates one development
-#     task, links the Issues and sends `done`;
-#   - the operation enters waiting when a child was created, otherwise idle.
+#   - creates development tasks up to the concurrency limit (5);
+#   - sends `done`; the operation enters `waiting`.
 #
 # Waiting:
-#   - waits until every development child has settled.
+#   - waits until fewer than 5 development children are active, i.e. until a
+#     slot is free; then returns to idle and schedules the next batch.
 #
-# Verify:
-#   - checks the finished development tasks with the `code` tool;
-#   - creates Issues for unfinished work;
-#   - resolves comments for the parts that passed;
-#   - returns to idle.
+# There is no verify stage: a code_develop child verifies and releases its own
+# Issue/comment relations after its merge.
 
 workflow development_iteration {
   title "Development iteration"
@@ -25,14 +22,13 @@ workflow development_iteration {
 
   role inspector agent development_iteration
   role planner agent development_iteration
-  role checker agent development_iteration
 
   stage idle {
     active inspector
 
     operation done
       "有新的开发工作"
-      "开发池出现新的 Issue，或主分支出现新的 open 代码评论。"
+      "开发池出现未被占用的 Issue，或主分支出现未被占用的 open 代码评论。"
       by inspector
     {
       enter("plan")
@@ -44,39 +40,15 @@ workflow development_iteration {
 
     operation done
       "本轮规划完成"
-      "已创建开发任务，或确认本轮没有可做的工作。"
+      "本轮本次补位已完成。"
       by planner
     {
-      if count_children("code_develop") > 0 then
-        enter("waiting")
-      else
-        enter("idle")
-      end
+      enter("waiting")
     }
   }
 
   stage waiting {
-    wait_for_children {
-      enter("verify")
-    }
-  }
-
-  stage verify {
-    active checker
-
-    operation ready
-      "本轮通过"
-      "本轮开发任务按质按量完成，相关评论已处理。"
-      by checker
-    {
-      enter("idle")
-    }
-
-    operation blocked
-      "本轮未通过"
-      "存在未完成项，已记录 Issue 或保留未解决评论。"
-      by checker
-    {
+    wait_for_children(max_active: 4) {
       enter("idle")
     }
   }
