@@ -3114,7 +3114,13 @@ pub fn project_git_import_page(
 <div class="error" id="git-import-error" style="{error_style}">{error}</div>
 <p class="sub">代码拉取完成前项目不可操作。{refresh_hint}</p>
 {retry}
+<h2>删除项目</h2>
+<form method="post" action="/projects/{id}/delete" onsubmit="return confirm('删除项目会永久删除项目及其任务、需求、议题、简报、成员和事件记录，且无法恢复。确定继续吗？');">
+  <p class="hint">只有项目 Owner 或全局管理员可以删除项目。删除后无法恢复。</p>
+  <div class="actions"><button class="danger solid" type="submit">删除项目</button></div>
+</form>
 {script}"#,
+        id = project.id,
         name = escape(&project.name),
         label = label,
         progress = progress,

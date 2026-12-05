@@ -285,6 +285,10 @@ fn allowed_while_importing(path: &str, method: &axum::http::Method, is_api: bool
     if method == axum::http::Method::DELETE && is_api && is_root {
         return true;
     }
+    // A project whose import is stuck must still be deletable.
+    if segments.get(root) == Some(&"delete") {
+        return true;
+    }
     segments.get(root) == Some(&"git-import")
 }
 
