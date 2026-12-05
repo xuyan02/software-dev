@@ -282,16 +282,17 @@ fn backend(error: sqlx::Error) -> RepoError {
     }
 }
 
-/// The message Postgres answers with when a task names a parent that belongs to another
-/// project. 0086's `tasks_parent_same_project` key rejects that row, and
-/// `check_task_references` answers it before the insert; the message lives here so the key's
-/// mapping and the pre-check cannot drift apart. The memory adapter answers the same write
-/// with the same sentence, written out in `InMemoryStore::write_task`
-/// (`memory/src/task/write.rs`) - a change here has to be made there too.
+/// The sentence both adapters answer with when a task write names a parent that belongs to
+/// another project. 0086's `tasks_parent_same_project` key also rejects that row,
+/// and `check_task_references` answers it before the insert; the sentence lives here so the
+/// key's mapping and the pre-check cannot drift apart. The memory adapter writes the same
+/// sentence out as a literal in `InMemoryStore::write_task` (`memory/src/task/write.rs`, the
+/// parent branch's `RepoError::Invalid`) - a change here has to be made there too.
 pub(crate) const PARENT_IN_ANOTHER_PROJECT: &str = "the parent task belongs to another project";
 
-/// The same message for a dependency, on 0086's `task_dependencies_dep_same_project` key; the
-/// memory adapter's copy is in `InMemoryStore::write_task` as well.
+/// The same sentence for a dependency, on 0086's `task_dependencies_dep_same_project` key; the
+/// memory adapter's copy is the dependency branch's `RepoError::Invalid` in
+/// `InMemoryStore::write_task` (`memory/src/task/write.rs`) as well.
 pub(crate) const DEPENDENCY_IN_ANOTHER_PROJECT: &str = "a dependency belongs to another project";
 
 fn map_write_error(error: sqlx::Error) -> RepoError {
@@ -313,10 +314,12 @@ fn map_write_error(error: sqlx::Error) -> RepoError {
         //
         // 0086's `(id, project_id)` keys are the one exception: they are violated by a task
         // of another project as well as by a missing one, and the memory adapter calls the
-        // first `Invalid` (`InMemoryStore::write_task`). `TaskRepository::insert` looks the
-        // parent and the dependencies up before it writes, so on that path only a task
-        // deleted between the read and the insert still lands here - the keys mean "not a
-        // task of this project", which is `Invalid`.
+        // first `Invalid` (`InMemoryStore::write_task`). `check_task_references` looks the
+        // parent and the dependencies up before the row is written, and every write path that
+        // stores a task row asks it first (`TaskRepository::insert`,
+        // `MergeRequestRepository::insert_with_task`, `ProjectRepository::insert_with_root`),
+        // so on those paths only a task deleted between the read and the insert still lands
+        // here - the keys mean "not a task of this project", which is `Invalid`.
         if database.is_foreign_key_violation() {
             return match database.constraint() {
                 Some("tasks_parent_same_project") => {
