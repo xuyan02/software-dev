@@ -31,7 +31,7 @@ use foundry_app::{
 };
 use foundry_domain::{
     AccountRole, Actor, AllowedOperation, MergeRequestStatus, OperationName, Project, ProjectRole,
-    Task, TaskLinkKind, TaskLinkRelation, WorkflowId, WorkflowLayout,
+    Task, TaskLinkKind, TaskLinkRelation, WorkflowId, WorkflowLayout, WorkflowOwner,
 };
 use foundry_web::MemberInfo;
 use serde_json::{Value, json};
@@ -4611,12 +4611,40 @@ async fn render_workflows(
     error: Option<&str>,
 ) -> Response {
     match state.workflows.list(session.account.actor()).await {
-        Ok(workflows) => Html(foundry_web::workflows_page(
-            &session.context,
-            &workflows,
-            error,
-        ))
-        .into_response(),
+        Ok(mut workflows) => {
+            // The file-system definitions are the current platform workflow set. The
+            // database still carries the older builtins the binary was seeded with;
+            // they stay resolvable for tasks pinned to them but are not offered here.
+            let file_workflows = foundry_domain::task::definition::files::all();
+            if !file_workflows.is_empty() {
+                workflows.retain(|workflow| {
+                    !matches!(workflow.owner, WorkflowOwner::Platform)
+                        || foundry_domain::builtin_title(workflow.id.as_str()).is_none()
+                });
+                let now = OffsetDateTime::now_utc();
+                workflows.extend(
+                    file_workflows
+                        .into_iter()
+                        .map(|workflow| foundry_domain::WorkflowDefinition {
+                            id: WorkflowId::new(workflow.id),
+                            title: workflow.title,
+                            owner: WorkflowOwner::Platform,
+                            latest_version: Some(workflow.version),
+                            draft_revision: None,
+                            editable: false,
+                            created_at: now,
+                            updated_at: now,
+                        }),
+                );
+            }
+            workflows.sort_by(|left, right| left.title.cmp(&right.title).then(left.id.cmp(&right.id)));
+            Html(foundry_web::workflows_page(
+                &session.context,
+                &workflows,
+                error,
+            ))
+            .into_response()
+        }
         Err(error) => auth::web_error(error),
     }
 }

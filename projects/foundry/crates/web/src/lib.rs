@@ -5710,6 +5710,15 @@ fn workflow_rows(workflows: &[&WorkflowDefinition]) -> String {
                 .draft_revision
                 .map(|revision| format!("#{revision}"))
                 .unwrap_or_else(|| "—".to_string());
+            let title_html = if workflow.editable {
+                format!(
+                    r#"<a href="/workflows/editor/{id}">{title}</a>"#,
+                    id = escape(workflow.id.as_str()),
+                    title = escape(&workflow.title),
+                )
+            } else {
+                escape(&workflow.title)
+            };
             let actions = if workflow.editable {
                 let id = escape(workflow.id.as_str());
                 let publish = workflow
@@ -5729,13 +5738,13 @@ fn workflow_rows(workflows: &[&WorkflowDefinition]) -> String {
             };
             format!(
                 r#"<tr>
-<td><strong><a href="/workflows/editor/{id}">{title}</a></strong><br><span class="hint">{id}</span></td>
+<td><strong>{title_html}</strong><br><span class="hint">{id}</span></td>
 <td>{owner}</td>
 <td>{version}</td>
 <td>{draft}</td>
 <td>{actions}</td>
 </tr>"#,
-                title = escape(&workflow.title),
+                title_html = title_html,
                 id = escape(workflow.id.as_str()),
                 owner = escape(&owner),
             )

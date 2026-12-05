@@ -45,7 +45,7 @@ if ! podman run --rm "$IMAGE" arche --version >/dev/null; then
   echo "error: arche does not run inside $IMAGE" >&2
   exit 1
 fi
-if ! podman run --rm "$IMAGE" foundry-browser '[]' | grep -q '"screenshots"'; then
+if ! podman run --rm "$IMAGE" foundry-browser '[{"type":"goto","url":"about:blank"}]' | grep -q '"screenshots"'; then
   echo "error: foundry-browser cannot launch Chromium inside $IMAGE" >&2
   exit 1
 fi
