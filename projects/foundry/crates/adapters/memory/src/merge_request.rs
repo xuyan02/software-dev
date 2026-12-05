@@ -16,11 +16,10 @@ impl MergeRequestRepository for InMemoryStore {
         actors: &[TaskActorDAO],
         events: &[DomainEvent],
     ) -> Result<(), RepoError> {
-        // Everything is checked before anything is written, and every row written here is one
-        // of the rows checked: the request's project, the task, the task the request names and
-        // the actors are all verified under the locks that store them, in
-        // the `projects` -> `tasks` -> `merge_requests` order `ProjectRepository::delete` takes
-        // the same three locks in.
+        // Everything is checked before anything is written, under the locks that store it: the
+        // request's project, the task this call writes, the task the request names and the
+        // actors. Those locks are taken in the `projects` -> `tasks` -> `merge_requests` order
+        // `ProjectRepository::delete` takes its locks in, before the first row is written.
         //
         // These used to be two critical sections: the task and its actors were written under
         // `projects.read()` + `tasks.write()`, both guards released with the block, and only
