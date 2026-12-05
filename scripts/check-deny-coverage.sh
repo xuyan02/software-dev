@@ -101,6 +101,27 @@ is_member() {
 # the closure below silently loses - the layer lists then stay green while a reversed edge passes
 # unreported:
 #
+# Why a reader at all, rather than `cargo metadata --format-version 1` and its
+# `packages[].dependencies[]` (the route the issue recommends, and the shorter one to keep
+# correct)? Two reasons, neither of them the cost of the call. First, the gate guarantees
+# `cargo` and a shell, not `jq` or `python` to read that JSON, so the metadata route replaces a
+# TOML reader with a JSON one - the same kind of hand-written parser, over a format whose
+# escaping rules are harder. Second, this check reads manifests only: it never loads the
+# workspace, and the self-test's fixture members deliberately have no targets (no `src/lib.rs`,
+# no `[lib]`), so a metadata reader would need those invented before the fixture could be read at
+# all. If `jq` ever becomes a gate dependency, the trade can be revisited.
+#
+# The list below is more than the minimum the issue asked for, in two steps. The shape fix is the
+# `target.*` tables - whose scope is a quoted key, which is why quoted keys are handled at all -
+# and the table-form dependencies. The rest is what this repository's manifests already use, or
+# are one edit away from using: `image_lib = { package = "image", ... }` in the root is a rename
+# that `projects/foundry/crates/agent-runtime` inherits with `image_lib.workspace = true`, so the
+# root's renames must be read and applied to inherited names - the alias is not the package Cargo
+# resolves. And the root's `sqlx` is an inline table whose `features` array spans lines - the one
+# shape here where a line-at-a-time reader would take the continuation lines for dependency keys -
+# so the next entry written that way (a rename included) would be misread. Spaces inside a header
+# and `package = ...` inside a table body are hardening of those two mechanisms, not a new claim.
+#
 #   [dependencies]                     name.workspace = true / name = { path = ... }
 #   [dev-dependencies] / [build-dependencies]   the same, other kinds
 #   [target.'cfg(unix)'.dependencies]  the same table, scoped to a target
@@ -122,6 +143,15 @@ is_member() {
 # applied to the names a member inherits (`declared_dep_names`). A dependency the member writes
 # itself (`path = ...`, a version, `package = ...`) names its own target: the root's alias of the
 # same spelling is a different dependency, and Cargo resolves the member's own line.
+#
+# The list is also the whole claim: the self-test pins the shapes the fixture writes, and a legal
+# shape that is not on it is still lost silently - `scripts/check-all.sh`'s "a parse hole fails
+# here instead of leaving the lists green" holds for the enumerated shapes only. So adding a
+# shape to a manifest is a three-part change, not a reader tweak: a link for it in the fixture
+# chain and its own `deny` case in `scripts/check-deny-coverage-selftest.sh` (the chain link
+# alone fails as `has no entry`, which does not prove the edge was compared), the reader change,
+# and, when the shape renames a package, a `[workspace.dependencies]` entry in the fixture's root
+# manifest for the inherited form. Anything less leaves the next shape as silent as this one was.
 #
 # So the header is split on `.` outside quotes (the target scopes are quoted keys that may
 # themselves contain dots), each segment is stripped of spaces and quotes, and a segment named

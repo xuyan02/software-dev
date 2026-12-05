@@ -50,7 +50,10 @@ fixture() {
   # spanned shapes below, where an inline table stays on one line but an array value inside it
   # continues on the following lines (the shape the root `Cargo.toml`'s `sqlx` uses). The fixture
   # as a whole is not a workspace Cargo loads - the members have no targets (no `src/lib.rs`, no
-  # `[lib]`), so a `cargo metadata` based reader would have to add them first.
+  # `[lib]`), so a `cargo metadata` based reader would have to add them first. That is a fact
+  # about this fixture, not the reason the check reads TOML itself; the reader notes in
+  # `scripts/check-deny-coverage.sh` say why the gate keeps its own reader, and the same notes
+  # say what adding a shape here costs (a chain link *and* a `deny` case).
   cat >"$dir/Cargo.toml" <<'EOF'
 [workspace]
 resolver = "3"
