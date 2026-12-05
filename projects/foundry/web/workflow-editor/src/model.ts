@@ -1339,21 +1339,119 @@ function referenceTarget(
 }
 
 /**
- * The label a delete guard gives to a field of the copy at `at` - the `kind: 'declaration'`
- * wording (`referenceTarget`), which is what `stageIncomingReferences` / `roleReferenceTargets`
- * print.
+ * One reference a declaration holds, with everything the three consumers need: the declaration
+ * it sits in (`at`), the object whose delete it blocks, and the row `referenceTarget` words for
+ * the field.
  *
- * A copy's rows are in no `Selection`, so the selection `referenceTarget` wants is never used for
- * one; callers of this helper pass copies only (`stageCopySummary`), never the addressed
- * declaration.
+ * This is the only place the fields are enumerated. `stageIncomingReferences` and
+ * `roleReferenceTargets` (the two delete guards) filter this list by `blocked.name`;
+ * `stageCopySummary` filters it by `at` and the declarations the guard would honour. A field
+ * added to a stage therefore reaches all three at once, which is what the guard, the notice and
+ * the panel have to agree on.
  */
-function declarationLabel(
-  body: WorkflowBody,
-  at: number,
-  what: string,
-): string {
-  const { name } = body.stages[at];
-  return referenceTarget(body, at, what, { kind: 'stage', stage: name }).label;
+interface ReferenceHit {
+  /** Index into `body.stages` of the declaration holding the reference. */
+  at: number;
+  /** The object whose delete this reference blocks. */
+  blocked: { kind: 'stage' | 'role'; name: string };
+  /** The row the guard prints for this field. */
+  target: ReferenceTarget;
+}
+
+/** Identity of a hit, so a field that lists the same target twice counts once. */
+function referenceKey(hit: ReferenceHit): string {
+  const where =
+    hit.target.kind === 'field'
+      ? JSON.stringify(hit.target.selection)
+      : `declaration:${hit.target.stage}`;
+  return JSON.stringify([hit.at, hit.target.label, where]);
+}
+
+/**
+ * Every stage reference any declaration holds: `reject_to`, `retry_to` and `transition.to`.
+ *
+ * A declaration naming itself is not a reference to keep alive - the delete removes the row with
+ * it - so those are left out here rather than by each consumer.
+ */
+function stageReferenceHits(body: WorkflowBody): ReferenceHit[] {
+  const hits: ReferenceHit[] = [];
+  body.stages.forEach((stage, at) => {
+    const selection: Selection = { kind: 'stage', stage: stage.name };
+    const add = (target: string | null | undefined, what: string): void => {
+      if (!target || target === stage.name) return;
+      hits.push({
+        at,
+        blocked: { kind: 'stage', name: target },
+        target: referenceTarget(body, at, what, selection),
+      });
+    };
+    add(stage.reject_to, 'reject_to（reject 时进入的 stage）');
+    add(stage.retry_to, 'retry_to（retry 时进入的 stage）');
+    stage.transitions.forEach((transition, index) => {
+      add(transition.to, `转移 ${index + 1}`);
+    });
+  });
+  return hits;
+}
+
+/**
+ * Every role reference any declaration holds: `active_roles`, `operation.roles`, and the
+ * `active_actors('<name>')` calls in an operation action, an event action or a transition's
+ * `on` / `action`.
+ *
+ * A transition is one row whether `on` or `action` (or both) names the role, and a repeated
+ * `active_roles` entry is one row: the guard reports the reference, not the occurrence.
+ */
+function roleReferenceHits(body: WorkflowBody): ReferenceHit[] {
+  const hits: ReferenceHit[] = [];
+  const seen = new Set<string>();
+  const add = (
+    at: number,
+    role: string,
+    what: string,
+    selection: Selection,
+  ): void => {
+    const hit: ReferenceHit = {
+      at,
+      blocked: { kind: 'role', name: role },
+      target: referenceTarget(body, at, what, selection),
+    };
+    const key = referenceKey(hit);
+    if (seen.has(key)) return;
+    seen.add(key);
+    hits.push(hit);
+  };
+  body.stages.forEach((stage, at) => {
+    stage.active_roles.forEach((role) => {
+      add(at, role, 'active_roles', { kind: 'stage', stage: stage.name });
+    });
+    stage.operations.forEach((operation, index) => {
+      const selection: Selection = { kind: 'operation', stage: stage.name, index };
+      operation.roles.forEach((role) => {
+        add(at, role, `操作 ${operation.name}`, selection);
+      });
+      rolesReadByScript(operation.action).forEach((role) => {
+        add(at, role, `操作 ${operation.name} 的 action`, selection);
+      });
+    });
+    stage.events.forEach((event, index) => {
+      const selection: Selection = { kind: 'event', stage: stage.name, index };
+      rolesReadByScript(event.action).forEach((role) => {
+        add(at, role, `事件 ${event.event} 的 action`, selection);
+      });
+    });
+    stage.transitions.forEach((transition, index) => {
+      const selection: Selection = { kind: 'transition', stage: stage.name, index };
+      const read = new Set([
+        ...rolesReadByScript(transition.on),
+        ...rolesReadByScript(transition.action),
+      ]);
+      read.forEach((role) => {
+        add(at, role, `转移 ${index + 1}`, selection);
+      });
+    });
+  });
+  return hits;
 }
 
 /**
@@ -1389,38 +1487,9 @@ export function stageIncomingReferences(
   body: WorkflowBody,
   name: string,
 ): ReferenceTarget[] {
-  const references: ReferenceTarget[] = [];
-  body.stages.forEach((stage, at) => {
-    if (stage.name === name) return;
-    if (stage.reject_to === name) {
-      references.push(
-        referenceTarget(body, at, 'reject_to（reject 时进入的 stage）', {
-          kind: 'stage',
-          stage: stage.name,
-        }),
-      );
-    }
-    if (stage.retry_to === name) {
-      references.push(
-        referenceTarget(body, at, 'retry_to（retry 时进入的 stage）', {
-          kind: 'stage',
-          stage: stage.name,
-        }),
-      );
-    }
-    stage.transitions.forEach((transition, index) => {
-      if (transition.to === name) {
-        references.push(
-          referenceTarget(body, at, `转移 ${index + 1}`, {
-            kind: 'transition',
-            stage: stage.name,
-            index,
-          }),
-        );
-      }
-    });
-  });
-  return references;
+  return stageReferenceHits(body)
+    .filter((hit) => hit.blocked.name === name)
+    .map((hit) => hit.target);
 }
 
 /**
@@ -1442,26 +1511,11 @@ function roleReadAt(source: string, index: number): string | null {
 }
 
 /**
- * Whether a script asks for a role by name, `active_actors('<name>')`.
- *
- * Whitespace and `//` comments may sit between any two tokens (RFC 0007 §2.1), so this scans
- * tokens instead of matching one spelling: `active_actors ( 'owner' )` and a call split across
- * lines count, while the same text inside a comment or another string literal does not.
- */
-function scriptReadsRole(source: string, name: string): boolean {
-  return scanScriptIdents(
-    source,
-    (ident, end, member) =>
-      !member && ident === 'active_actors' && roleReadAt(source, end) === name,
-  );
-}
-
-/**
  * The role names one script asks for, in order of first appearance (`active_actors('<name>')`,
- * same tokens as `scriptReadsRole`).
+ * same tokens as `roleReadAt`).
  *
- * `scriptReadsRole` answers for one name at a time, so asking it once per declared role scans the
- * same script once per role. A caller that needs every role a script names - the copy summary, for
+ * Asking per name would scan the same script once per declared role, so this reads every name in
+ * one pass. A caller that needs every role a script names - the copy summary, for
  * one - collects them in one pass instead.
  */
 function rolesReadByScript(source: string): string[] {
@@ -1494,63 +1548,9 @@ export function roleReferenceTargets(
   body: WorkflowBody,
   name: string,
 ): ReferenceTarget[] {
-  const references: ReferenceTarget[] = [];
-  body.stages.forEach((stage, at) => {
-    if (stage.active_roles.includes(name)) {
-      references.push(
-        referenceTarget(body, at, 'active_roles', {
-          kind: 'stage',
-          stage: stage.name,
-        }),
-      );
-    }
-    stage.operations.forEach((operation, index) => {
-      if (operation.roles.includes(name)) {
-        references.push(
-          referenceTarget(body, at, `操作 ${operation.name}`, {
-            kind: 'operation',
-            stage: stage.name,
-            index,
-          }),
-        );
-      }
-      if (scriptReadsRole(operation.action, name)) {
-        references.push(
-          referenceTarget(body, at, `操作 ${operation.name} 的 action`, {
-            kind: 'operation',
-            stage: stage.name,
-            index,
-          }),
-        );
-      }
-    });
-    stage.events.forEach((event, index) => {
-      if (scriptReadsRole(event.action, name)) {
-        references.push(
-          referenceTarget(body, at, `事件 ${event.event} 的 action`, {
-            kind: 'event',
-            stage: stage.name,
-            index,
-          }),
-        );
-      }
-    });
-    stage.transitions.forEach((transition, index) => {
-      if (
-        scriptReadsRole(transition.on, name) ||
-        scriptReadsRole(transition.action, name)
-      ) {
-        references.push(
-          referenceTarget(body, at, `转移 ${index + 1}`, {
-            kind: 'transition',
-            stage: stage.name,
-            index,
-          }),
-        );
-      }
-    });
-  });
-  return references;
+  return roleReferenceHits(body)
+    .filter((hit) => hit.blocked.name === name)
+    .map((hit) => hit.target);
 }
 
 /**
@@ -1669,20 +1669,8 @@ export function stageCopySummary(
     listed.add(key);
     references.push({ blocked, label });
   };
-  const holdStage = (
-    at: number,
-    target: string | null | undefined,
-    what: string,
-  ): void => {
-    // `stageIncomingReferences` reports a field only when it names a declared stage, and skips the
-    // stage that declares it (`target === name` is a self reference of this copy).
-    if (!target || target === name || !declared.has(target)) return;
-    hold({ kind: 'stage', name: target }, declarationLabel(body, at, what));
-  };
-  const holdRole = (at: number, role: string, what: string): void => {
-    if (!roles.has(role)) return;
-    hold({ kind: 'role', name: role }, declarationLabel(body, at, what));
-  };
+  const stageHits = stageReferenceHits(body);
+  const roleHits = roleReferenceHits(body);
   body.stages.forEach((stage, at) => {
     if (at === addressed || stage.name !== name) return;
     const rows = stageContents(stage);
@@ -1691,41 +1679,17 @@ export function stageCopySummary(
         rows.length > 0 ? rows.join('、') : '没有内容'
       }`,
     );
-    // The stage references the copy holds: `stageIncomingReferences` reaches these three fields of
-    // every declaration, and the label is `referenceTarget`'s, so one report cannot word a field
-    // two ways.
-    holdStage(at, stage.reject_to, 'reject_to（reject 时进入的 stage）');
-    holdStage(at, stage.retry_to, 'retry_to（retry 时进入的 stage）');
-    stage.transitions.forEach((transition, index) => {
-      holdStage(at, transition.to, `转移 ${index + 1}`);
-    });
-    // The role references: `roleReferenceTargets` reaches the same four places (`active_roles`,
-    // `operation.roles`, an operation / event script, a transition's `on` / `action`). The roles
-    // scanned are the copy's own scripts, so each script is read once instead of once per declared
-    // role.
-    stage.active_roles.forEach((role) => holdRole(at, role, 'active_roles'));
-    stage.operations.forEach((operation) => {
-      operation.roles.forEach((role) =>
-        holdRole(at, role, `操作 ${operation.name}`),
-      );
-      rolesReadByScript(operation.action).forEach((role) => {
-        holdRole(at, role, `操作 ${operation.name} 的 action`);
-      });
-    });
-    stage.events.forEach((event) => {
-      rolesReadByScript(event.action).forEach((role) => {
-        holdRole(at, role, `事件 ${event.event} 的 action`);
-      });
-    });
-    stage.transitions.forEach((transition, index) => {
-      // One row per transition, whether `on` or `action` (or both) names the role - the shape
-      // `roleReferenceTargets` reports.
-      const read = new Set([
-        ...rolesReadByScript(transition.on),
-        ...rolesReadByScript(transition.action),
-      ]);
-      read.forEach((role) => holdRole(at, role, `转移 ${index + 1}`));
-    });
+    // The stage references this copy holds, in the order `stageIncomingReferences` lists them.
+    // Only a target that is still declared keeps the delete blocked (`declared`), and a copy
+    // naming its own name is not a reference (the hits leave it out, see `stageReferenceHits`).
+    stageHits
+      .filter((hit) => hit.at === at && declared.has(hit.blocked.name))
+      .forEach((hit) => hold(hit.blocked, hit.target.label));
+    // The role references, in the order `roleReferenceTargets` lists them; only declared roles
+    // block a delete.
+    roleHits
+      .filter((hit) => hit.at === at && roles.has(hit.blocked.name))
+      .forEach((hit) => hold(hit.blocked, hit.target.label));
   });
   return { count, contents, references };
 }
