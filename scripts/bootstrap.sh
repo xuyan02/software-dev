@@ -52,8 +52,11 @@ fi
 # against the keys of one cargo-deny release (an unknown key is a hard error), so installing
 # "latest" here would let the local gate turn red while CI stays green - the two-gates problem
 # `scripts/check-all.sh` exists to prevent. Bump this together with the workflow and `deny.toml`.
-echo "==> installing cargo-deny 0.22.3 (required by scripts/check-all.sh)"
-cargo install --locked cargo-deny --version 0.22.3
+# The version lives in this one variable: the line below prints it and `cargo install` installs
+# it, so a bump cannot update one without the other.
+CARGO_DENY_VERSION=0.22.3
+echo "==> installing cargo-deny $CARGO_DENY_VERSION (required by scripts/check-all.sh)"
+cargo install --locked cargo-deny --version "$CARGO_DENY_VERSION"
 
 # The rest is convenience, and each one only affects itself: `cargo test` (not nextest),
 # `cargo deny check` (which covers advisories) and `just migrate` (sqlx-cli) are what the

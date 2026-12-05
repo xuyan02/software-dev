@@ -247,4 +247,4 @@ if (( status != 0 )); then
   exit 1
 fi
 
-echo "deny-layers.toml: every layer names every workspace member it cannot see"
+echo "deny-layers.toml: in step with the workspace graph (every layer names every member it cannot reach, and no member it can reach)"
