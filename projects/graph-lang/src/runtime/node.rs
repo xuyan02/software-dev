@@ -4,7 +4,7 @@ use crate::convert;
 use crate::def::{FnNodeDef, LlmNodeDef};
 use crate::llm::parse::{parse_json_content, tool_error_json};
 use crate::llm::tool::codes;
-use crate::llm::{LlmImage, LlmMessage, LlmRequest};
+use crate::llm::{DEFAULT_MAX_TOOL_ROUNDS, LlmImage, LlmMessage, LlmRequest};
 use crate::schema::SchemaId;
 use async_trait::async_trait;
 use mlua::LuaSerdeExt;
@@ -129,7 +129,7 @@ impl Node for LlmNode {
         messages.push(LlmMessage::user(user));
 
         let mut output_retries = 0u8;
-        let max_tool_rounds = params.max_tool_rounds;
+        let max_tool_rounds = params.max_tool_rounds.unwrap_or(DEFAULT_MAX_TOOL_ROUNDS);
         let mut tool_rounds = 0usize;
 
         loop {
@@ -204,11 +204,9 @@ impl Node for LlmNode {
             }
 
             tool_rounds += 1;
-            if let Some(limit) = max_tool_rounds
-                && tool_rounds > limit
-            {
+            if tool_rounds > max_tool_rounds {
                 return Err(NodeError::Llm(format!(
-                    "llm node `{}` ran {limit} tool rounds without a final answer",
+                    "llm node `{}` ran {max_tool_rounds} tool rounds without a final answer",
                     self.def.name
                 )));
             }
