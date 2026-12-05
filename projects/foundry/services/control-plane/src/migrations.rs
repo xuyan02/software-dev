@@ -19,6 +19,8 @@ pub(crate) async fn migrate_arche_repositories(
     for project in projects {
         let path = root.join(project.id.to_string());
         if !path.join(".arche").is_dir() {
+            // No repository on this host: the Arche pages read it through the
+            // gateway, so this is not a configuration mismatch *here*.
             continue;
         }
         match arche::migrate_source_branch_to_main(&path) {
@@ -54,6 +56,38 @@ pub(crate) async fn migrate_arche_repositories(
                 "cannot commit the interaction skeleton of this project; skipping it"
             ),
         }
+        // The `0073_arche_main_branch.sql` migration set `projects.arche_branch` to
+        // `main` for every project; the ref move above is what has to make that true
+        // in the repository, and it is skipped when the repository is not mounted or
+        // when `main` and `source` diverged. Read the repository back instead of
+        // trusting the column: a project whose configured branch is missing is
+        // reported here, once, instead of failing every Arche page silently.
+        verify_configured_branch(&path, &project.arche_branch);
     }
     Ok(())
+}
+
+/// Report a project whose configured Arche branch is not in its repository.
+///
+/// Startup cannot repair this one: the branch may be missing because the
+/// repository was never provisioned on this host, or because `main` and the
+/// legacy `source` diverged and a person has to decide which history wins. It
+/// can stop being silent, which is what the separate config migration and ref
+/// migration otherwise leave behind.
+fn verify_configured_branch(path: &Path, branch: &str) {
+    match arche::branch_exists(path, branch) {
+        Ok(true) => {}
+        Ok(false) => tracing::error!(
+            path = %path.display(),
+            branch,
+            "the configured arche branch does not exist in the repository; \
+             the Arche pages of this project will fail until the ref is created"
+        ),
+        Err(error) => tracing::warn!(
+            path = %path.display(),
+            branch,
+            %error,
+            "cannot read the configured arche branch of this repository"
+        ),
+    }
 }

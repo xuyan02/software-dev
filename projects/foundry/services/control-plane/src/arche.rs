@@ -52,6 +52,23 @@ pub fn migrate_interaction_skeleton(path: &Path) -> Result<bool, String> {
         .map_err(|error| format!("add interaction skeleton to main: {error}"))
 }
 
+/// Whether `branch` exists in the Arche repository at `path`.
+///
+/// The database says which branch a project's Arche pages read
+/// (`projects.arche_branch`), but only the repository knows whether that branch
+/// is there. The one-time `0073_arche_main_branch.sql` migration flipped the
+/// column to `main` for every project while the ref move happens separately (and
+/// is skipped when the repository is not mounted or `main` and `source` have
+/// diverged), so this is what turns "the configuration says `main`" into a check
+/// against the repository instead of an assumption.
+pub fn branch_exists(path: &Path, branch: &str) -> Result<bool, String> {
+    let repo = arche_core::Repository::open(path)
+        .map_err(|error| format!("open Arche repository {}: {error}", path.display()))?;
+    repo.ref_hash(&format!("refs/heads/{branch}"))
+        .map(|hash| hash.is_some())
+        .map_err(|error| format!("read branch {branch}: {error}"))
+}
+
 pub fn host_ip() -> String {
     std::net::UdpSocket::bind("0.0.0.0:0")
         .and_then(|socket| {
@@ -313,5 +330,22 @@ mod tests {
             repo.ref_hash("refs/heads/source").unwrap(),
             Some(source_head)
         );
+    }
+
+    #[tokio::test]
+    async fn reads_whether_a_configured_branch_exists() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let provisioner = ArcheRepositoryProvisioner::new(
+            temp.path().to_path_buf(),
+            "ssh://foundry-arche@example.test",
+        );
+        let id = "01900000-0000-7000-8000-000000000002";
+        provisioner
+            .create_arche(id, "main", "https://example.test/repo.git")
+            .await
+            .unwrap();
+        let path = temp.path().join(id);
+        assert!(branch_exists(&path, "main").unwrap());
+        assert!(!branch_exists(&path, "legacy").unwrap());
     }
 }
