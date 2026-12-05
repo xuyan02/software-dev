@@ -57,10 +57,11 @@ impl FileQualityScoreRepository for InMemoryStore {
         // `file_quality_scores` order `ProjectRepository::delete` takes the same two locks in,
         // so a delete either lands before the check (this call writes nothing) or after the
         // rows (the delete takes them with the project).
+        //
         // Nothing to award returns before the project row is read, exactly as the Postgres
         // adapter returns before its insert can touch the foreign key: an empty award is `Ok`
-        // even for a project that is not there. The check below only guards rows this call
-        // would actually write.
+        // even for a project that is not there. The `projects.contains_key` check below only
+        // guards rows this call would actually write.
         if blob_shas.is_empty() {
             return Ok(());
         }
@@ -110,7 +111,9 @@ mod tests {
 
     fn blobs(count: usize) -> Vec<String> {
         (0..count)
-            .map(|index| format!("{index}").repeat(40))
+            // 40 lowercase hex characters, the shape `0089_file_quality_scores.sql` allows
+            // for `blob_sha`, at every index (not only the single-digit ones).
+            .map(|index| format!("{index:02x}").repeat(20))
             .collect()
     }
 

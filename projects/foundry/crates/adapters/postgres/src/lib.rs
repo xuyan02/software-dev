@@ -282,13 +282,16 @@ fn backend(error: sqlx::Error) -> RepoError {
     }
 }
 
-/// The answer both adapters give when a task names a parent that belongs to another project.
-/// 0086's `tasks_parent_same_project` key rejects that row in Postgres, and
+/// The message Postgres answers with when a task names a parent that belongs to another
+/// project. 0086's `tasks_parent_same_project` key rejects that row, and
 /// `check_task_references` answers it before the insert; the message lives here so the key's
-/// mapping and the pre-check cannot drift apart.
+/// mapping and the pre-check cannot drift apart. The memory adapter answers the same write
+/// with the same sentence, written out in `InMemoryStore::write_task`
+/// (`memory/src/task/write.rs`) - a change here has to be made there too.
 pub(crate) const PARENT_IN_ANOTHER_PROJECT: &str = "the parent task belongs to another project";
 
-/// The same answer for a dependency, on 0086's `task_dependencies_dep_same_project` key.
+/// The same message for a dependency, on 0086's `task_dependencies_dep_same_project` key; the
+/// memory adapter's copy is in `InMemoryStore::write_task` as well.
 pub(crate) const DEPENDENCY_IN_ANOTHER_PROJECT: &str = "a dependency belongs to another project";
 
 fn map_write_error(error: sqlx::Error) -> RepoError {

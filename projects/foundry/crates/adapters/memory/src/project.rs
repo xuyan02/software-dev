@@ -118,6 +118,7 @@ impl ProjectRepository for InMemoryStore {
         // removes the project's tasks first, so such a comment goes with the task's project
         // too. Left behind, it stayed readable by id while every query that filters by task
         // (`list_threads`) or by project (`list_project_threads`) had lost it.
+        //
         // `code_comment_replies.comment_id references code_comments (id) on delete cascade`:
         // the replies go with the comments this delete takes, not with the project they never
         // name.

@@ -1414,7 +1414,9 @@ async fn awarding_a_score_never_outlives_the_project() {
     )
     .unwrap();
     ProjectRepository::insert(&*store, &project).await.unwrap();
-    let blobs: Vec<String> = (0..4).map(|index| format!("{index}").repeat(40)).collect();
+    let blobs: Vec<String> = (0..4)
+        .map(|index| format!("{index:02x}").repeat(20))
+        .collect();
 
     let writer = {
         let store = Arc::clone(&store);
