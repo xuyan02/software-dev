@@ -247,7 +247,7 @@ if (( status != 0 )); then
   exit 1
 fi
 
-# The success line is the contract string the MR description's acceptance criteria quote, so
-# it stays as it is; the reverse direction (a listed member the layer can reach) is what the
-# per-entry errors above reject and needs no separate line here.
+# The success line states the invariant the two-way comparison above enforces: every layer
+# names every member it cannot see. The reverse direction - a listed member the layer can
+# reach - is what the per-entry errors above reject and needs no separate line here.
 echo "deny-layers.toml: every layer names every workspace member it cannot see"
