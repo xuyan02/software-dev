@@ -16,9 +16,10 @@ use foundry_adapter_postgres::{
     PostgresEventSink, PostgresStore, PostgresTaskDispatcher, PostgresWorkflowCatalog,
 };
 use foundry_app::{
-    AccountRepository, CodeCommentRepository, EventSink, GitMergeRequestRepository, IssueFilter,
-    IssueRepository, ProjectRepository, RepoError, TaskDispatcher, TaskFilter, TaskLinkRepository,
-    TaskRepository, TaskService, TaskViewer, WorkflowCatalog,
+    AccountRepository, CodeCommentRepository, EventSink, FileQualityScoreRepository,
+    GitMergeRequestRepository, IssueFilter, IssueRepository, ProjectRepository, RepoError,
+    TaskDispatcher, TaskFilter, TaskLinkRepository, TaskRepository, TaskService, TaskViewer,
+    WorkflowCatalog,
 };
 use foundry_domain::{
     Account, AccountKind, AccountRole, Actor, CodeCommentDAO, CodeCommentReplyDAO,
@@ -1297,4 +1298,125 @@ async fn task_parent_and_dependencies_are_checked_against_the_project() {
     TaskRepository::insert(&store, &dependent, &[parent.id], &[])
         .await
         .unwrap();
+}
+
+/// `file_quality_scores.project_id references projects (id) on delete cascade`
+/// (`0089_file_quality_scores.sql`): a score names a project that is there, and a write for a
+/// missing one is the foreign key's `NotFound`. The memory adapter's
+/// `awarding_a_score_for_a_project_that_is_gone_is_not_found` pins the same answer.
+#[tokio::test]
+async fn awarding_a_score_for_a_project_that_is_gone_is_not_found() {
+    let Some(store) = test_store().await else {
+        eprintln!("TEST_DATABASE_URL is unset; skipping Postgres integration test");
+        return;
+    };
+
+    let blobs = vec!["a".repeat(40)];
+    assert!(matches!(
+        FileQualityScoreRepository::award_file_quality_scores(&store, Uuid::now_v7(), 2, &blobs)
+            .await,
+        Err(RepoError::NotFound)
+    ));
+
+    // An empty award returns before the insert can touch the foreign key, so it is `Ok` for a
+    // project that is not there; the memory adapter's same-named test pins the same answer.
+    assert!(
+        FileQualityScoreRepository::award_file_quality_scores(&store, Uuid::now_v7(), 2, &[])
+            .await
+            .is_ok()
+    );
+
+    let owner = account("file-quality-owner");
+    AccountRepository::insert(&store, &owner, &[])
+        .await
+        .unwrap();
+    let project = Project::new(
+        format!("File quality project {}", suffix()),
+        None,
+        "git@example.com:test/repo.git",
+        owner.id,
+    )
+    .unwrap();
+    ProjectRepository::insert(&store, &project).await.unwrap();
+    ProjectRepository::delete(&store, project.id, project.version)
+        .await
+        .unwrap();
+
+    assert!(matches!(
+        FileQualityScoreRepository::award_file_quality_scores(&store, project.id, 2, &blobs).await,
+        Err(RepoError::NotFound)
+    ));
+    let remaining: i64 =
+        sqlx::query_scalar("select count(*) from file_quality_scores where project_id = $1")
+            .bind(project.id)
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+    assert_eq!(remaining, 0);
+}
+
+/// A score never outlives the project it names, whichever of the two writes runs first: the
+/// delete's cascade takes the rows the award wrote, and an award that lands after the delete is
+/// the foreign key's `NotFound`. The memory adapter's
+/// `awarding_a_score_never_outlives_the_project` pins the same visible state.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn awarding_a_score_never_outlives_the_project() {
+    let Some(store) = test_store().await else {
+        eprintln!("TEST_DATABASE_URL is unset; skipping Postgres integration test");
+        return;
+    };
+    let store = Arc::new(store);
+
+    let owner = account("file-quality-race");
+    AccountRepository::insert(&*store, &owner, &[])
+        .await
+        .unwrap();
+    let project = Project::new(
+        format!("File quality race {}", suffix()),
+        None,
+        "git@example.com:test/repo.git",
+        owner.id,
+    )
+    .unwrap();
+    ProjectRepository::insert(&*store, &project).await.unwrap();
+    let blobs: Vec<String> = (0..4).map(|index| format!("{index}").repeat(40)).collect();
+
+    let writer = {
+        let store = Arc::clone(&store);
+        let blobs = blobs.clone();
+        let project_id = project.id;
+        tokio::spawn(async move {
+            FileQualityScoreRepository::award_file_quality_scores(&*store, project_id, 2, &blobs)
+                .await
+        })
+    };
+    let deleter = {
+        let store = Arc::clone(&store);
+        let project_id = project.id;
+        let version = project.version;
+        tokio::spawn(async move { ProjectRepository::delete(&*store, project_id, version).await })
+    };
+
+    let (awarded, deleted) = tokio::join!(writer, deleter);
+    let awarded = awarded.expect("the award task panicked");
+    deleted
+        .expect("the delete task panicked")
+        .expect("the project was there");
+    assert!(
+        matches!(awarded, Ok(()) | Err(RepoError::NotFound)),
+        "the award answered {awarded:?}"
+    );
+    let remaining: i64 =
+        sqlx::query_scalar("select count(*) from file_quality_scores where project_id = $1")
+            .bind(project.id)
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+    assert_eq!(remaining, 0);
+    assert!(
+        ProjectRepository::get(&*store, project.id)
+            .await
+            .unwrap()
+            .is_none()
+    );
 }
