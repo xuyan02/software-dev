@@ -14,7 +14,7 @@ allow = [
     # CDLA-Permissive-2.0; `cargo deny check licenses` reports it for both 0.26
     # (via `sqlx`'s `tls-rustls-ring`) and 1.0 (via `reqwest`'s `rustls-tls` in the
     # linux capsule), so no single dependency edit removes it from the tree.
-    # CDLA-Permissive-2.0 is a permissive data licence (it grants the data outright
+    # CDLA-Permissive-2.0 is a permissive data license (it grants the data outright
     # and only asks that modifications be stated), so allowing it is deliberate.
     # `MPL-2.0` is not in this list: no crate in the tree declares it.
     "CDLA-Permissive-2.0",
