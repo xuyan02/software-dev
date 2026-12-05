@@ -51,7 +51,7 @@ impl Tool for MergeRequestTool {
             .ok_or_else(|| ToolError::InvalidArguments("missing action".to_string()))?;
         let result = match action {
             "create_for_task" => {
-                let task_id = action_task_id(&arguments, context)?;
+                let task_id = current_task_id(&arguments, context)?;
                 let body = json!({
                     "title": required(&arguments, "title")?,
                     "description": arguments.get("description").and_then(Value::as_str).unwrap_or(""),
@@ -63,7 +63,7 @@ impl Tool for MergeRequestTool {
                     .await
             }
             "get_for_task" => {
-                let task_id = action_task_id(&arguments, context)?;
+                let task_id = current_task_id(&arguments, context)?;
                 match self.client.get_merge_request_for_task(task_id).await {
                     Ok(value) => Ok(value),
                     // "This task has no merge request" (the route answers 404) is an answer,
@@ -135,8 +135,8 @@ fn required<'a>(arguments: &'a Value, key: &str) -> Result<&'a str, ToolError> {
 /// id comes from the task the agent is running (`ToolContext::task_id`). An
 /// explicit `task_id` still wins, so a task that acts on another task can say
 /// so; only when neither is present is the call invalid, and the error says
-/// which of the two was missing rather than a bare "missing task_id".
-fn action_task_id(arguments: &Value, context: &ToolContext) -> Result<Uuid, ToolError> {
+/// which one to pass rather than a bare "missing task_id".
+fn current_task_id(arguments: &Value, context: &ToolContext) -> Result<Uuid, ToolError> {
     let raw = match arguments.get("task_id") {
         Some(value) => value
             .as_str()
@@ -320,7 +320,7 @@ mod tests {
         assert_eq!(error.code, crate::tool::codes::INVALID_ARGUMENTS);
         assert!(error.message.contains("task_id"), "{}", error.message);
 
-        let error = action_task_id(&json!({}), &context(None)).expect_err("helper agrees");
+        let error = current_task_id(&json!({}), &context(None)).expect_err("helper agrees");
         assert!(error.message.contains("task_id"), "{}", error.message);
     }
 
@@ -329,14 +329,14 @@ mod tests {
     #[test]
     fn a_malformed_task_id_is_rejected_on_both_sides() {
         let context_task = Uuid::now_v7();
-        let error = action_task_id(
+        let error = current_task_id(
             &json!({ "task_id": "not-a-uuid" }),
             &context(Some(context_task)),
         )
         .expect_err("a malformed explicit id must not fall back");
         assert!(error.message.contains("not-a-uuid"), "{}", error.message);
 
-        let error = action_task_id(
+        let error = current_task_id(
             &json!({}),
             &ToolContext {
                 task_id: Some("not-a-uuid".to_string()),
@@ -347,7 +347,7 @@ mod tests {
         assert!(error.message.contains("not-a-uuid"), "{}", error.message);
 
         assert_eq!(
-            action_task_id(&json!({}), &context(Some(context_task))).expect("context id"),
+            current_task_id(&json!({}), &context(Some(context_task))).expect("context id"),
             context_task
         );
     }
