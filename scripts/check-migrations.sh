@@ -17,15 +17,25 @@
 # are not recorded yet and never rewrites one that is, so a modified migration cannot be
 # laundered by re-running the script - it stays a failure.
 #
-# There is one exception, and it is a rule rather than a precedent to copy: an existing entry
-# may be re-recorded by hand only when it can be shown that no database holds the version that
-# entry names - e.g. the SQL necessarily fails when it creates its object, so the recorded
-# version could never have been applied anywhere. The evidence goes next to the record in
-# `projects/foundry/migrations.checksums.txt`: why the old content could not apply, and the
-# commit that fixed it (0083 is recorded that way). The evidence is a comment block directly
-# above the entry it documents - that is the form `--add` re-sorts without separating the two.
-# Without that evidence an edited migration is still a failure, and the repair belongs in a
-# new migration.
+# There is one exception, and it is a rule enforced in review rather than by this check: an
+# existing entry may be re-recorded by hand only when it can be shown that no database holds
+# the version that entry names - e.g. the SQL necessarily fails when it creates its object, so
+# the recorded version could never have been applied anywhere. The evidence goes next to the
+# record in `projects/foundry/migrations.checksums.txt`: why the old content could not apply,
+# and the commit that fixed it (0083 is recorded that way). The evidence is a comment block
+# directly above the entry it documents - that is the form `--add` re-sorts without separating
+# the two.
+#
+# This script compares hashes and nothing else: it never reads those blocks, and a working tree
+# carries no deployment history, so it cannot tell a re-record from a first record. A re-record
+# without evidence therefore still passes here; it has to be rejected in review. What the check
+# does guarantee is that `--add` never rewrites an entry (an edited migration cannot be
+# laundered by re-running it) and that an evidence block stays adjacent to the record it
+# documents, so the reviewer can read it. The same review applies when `--add` records a file
+# that already existed but was never recorded: that freezes the file's current content as "the
+# version this repository applied", so the reviewer needs a reason to believe it was not edited
+# in place since it was created (e.g. `git log --follow -- <file>` shows only the commit that
+# added it).
 #
 # `scripts/check-all.sh` runs this with no argument, so it is part of the one gate.
 set -euo pipefail
@@ -105,7 +115,8 @@ for path in "${files[@]}"; do
       echo "migrations: $name was already applied and its content changed" >&2
       echo "migrations:   fix the data in a new migration instead of editing an applied one" >&2
       echo "migrations:   an entry may be re-recorded by hand only with proof that no" >&2
-      echo "migrations:   database holds it (see the rule at the top of this script)" >&2
+      echo "migrations:   database holds it; that proof is checked in review, not here" >&2
+      echo "migrations:   (see the rule at the top of this script)" >&2
       status=1
     fi
   elif [ "$mode" = add ]; then
