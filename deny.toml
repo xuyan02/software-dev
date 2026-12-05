@@ -4,6 +4,10 @@ yanked = "warn"
 
 [licenses]
 version = 2
+# This allow list is explicit, not "whatever the tree needs": every entry in it is a
+# decision, and a crate that starts declaring a license the list does not name fails the
+# check until that license is added here with its own justification. `MPL-2.0` is absent
+# because no crate in the tree declared it when this list was written.
 allow = [
     "MIT",
     "Apache-2.0",
@@ -16,9 +20,6 @@ allow = [
     # linux capsule), so no single dependency edit removes it from the tree.
     # CDLA-Permissive-2.0 is a permissive data license (it grants the data outright
     # and only asks that modifications be stated), so allowing it is deliberate.
-    # The list is explicit, not "whatever the tree needs": no crate declared MPL-2.0 when
-    # this list was written, so MPL-2.0 is absent, and a crate that starts declaring it
-    # needs its own entry in this list with its own justification next to it.
     "CDLA-Permissive-2.0",
     "Unicode-3.0",
     "Zlib",

@@ -13,7 +13,7 @@ fi
 # turns a package name into a crate name by replacing `-` with `_`, that name being an
 # identifier the compiler lints. So the check below is "cargo can use this name and the crate
 # name it produces passes this repository's lint gate" (`cargo clippy --workspace
-# --all-targets -- -D warnings`), not "it looks like kebab-case":
+# --all-targets --locked -- -D warnings`), not "it looks like kebab-case":
 #
 # - every dash has a lowercase alphanumeric segment on both sides, so `demo--app` (crate name
 #   `demo__app`, `non_snake_case` = warning = error) and `demo-` are refused;

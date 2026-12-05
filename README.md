@@ -24,7 +24,7 @@ cargo build
 cargo build -p foundry-control-plane
 
 # 测试 / 检查
-cargo test --workspace
+cargo test --workspace --locked
 ./scripts/check-all.sh
 ```
 

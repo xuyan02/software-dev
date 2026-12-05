@@ -101,7 +101,7 @@ layers = [
   # other member - the same granularity as the two layers above. A short list
   # here would leave the reversed edge (a member it may not see being added as
   # its dependency) unnoticed, which is the hole this file exists to close; the
-  # coverage check requires every layer to name every member.
+  # coverage check requires every layer to name every member it cannot reach.
   { name = "arche-core", deny = [
       { name = "__project__" },
       { name = "arche" },
