@@ -3650,9 +3650,13 @@ fn a_no_changes_round_whose_group_failed_stops_in_its_failure_stage() {
 }
 
 #[test]
-fn a_no_changes_round_with_clean_groups_still_ends_as_no_changes() {
-    // The guard only takes rounds whose groups ended badly; a round whose groups all merged is
-    // still a round with nothing to do.
+fn a_no_changes_round_with_clean_groups_reaches_the_structure_survey() {
+    // A round whose groups all merged is not a round with nothing to do: the groups merge into
+    // the integration branch, and the integration branch only reaches the design-space branch
+    // through `integration_review` -> `human_review` -> `merge`. Letting the scan end the round
+    // as `no_changes` would drop that branch for good, so a round with group children continues
+    // to the structure survey whatever the scanner reports - `no_changes` only ends a round
+    // that never had groups (the shape of every round created by this version).
     let workflow = builtin("design_consistency_maintenance");
     let scanner = Uuid::now_v7();
     let parent = with_vars(
@@ -3674,12 +3678,9 @@ fn a_no_changes_round_with_clean_groups_still_ends_as_no_changes() {
         ],
     );
     let advanced = operation(&workflow, state, "no_changes", scanner);
-    // `ended` is the virtual stage: the round completes and keeps the stage it was in.
-    assert_eq!(advanced.task.state, TaskState::Completed);
-    assert_eq!(
-        advanced.task.result.as_ref().map(TaskResult::as_str),
-        Some("no_changes")
-    );
+    assert_eq!(advanced.task.stage.as_deref(), Some("structure_survey"));
+    assert_eq!(advanced.task.state, TaskState::InProgress);
+    assert!(advanced.task.result.is_none());
 }
 
 fn group_reported(

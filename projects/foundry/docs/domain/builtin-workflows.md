@@ -112,9 +112,12 @@ RFC 0008 的完整生命周期还包括需求基线、变更请求、事故响�
 重新进入 `dispatch` 时仍有在飞组任务也走它，此时不重扫一遍。扫描完成（`scanned`）或报「没有变化」
 （`no_changes`）、且已经没有活跃组时不再经过 `waiting`，`dispatch` 在 `scanned` / `no_changes` 这两条「本轮
 结束」的出口之前先判组是否正常收尾：有 `failed` 或 `abandoned` 的组 → `waiting_failed`（action 写
-`result = 'failed'`，`retry_to: waiting`）；组都正常合入时才走 `scanned` → `structure_survey`，或
-`no_changes` → `ended` + `result = 'no_changes'`。所以 `no_changes` 只结束「没有组」或「组都正常合入」的
-轮次，不会把一个被放弃/失败的组报成「设计空间已经和代码一致」；这条判据只覆盖这两个出口，扫描还没完成时
+`result = 'failed'`，`retry_to: waiting`）。组都正常合入时两种报告都进 `structure_survey`：`scanned` 直接
+走它，`no_changes` 只在本轮没有组子任务时才结束为 `ended` + `result = 'no_changes'`，有组子任务时同样走
+`structure_survey`——组合入的是集成分支，集成分支还要经 `structure_survey` … `integration_review` →
+`human_review` → `merge` 才能落到设计空间主分支，用 `no_changes` 结束这一轮会把整条集成分支丢掉。所以
+`no_changes` 只结束「没有组」的轮次（本版本新建的每个任务都是这一类），既不会把一个被放弃/失败的组报成
+「设计空间已经和代码一致」，也不会丢掉已经合入集成分支的设计；这条判据只覆盖这两个出口，扫描还没完成时
 `dispatch` 仍然等 Scanner 的报告。这样组已经全部结束的轮次不会停在 `waiting`——它只等
 `child.state_changed`，而已结束的组再也不会发这个事件，轮次会卡在一个既无角色也无操作的阶段。历史任务的
 组子任务串行执行，依次经过 summary、文风审查、内容审查、合入集成分支和删除组分支。

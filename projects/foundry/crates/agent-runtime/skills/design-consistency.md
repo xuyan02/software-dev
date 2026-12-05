@@ -32,7 +32,10 @@ design-consistency/<根任务 id>
 
 4. 在基础同步**之前**使用 `arche source changes` 找出变化文件。
 5. 在集成分支上执行基础同步：更新 File/Directory 和 `source_commit`，提交并推送集成分支，不写设计文字。
-6. 没有变化：发送 `dispatch:no_changes`。
+6. 没有变化：发送 `dispatch:no_changes`。重试重入 `dispatch` 是例外：如果本轮的**上一次尝试**已经做过基础
+   同步（一进入本阶段 `arche source changes` 就是空的，但设计对象还没经过盘点和更新），空扫描不能当作
+   「没有变化」，应发送 `dispatch:groups_created`（把 `scanned` 置真）继续走结构盘点；否则这一轮会以
+   `result = 'no_changes'` 收尾，而上一轮的基础同步和设计工作都不会经过结构盘点和最终合入。
 7. 扫描和基础同步完成：发送 `dispatch:groups_created`，随后用 `task_get` 确认任务的 `stage` 已不是 `dispatch`。
    这是本版本 `dispatch` 推进到结构盘点的路径；`task_get` 的 `workflow_version` 同时给出本任务 pin 的版本号。
 8. 失败：发送 `dispatch:failed`。

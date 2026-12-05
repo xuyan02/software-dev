@@ -73,6 +73,10 @@
           "to": "structure_survey"
         },
         {
+          "on": "no_changes and count_children('code_summary_group') > 0",
+          "to": "structure_survey"
+        },
+        {
           "on": "no_changes",
           "action": "result = 'no_changes'",
           "to": "ended"
