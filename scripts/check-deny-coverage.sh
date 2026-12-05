@@ -122,6 +122,10 @@ reachable() {
 }
 
 # One `layer<TAB>entry` line per `{ name = "..." }` inside a layer's `deny = [...]`.
+# A layer header has to be one line, `{ name = "...", deny = [`: a list opened without
+# a name on the same line is an error here, because a layer this parser cannot read
+# would drop its whole list silently and every check below would pass over the
+# layers that are left (see the input contract in `deny-layers.toml`).
 pairs="$(
   awk '
     /^layers = \[/ { inside = 1; next }
@@ -136,13 +140,18 @@ pairs="$(
           print layer "\t@layer"
           next
         }
+        # No name on the line that opens the list: the layer header is split across lines
+        # (or written in some other shape this parser does not follow). Skipping the line
+        # would leave that layer unregistered, its whole list unread, and the gate green.
+        print "error: deny-layers.toml opens a `deny = [` without a layer name; write each layer as one line: { name = \"...\", deny = [" > "/dev/stderr"
+        exit 1
       }
       if (layer != "" && match($0, /name = "[^"]*"/)) {
         print layer "\t" substr($0, RSTART + 8, RLENGTH - 9)
       }
     }
   ' deny-layers.toml
-)"
+)" || exit 1
 
 if [[ -z "$pairs" ]]; then
   echo "error: cannot read the layer lists from deny-layers.toml" >&2

@@ -31,6 +31,12 @@
 # coverage check fails on a missing entry, a name that is not a member, or a layer that
 # names itself.
 #
+# The shape of this file is part of that contract, because the coverage check reads it line
+# by line: one layer per line as `{ name = "<member>", deny = [`, then one
+# `{ name = "<member>" }` per entry. A list opened on a line without a layer name is
+# reported as an error rather than skipped, so a layer cannot disappear together with its
+# whole list while the check stays green.
+#
 # `__project__` is the new-project template (`shared/templates/rust-service`): a member that
 # depends on nothing else, so every layer names it like any other member.
 # `scripts/new-project.sh` appends the same shape of entry for each project it generates.
