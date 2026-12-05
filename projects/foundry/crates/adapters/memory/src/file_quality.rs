@@ -49,11 +49,20 @@ impl FileQualityScoreRepository for InMemoryStore {
         level: u8,
         blob_shas: &[String],
     ) -> Result<(), RepoError> {
+        // Postgres returns before it touches the table when there is nothing to award
+        // (`postgres/src/file_quality.rs`: `if blob_shas.is_empty() { return Ok(()) }`), so a
+        // call with no blob has to be a no-op here as well - a level or a project this adapter
+        // refuses must not turn that same call into an error.
+        if blob_shas.is_empty() {
+            return Ok(());
+        }
         // `file_quality_scores.level` has `check (level between 1 and 4)` in Postgres
         // (`migrations/0089_file_quality_scores.sql`): a write outside the four levels is
-        // refused there and has to be refused here as well, or a caller that bypasses the
-        // service (`FileQualityScoreService` checks the level itself) would store a row the
-        // other adapter cannot hold.
+        // refused by both adapters, but not with the same error class. The check violation is
+        // SQLSTATE 23514 there, which `map_write_error` does not map, so Postgres answers
+        // `Backend` (500) while this adapter answers `Invalid` (409). Issue
+        // 01a247c8-589d-75f5-aa88-10d6c829d5b4 tracks the 23503/23514 mapping that would make
+        // the two agree; until it lands, this note is the honest contract.
         if !FILE_QUALITY_LEVELS.contains(&level) {
             return Err(RepoError::Invalid(format!(
                 "file quality level {level} is not one of 1..=4"
@@ -66,11 +75,12 @@ impl FileQualityScoreRepository for InMemoryStore {
         // under a project a `ProjectRepository::delete` had already removed, and no read
         // reaches it again: `file_quality_scores` and `retain_file_quality_scores` are both
         // called with the project id, and the delete does not run a second time for an id that
-        // is gone. The project row is read under the same critical section that stores the
-        // scores, in the `projects` -> `file_quality_scores` order `ProjectRepository::delete`
-        // takes its locks in. `NotFound` is the answer the quality module already gives for a
-        // project that is not there (`postgres/src/quality.rs`: `require_project`), the useful
-        // one for a caller that named a project that does not exist.
+        // is gone. Postgres does not pre-check the project either: its `insert ... on conflict`
+        // fails with 23503, which `map_write_error` answers with `Backend` (500) today, while
+        // this adapter answers `NotFound` (404); the same Issue tracks that difference. The
+        // project row is read under the same critical section that stores the scores, in the
+        // `projects` -> `file_quality_scores` order `ProjectRepository::delete` takes its locks
+        // in.
         let projects = self.projects.read().expect("lock poisoned");
         let mut scores = self.file_quality_scores.write().expect("lock poisoned");
         if !projects.contains_key(&project_id) {
@@ -143,6 +153,32 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(store.file_quality_scores.read().unwrap().len(), 1);
+    }
+
+    /// A call with no blob is a no-op before any check, as in Postgres.
+    ///
+    /// `postgres/src/file_quality.rs` returns `Ok(())` on an empty `blob_shas` before it
+    /// touches the table, so the same call must not become an error here because of a level or
+    /// a project this adapter would refuse if it had a row to write.
+    #[tokio::test]
+    async fn an_award_with_no_blobs_is_a_no_op() {
+        let store = InMemoryStore::new();
+        for project_id in [Uuid::now_v7(), uuid_for_a_stored_project(&store).await] {
+            for level in [0u8, 1, 5] {
+                store
+                    .award_file_quality_scores(project_id, level, &[])
+                    .await
+                    .expect("an award with no blob failed although Postgres answers Ok(())");
+            }
+        }
+        assert!(store.file_quality_scores.read().unwrap().is_empty());
+    }
+
+    async fn uuid_for_a_stored_project(store: &InMemoryStore) -> Uuid {
+        let project = project();
+        let id = project.id;
+        ProjectRepository::insert(store, &project).await.unwrap();
+        id
     }
 
     /// `project_id` is a foreign key in Postgres, so a score cannot outlive its project.

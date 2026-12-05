@@ -485,7 +485,7 @@ mod tests {
     use super::*;
     use crate::InMemoryStore;
     use foundry_app::ProjectRepository;
-    use foundry_domain::{GitReviewAnchor, GitReviewSide, Project};
+    use foundry_domain::{GitReviewAnchor, GitReviewSide, Project, TaskDAO, WorkflowId};
     use std::sync::Arc;
     use std::time::Duration;
 
@@ -749,5 +749,61 @@ mod tests {
             "the stored author was replaced"
         );
         assert_eq!(stored.created_at, first.created_at);
+    }
+
+    /// `git_merge_requests.task_id ... references tasks (id) on delete set null` (0072).
+    ///
+    /// A git merge request of one project may name a task of another (`task_id` is `nullable`
+    /// and not tied to the request's project). Deleting the task's project clears the column
+    /// and keeps the request; the in-memory delete only dropped the requests of the deleted
+    /// project and left this one pointing at a task that was no longer there.
+    #[tokio::test]
+    async fn deleting_the_project_of_a_task_clears_the_task_of_another_projects_request() {
+        let store = Arc::new(InMemoryStore::new());
+        let owner = project();
+        let task = TaskDAO::new(
+            owner.id,
+            None,
+            WorkflowId::new("development_iteration"),
+            1,
+            "iteration".to_string(),
+            OffsetDateTime::now_utc(),
+        );
+        ProjectRepository::insert_with_root(&*store, &owner, &task, &[])
+            .await
+            .unwrap();
+
+        let other = project();
+        ProjectRepository::insert(&*store, &other).await.unwrap();
+        let mut request = merge_request(other.id);
+        request.task_id = Some(task.id);
+        GitMergeRequestRepository::insert(&*store, &request)
+            .await
+            .unwrap();
+
+        ProjectRepository::delete(&*store, owner.id, owner.version)
+            .await
+            .expect("the task's project is deleted");
+
+        assert!(
+            !store.tasks.read().unwrap().contains(task.id),
+            "the task of the deleted project stayed in the store"
+        );
+        let stored = GitMergeRequestRepository::get(&*store, other.id, request.id)
+            .await
+            .unwrap()
+            .expect("the other project's request was deleted with the task's project");
+        assert_eq!(
+            stored.task_id, None,
+            "the request still names the task that was deleted"
+        );
+        assert!(
+            store
+                .git_merge_requests
+                .read()
+                .unwrap()
+                .contains_key(&request.id),
+            "the other project's request stayed in the store"
+        );
     }
 }

@@ -87,14 +87,31 @@ impl ProjectRepository for InMemoryStore {
             .write()
             .expect("lock poisoned")
             .retain(|_, issue| issue.project_id != id);
+        // `arche_merge_requests` has two independent cascades in 0048: `project_id ...
+        // references projects (id) on delete cascade` and `task_id ... references tasks (id)
+        // on delete cascade`. The project's own requests go, and so do the requests of other
+        // projects that name one of the tasks deleted above - the two keys are not tied
+        // together, so a request of another project may sit on one of this project's tasks.
+        // Retaining by `project_id` alone left those rows pointing at a deleted task.
         self.merge_requests
             .write()
             .expect("lock poisoned")
-            .retain(|_, request| request.project_id != id);
-        self.git_merge_requests
-            .write()
-            .expect("lock poisoned")
-            .retain(|_, request| request.project_id != id);
+            .retain(|_, request| request.project_id != id && !task_ids.contains(&request.task_id));
+        // `git_merge_requests.task_id ... references tasks (id) on delete set null` (0072): a
+        // request of another project that names a task deleted here keeps its row, with the
+        // task it pointed at cleared; the id used to stay behind pointing at the deleted task.
+        {
+            let mut requests = self.git_merge_requests.write().expect("lock poisoned");
+            requests.retain(|_, request| request.project_id != id);
+            for request in requests.values_mut() {
+                if request
+                    .task_id
+                    .is_some_and(|task_id| task_ids.contains(&task_id))
+                {
+                    request.task_id = None;
+                }
+            }
+        }
         self.git_review_threads
             .write()
             .expect("lock poisoned")
