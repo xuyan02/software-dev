@@ -1,9 +1,16 @@
 //! Workspace tasks. Run with `cargo xtask <command>`.
 //!
 //! The alias lives in the repository's `.cargo/config.toml`
-//! (`xtask = "run -p xtask --"`); without it cargo looks for a `cargo-xtask`
-//! binary on PATH and stops with `error: no such command: xtask`. `cargo
-//! run -p xtask -- <command>` always works as well.
+//! (`xtask = "run --locked -p xtask --"`); without it cargo looks for a
+//! `cargo-xtask` binary on PATH and stops with `error: no such command: xtask`.
+//!
+//! The `--locked` in the alias covers the step before this binary starts: cargo
+//! resolves dependencies for xtask itself, so an alias without it could rewrite
+//! `Cargo.lock` and leave the tasks below reading a lock the run had just
+//! written. Spelling the task runner out therefore has to carry the same flag:
+//! `cargo run --locked -p xtask -- <command>`. `cargo run -p xtask -- <command>`
+//! still works, but it may update the lock before the task runs, so it is not
+//! the gate.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;

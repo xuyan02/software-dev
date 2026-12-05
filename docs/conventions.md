@@ -89,6 +89,11 @@ workflow-editor SPA：它是 npm 包、需要 node 而不是 Rust 工具链，�
 `npm ci && npm run build && npm test`（它的 `dist/` 是控制面镜像的一部分），脚本结束时也会打印
 同样三条命令。
 
+仓库自带的任务运行器入口是 `cargo xtask check`，它跑的是同一个 `scripts/check-all.sh`。别名
+（`.cargo/config.toml` 的 `xtask = "run --locked -p xtask --"`）里的 `--locked` 也是门禁的一部分：外层
+`cargo run` 会先为 xtask 自己解析依赖，少了它这一步就可能改写 `Cargo.lock`，让后面的检查读的正是刚刚被
+顺手写出来的锁；要手写这个入口就得写 `cargo run --locked -p xtask -- check`。
+
 `cargo deny` 的版本在 workflow 里钉住（`cargo-deny@0.22.3`），`scripts/bootstrap.sh` 也按同一个版本
 安装，本地与 CI 用的不是「碰巧相同的最新中国版」：`deny.toml` 的键按该版本校验，未知键是硬错误，所以
 升级时要与 workflow、`bootstrap.sh` 和 `deny.toml` 一起改，否则门禁会在仓库没有任何改动的那天变红。

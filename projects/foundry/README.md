@@ -319,11 +319,11 @@ services/* → 组合根
 ## 开发
 
 ```bash
-cargo fmt --all --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
-# 或（同一个门禁，经仓库自带的任务运行器）
-cargo run -p xtask -- check
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked
+# 或（同一个门禁，经仓库自带的任务运行器；别名里带 --locked，见 .cargo/config.toml）
+cargo xtask check
 ```
 
 ## 文档

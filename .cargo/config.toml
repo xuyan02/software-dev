@@ -6,5 +6,13 @@
 # so the task runner is reachable in a clean checkout (the container build had
 # to COPY this file for the same reason). `xtask check` runs
 # `scripts/check-all.sh`, which is the gate `docs/conventions.md` describes.
+#
+# `--locked` is part of the alias, not only of the commands xtask runs: the
+# outer `cargo run` resolves dependencies for xtask itself before the task
+# starts, so without it that first step alone can rewrite `Cargo.lock` and then
+# hand a green answer to a gate that reads the lock it just wrote - the hole
+# this repository closed for `fmt`/`lint`/`test`/`check` inside xtask. With it a
+# stale lock fails before any task runs: `cargo xtask <anything>` answers
+# `the lock file ... needs to be updated but --locked was passed`.
 [alias]
-xtask = "run -p xtask --"
+xtask = "run --locked -p xtask --"
