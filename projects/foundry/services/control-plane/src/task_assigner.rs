@@ -68,38 +68,57 @@ async fn assign_ready_tasks(
                     let role_key = format!("{}:{}", task.workflow, role.name);
                     let existing = project_agents
                         .iter()
-                        .find(|definition| definition.enabled && definition.role == role_key);
+                        .find(|definition| definition.enabled && definition.role == role_key)
+                        .map(|definition| definition.id);
 
-                    let agent_id = match existing {
-                        Some(definition) => definition.id,
-                        None => {
-                            let templates = agents
-                                .templates(actor.clone(), Some(role_key.clone()))
-                                .await?;
-                            let Some(template) = templates.first() else {
-                                tracing::warn!(
-                                    task_id = %task.task_id,
-                                    role = %role_key,
-                                    "no agent template for role"
-                                );
-                                can_start = false;
-                                continue;
-                            };
-                            let definition = agents
-                                .create_from_template(
-                                    actor.clone(),
-                                    CreateAgentFromTemplate {
-                                        task_id: task.task_id,
-                                        role: role_key.clone(),
-                                        template_id: template.id.clone(),
-                                    },
-                                )
-                                .await?;
-                            let id = definition.id;
-                            project_agents.push(definition);
-                            id
+                    // An idle project agent is reused. One that is already
+                    // running another active task cannot take a second one, so
+                    // a new agent is created from the template instead.
+                    if let Some(agent_id) = existing {
+                        match agents
+                            .assign_task(
+                                actor.clone(),
+                                AssignAgentToTask {
+                                    task_id: task.task_id,
+                                    role: role_key.clone(),
+                                    agent_definition_id: agent_id,
+                                },
+                            )
+                            .await
+                        {
+                            Ok(()) => continue,
+                            Err(error)
+                                if error
+                                    .to_string()
+                                    .contains("already assigned to an active task") => {}
+                            Err(error) => return Err(error),
                         }
+                    }
+
+                    let templates = agents
+                        .templates(actor.clone(), Some(role_key.clone()))
+                        .await?;
+                    let Some(template) = templates.first() else {
+                        tracing::warn!(
+                            task_id = %task.task_id,
+                            role = %role_key,
+                            "no agent template for role"
+                        );
+                        can_start = false;
+                        continue;
                     };
+                    let definition = agents
+                        .create_from_template(
+                            actor.clone(),
+                            CreateAgentFromTemplate {
+                                task_id: task.task_id,
+                                role: role_key.clone(),
+                                template_id: template.id.clone(),
+                            },
+                        )
+                        .await?;
+                    let agent_id = definition.id;
+                    project_agents.push(definition);
 
                     agents
                         .assign_task(
