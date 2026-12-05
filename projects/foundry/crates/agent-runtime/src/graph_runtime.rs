@@ -111,12 +111,7 @@ impl gl::llm::Tool for FoundryTool {
         // Both graph-lang tool paths (the LLM loop and Lua's `tool`) end here,
         // so this is the one place that can log every call an agent makes.
         let started = std::time::Instant::now();
-        tracing::info!(
-            target: "foundry_agent_runtime::tool",
-            tool = %self.name,
-            arguments = %truncate(&arguments.to_string(), 400),
-            "tool call started"
-        );
+        let arguments_summary = truncate(&arguments.to_string(), 120);
         let output = self
             .tool
             .call(
@@ -133,24 +128,27 @@ impl gl::llm::Tool for FoundryTool {
         match &output {
             Ok(output) if !output.is_error => tracing::info!(
                 target: "foundry_agent_runtime::tool",
-                tool = %self.name,
+                "{} {} {}ms ok {}B",
+                self.name,
+                arguments_summary,
                 elapsed_ms,
-                result_bytes = output.content.len(),
-                "tool call finished"
+                output.content.len()
             ),
             Ok(output) => tracing::warn!(
                 target: "foundry_agent_runtime::tool",
-                tool = %self.name,
+                "{} {} {}ms failed: {}",
+                self.name,
+                arguments_summary,
                 elapsed_ms,
-                error = %truncate(&output.content, 400),
-                "tool call failed"
+                truncate(&output.content, 200)
             ),
             Err(error) => tracing::warn!(
                 target: "foundry_agent_runtime::tool",
-                tool = %self.name,
+                "{} {} {}ms failed: {}",
+                self.name,
+                arguments_summary,
                 elapsed_ms,
-                error = %truncate(&error.message, 400),
-                "tool call failed"
+                truncate(&error.message, 200)
             ),
         }
         let output = output.map_err(|error| gl::llm::ToolError::new(error.code, error.message))?;
