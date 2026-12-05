@@ -12,6 +12,7 @@
 mod ast;
 mod builtin;
 mod interpreter;
+mod reviews;
 mod title;
 pub mod validate;
 

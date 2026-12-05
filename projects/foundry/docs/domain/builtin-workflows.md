@@ -275,6 +275,11 @@ design (designer)
 
 每个 review 的 `rejected` 回到 `design`；`human_review` 的 `conflict` 进入 `conflict_resolution`（designer 解决后回到 `human_review`），两轮之间需要刷新合并请求。
 
+上面这条 L2..L5 的审查阶梯（每级一个角色、三个操作 `approved`/`approved_with_comments`/`rejected` 与三条迁移）只在
+`crates/domain/src/task/definition/reviews.rs` 声明一次，装配内置流程时展开进各定义；定义 JSON 只把入口 stage 指向
+`review_l2`，并只在 `builtin::REVIEWED` 里声明两件事：打回回到哪个 stage、最后一级通过后交给哪个 stage。
+加一级、改 `approved_with_comments` 的含义、改打回目标都只改这两处，不需要按工作流数逐份复制。
+
 交互设计只覆盖有用户可见交互的功能；纯后台功能不建 Flow。Designer 在回到 `design` 后读取评论、修复根因并重新提交，用 `arche comment resolve` 逐条关闭已修复的评论。
 
 需求设计迭代验收通过后，`requirements_iteration` 的 Verifier 不把 Issue 直接交给设计池，而是置为 `pooled(pool=interaction)`，要求先更新交互设计。`interaction_design_iteration` 验收后再交给 视觉设计池；`visual_design_iteration` 为每个交互元素补齐效果图后交给架构设计池；`architecture_design_iteration` 验收后交给详细设计池；`detailed_design_iteration` 验收后才交给开发池。这样变更总是经过需求设计 → 交互设计 → 视觉设计 → 架构设计 → 详细设计 → 开发的链路。

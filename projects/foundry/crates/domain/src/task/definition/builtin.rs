@@ -1,5 +1,6 @@
 use super::ast::WorkflowBody;
 use super::interpreter::DefinitionWorkflow;
+use super::reviews::{self, Handover};
 use super::validate::validate;
 use crate::RoleKind;
 use std::collections::BTreeSet;
@@ -61,7 +62,24 @@ const TEST_ITERATION: &str = include_str!("../definitions/test_iteration.json");
 const AUTONOMOUS_SOFTWARE_DEVELOPMENT: &str =
     include_str!("../definitions/autonomous_software_development.json");
 
-const SOURCES: &[(&str, &str, &str)] = &[
+/// Workflows that grade quality with the shared review ladder
+/// ([`reviews::expand`]): which stage a rejection returns to, and which stage the last
+/// level hands over to.
+///
+/// The levels themselves, their roles, operations and transitions are declared once in
+/// `reviews.rs`; this table is only "this workflow uses the ladder, and these are the
+/// two stage names it cannot know".
+const REVIEWED: &[(&str, &str, &str)] = &[
+    // workflow, reject_to, then
+    ("requirement_design", "design", "merge_request"),
+    ("interaction_design", "design", "merge_request"),
+    ("visual_design", "design", "merge_request"),
+    ("architecture_design", "design", "merge_request"),
+    ("detailed_design", "design", "merge_request"),
+    ("code_develop", "develop", "human_review"),
+];
+
+pub(super) const SOURCES: &[(&str, &str, &str)] = &[
     ("empty", "Empty (no-op)", EMPTY),
     ("project", "Project lifecycle", PROJECT),
     ("goal_clarification", "项目文档撰写", GOAL_CLARIFICATION),
@@ -286,7 +304,7 @@ pub fn builtin_workflows() -> &'static [DefinitionWorkflow] {
 }
 
 fn build_catalog() -> Vec<DefinitionWorkflow> {
-    let bodies: Vec<(&str, WorkflowBody)> = SOURCES
+    let mut bodies: Vec<(&str, WorkflowBody)> = SOURCES
         .iter()
         .map(|(id, _, source)| {
             let body = serde_json::from_str(source)
@@ -294,6 +312,14 @@ fn build_catalog() -> Vec<DefinitionWorkflow> {
             (*id, body)
         })
         .collect();
+
+    for (id, body) in &mut bodies {
+        if let Some((_, reject_to, then)) = REVIEWED.iter().find(|(workflow, _, _)| workflow == id)
+        {
+            reviews::expand(id, body, &Handover { reject_to, then });
+        }
+    }
+
     let ids: Vec<&str> = bodies.iter().map(|(id, _)| *id).collect();
     let is_known = |id: &str| ids.contains(&id);
 

@@ -4,10 +4,6 @@
     {"name": "developer", "kind": "agent", "assignment": "code_develop"},
     {"name": "tester", "kind": "agent", "assignment": "code_develop"},
     {"name": "merge_request_creator", "kind": "agent", "assignment": "code_develop"},
-    {"name": "l2_reviewer", "kind": "agent", "assignment": "code_develop"},
-    {"name": "l3_reviewer", "kind": "agent", "assignment": "code_develop"},
-    {"name": "l4_reviewer", "kind": "agent", "assignment": "code_develop"},
-    {"name": "l5_reviewer", "kind": "agent", "assignment": "code_develop"},
     {"name": "acceptor", "kind": "human", "assignment": "code_reviewer"},
     {"name": "merger", "kind": "agent", "assignment": "code_develop"},
     {"name": "finalizer", "kind": "agent", "assignment": "code_develop"}
@@ -56,74 +52,6 @@
       "transitions": [
         {"on": "outcome == 'created'", "to": "review_l2"},
         {"on": "outcome == 'failed'", "to": "develop"}
-      ]
-    },
-    {
-      "name": "review_l2",
-      "active_roles": ["l2_reviewer"],
-      "vars": {
-        "decision": {"type": "string", "display_name": "Decision"}
-      },
-      "operations": [
-        {"name": "approved", "display_name": "Approve", "description": "L2 basic usability is satisfied.", "roles": ["l2_reviewer"], "action": "decision = 'approved'"},
-        {"name": "approved_with_comments", "display_name": "Approve with comments", "description": "L2 is outside the blocking budget.", "roles": ["l2_reviewer"], "action": "decision = 'approved_with_comments'"},
-        {"name": "rejected", "display_name": "Reject", "description": "L2 basic usability is not satisfied.", "roles": ["l2_reviewer"], "action": "decision = 'rejected'"}
-      ],
-      "transitions": [
-        {"on": "decision == 'approved'", "to": "review_l3"},
-        {"on": "decision == 'approved_with_comments'", "to": "review_l3"},
-        {"on": "decision == 'rejected'", "to": "develop"}
-      ]
-    },
-    {
-      "name": "review_l3",
-      "active_roles": ["l3_reviewer"],
-      "vars": {
-        "decision": {"type": "string", "display_name": "Decision"}
-      },
-      "operations": [
-        {"name": "approved", "display_name": "Approve", "description": "L3 main-path coverage is satisfied.", "roles": ["l3_reviewer"], "action": "decision = 'approved'"},
-        {"name": "approved_with_comments", "display_name": "Approve with comments", "description": "L3 is outside the blocking budget.", "roles": ["l3_reviewer"], "action": "decision = 'approved_with_comments'"},
-        {"name": "rejected", "display_name": "Reject", "description": "L3 main-path coverage is not satisfied.", "roles": ["l3_reviewer"], "action": "decision = 'rejected'"}
-      ],
-      "transitions": [
-        {"on": "decision == 'approved'", "to": "review_l4"},
-        {"on": "decision == 'approved_with_comments'", "to": "review_l4"},
-        {"on": "decision == 'rejected'", "to": "develop"}
-      ]
-    },
-    {
-      "name": "review_l4",
-      "active_roles": ["l4_reviewer"],
-      "vars": {
-        "decision": {"type": "string", "display_name": "Decision"}
-      },
-      "operations": [
-        {"name": "approved", "display_name": "Approve", "description": "L4 completeness and implementation quality are satisfied.", "roles": ["l4_reviewer"], "action": "decision = 'approved'"},
-        {"name": "approved_with_comments", "display_name": "Approve with comments", "description": "L4 is outside the blocking budget.", "roles": ["l4_reviewer"], "action": "decision = 'approved_with_comments'"},
-        {"name": "rejected", "display_name": "Reject", "description": "L4 completeness or implementation quality is not satisfied.", "roles": ["l4_reviewer"], "action": "decision = 'rejected'"}
-      ],
-      "transitions": [
-        {"on": "decision == 'approved'", "to": "review_l5"},
-        {"on": "decision == 'approved_with_comments'", "to": "review_l5"},
-        {"on": "decision == 'rejected'", "to": "develop"}
-      ]
-    },
-    {
-      "name": "review_l5",
-      "active_roles": ["l5_reviewer"],
-      "vars": {
-        "decision": {"type": "string", "display_name": "Decision"}
-      },
-      "operations": [
-        {"name": "approved", "display_name": "Approve", "description": "L5 style is satisfied.", "roles": ["l5_reviewer"], "action": "decision = 'approved'"},
-        {"name": "approved_with_comments", "display_name": "Approve with comments", "description": "L5 is outside the blocking budget.", "roles": ["l5_reviewer"], "action": "decision = 'approved_with_comments'"},
-        {"name": "rejected", "display_name": "Reject", "description": "L5 style is not satisfied.", "roles": ["l5_reviewer"], "action": "decision = 'rejected'"}
-      ],
-      "transitions": [
-        {"on": "decision == 'approved'", "to": "human_review"},
-        {"on": "decision == 'approved_with_comments'", "to": "human_review"},
-        {"on": "decision == 'rejected'", "to": "develop"}
       ]
     },
     {
