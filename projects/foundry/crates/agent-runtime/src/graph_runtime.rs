@@ -183,6 +183,9 @@ pub async fn run_graph(
     };
 
     let mut context = graph.context();
+    // A review batch reads ten files and may write a comment per finding, so
+    // the library default of 16 assistant turns is too small for a real batch.
+    context.llm_params.max_tool_rounds = Some(48);
     context.model = Some(model);
     context.model_name = String::new();
     context.tools = Some(Rc::new(FoundryToolRuntime {
