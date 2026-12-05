@@ -1325,6 +1325,18 @@ pub fn templates() -> &'static [PlatformTemplate] {
     TEMPLATES
 }
 
+#[cfg(test)]
 pub fn template(id: &str) -> Option<&'static PlatformTemplate> {
     TEMPLATES.iter().find(|template| template.id == id)
+}
+
+/// Looks up a template by id and role.
+///
+/// Template ids are not guaranteed to be unique across workflows; matching the
+/// role as well keeps the lookup deterministic when two workflows use the same
+/// id.
+pub fn template_for_role(id: &str, role: &str) -> Option<&'static PlatformTemplate> {
+    TEMPLATES
+        .iter()
+        .find(|template| template.id == id && template.role == role)
 }

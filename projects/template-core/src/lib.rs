@@ -15,8 +15,17 @@ mod eval;
 mod expr;
 mod template;
 
+pub mod condition;
+pub mod path;
+pub mod scope;
+pub mod value_template;
+
+pub use condition::Condition;
 pub use error::TemplateError;
+pub use path::{Path, Segment};
+pub use scope::Scope;
 pub use template::{Template, VariableSet};
+pub use value_template::{StringPart, StringTemplate, ValueExpr};
 
 /// Maximum expression nesting. Parsing enforces it while building the AST and evaluation
 /// enforces it again so a deep expression cannot reach the stack.

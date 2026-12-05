@@ -150,13 +150,9 @@ impl From<ServiceError> for ApiError {
             ServiceError::Repository(RepoError::Duplicate(_)) => {
                 Self::new(StatusCode::CONFLICT, "duplicate", error.to_string())
             }
-            // `Invalid` is about the value the caller sent, so it stays readable and answers
-            // 422; only the arms that carry a backend's own text go through `internal`.
-            ServiceError::Repository(RepoError::Invalid(message)) => Self::new(
-                StatusCode::UNPROCESSABLE_ENTITY,
-                "validation_failed",
-                message,
-            ),
+            ServiceError::Repository(RepoError::Invalid(_)) => {
+                Self::new(StatusCode::CONFLICT, "invalid_input", error.to_string())
+            }
             other => Self::internal(other),
         }
     }
@@ -174,5 +170,19 @@ impl IntoResponse for ApiError {
             object.extend(details);
         }
         (self.status, Json(json!({ "error": error }))).into_response()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn invalid_repository_input_is_a_conflict() {
+        let error = ApiError::from(ServiceError::Repository(RepoError::Invalid(
+            "agent is already assigned to an active task".to_string(),
+        )));
+        assert_eq!(error.status, StatusCode::CONFLICT);
+        assert_eq!(error.code, "invalid_input");
     }
 }

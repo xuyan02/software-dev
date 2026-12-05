@@ -185,10 +185,13 @@ impl ExprParser {
         let mut expr = self.parse_and()?;
         loop {
             self.skip_whitespace();
-            if !self.eat_str("||") {
+
+            let right = if self.eat_str("||") || self.eat_word("or") {
+                self.parse_and()?
+            } else {
                 return Ok(expr);
-            }
-            let right = self.parse_and()?;
+            };
+
             expr = Expr::Binary {
                 op: BinaryOp::Or,
                 left: Box::new(expr),
@@ -201,10 +204,13 @@ impl ExprParser {
         let mut expr = self.parse_equality()?;
         loop {
             self.skip_whitespace();
-            if !self.eat_str("&&") {
+
+            let right = if self.eat_str("&&") || self.eat_word("and") {
+                self.parse_equality()?
+            } else {
                 return Ok(expr);
-            }
-            let right = self.parse_equality()?;
+            };
+
             expr = Expr::Binary {
                 op: BinaryOp::And,
                 left: Box::new(expr),
@@ -313,7 +319,7 @@ impl ExprParser {
     fn parse_unary_inner(&mut self) -> Result<Expr, TemplateError> {
         self.skip_whitespace();
 
-        if self.eat('!') {
+        if self.eat('!') || self.eat_word("not") {
             return Ok(Expr::Unary {
                 op: UnaryOp::Not,
                 expr: Box::new(self.parse_unary()?),
@@ -531,6 +537,29 @@ impl ExprParser {
             pos += 1;
         }
         self.pos = pos;
+        true
+    }
+
+    fn eat_word(&mut self, word: &str) -> bool {
+        let start = self.pos;
+
+        for (offset, ch) in word.chars().enumerate() {
+            if self.chars.get(start + offset) != Some(&ch) {
+                return false;
+            }
+        }
+
+        let end = start + word.len();
+
+        if self
+            .chars
+            .get(end)
+            .is_some_and(|ch| ch.is_ascii_alphanumeric() || *ch == '_')
+        {
+            return false;
+        }
+
+        self.pos = end;
         true
     }
 

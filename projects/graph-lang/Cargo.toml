@@ -1,0 +1,19 @@
+[package]
+name = "graph-lang"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+async-trait = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+data-core = { workspace = true }
+template-core = { workspace = true }
+reqwest = { workspace = true }
+regex = "1"
+mlua = { version = "0.10", features = ["lua54", "serialize", "vendored"] }

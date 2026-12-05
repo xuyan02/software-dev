@@ -24,6 +24,8 @@ mod tests;
 
 pub use provision::{ensure_project_agents, ensure_project_dispatcher};
 pub use reconcile::role_needs_model;
-pub use templates::{template, templates};
+#[cfg(test)]
+pub use templates::template;
+pub use templates::{template_for_role, templates};
 
 use uuid::Uuid;

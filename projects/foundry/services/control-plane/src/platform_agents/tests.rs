@@ -248,3 +248,11 @@ fn development_and_test_templates_load_their_skills() {
     assert!(executor.tools.contains(&"browser"));
     assert!(!executor.tools.contains(&"document"));
 }
+
+#[test]
+fn template_lookup_can_require_a_role() {
+    let reviewer = template_for_role("design-reviewer", "design:design_reviewer")
+        .expect("design reviewer template");
+    assert_eq!(reviewer.role, "design:design_reviewer");
+    assert!(template_for_role("design-reviewer", "design:designer").is_none());
+}

@@ -33,6 +33,9 @@ pub enum TemplateError {
     #[error("type error: {0}")]
     Type(String),
 
+    #[error("evaluation error: {0}")]
+    Evaluation(String),
+
     #[error("number cannot be represented exactly: {0}")]
     Precision(String),
 

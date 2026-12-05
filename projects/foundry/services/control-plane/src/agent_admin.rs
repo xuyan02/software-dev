@@ -283,9 +283,13 @@ impl AgentAdminUseCases for PostgresAgentAdmin {
             .validate_task_role(command.task_id, &command.role)
             .await?;
         self.require_project_scope(&account, project_id).await?;
-        let template = platform_agents::template(&command.template_id).ok_or_else(|| {
-            ServiceError::Validation(format!("unknown agent template {}", command.template_id))
-        })?;
+        let template = platform_agents::template_for_role(&command.template_id, &command.role)
+            .ok_or_else(|| {
+                ServiceError::Validation(format!(
+                    "unknown agent template {} for {}",
+                    command.template_id, command.role
+                ))
+            })?;
         if template.role != command.role {
             return Err(ServiceError::Validation(format!(
                 "template {} fills {}, not {}",

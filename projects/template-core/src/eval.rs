@@ -235,7 +235,7 @@ fn compare(op: BinaryOp, left: &Value, right: &Value) -> Result<bool, TemplateEr
     })
 }
 
-fn values_equal(left: &Value, right: &Value) -> bool {
+pub(crate) fn values_equal(left: &Value, right: &Value) -> bool {
     if left.is_null() || right.is_null() {
         return left.is_null() && right.is_null();
     }
