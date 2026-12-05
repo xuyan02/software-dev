@@ -3503,15 +3503,12 @@ fn a_scanned_round_with_groups_waits_for_them() {
 
 #[test]
 fn a_scanned_round_whose_groups_already_finished_reaches_the_structure_survey() {
-    // `dispatch` used to leave for `waiting` on `scanned and count_children(...) > 0`, so a
-    // scanned round whose group children had already finished entered `waiting` with nothing
-    // left to report. `waiting` only wakes on `child.state_changed` and none of the exited
-    // groups will ever change state again, so its "all groups finished" exit was never
-    // evaluated and the round parked in a stage with no role and no operation - the same dead
-    // end this task removes from the other stages. This is the documented pin-migration path:
-    // the pinned `dispatch` never recorded `scanned`, its groups completed while it sat there,
-    // and the scanner then sends `groups_created`. Only a group still in flight is a reason to
-    // wait; a finished batch is decided on the spot.
+    // A group that already finished is no reason to wait. Base `dispatch` moved every round
+    // with a group child to `waiting` (`count_children('code_summary_group') > 0`, whatever the
+    // state of those children), and `waiting` is only re-evaluated on a later
+    // `child.state_changed`: a batch that had already completed never sends one, so the round
+    // parked in a stage with no role and no operation. Only a group still in flight is a reason
+    // to wait now, and the scan decides a finished batch on the spot.
     let workflow = builtin("design_consistency_maintenance");
     let scanner = Uuid::now_v7();
     let parent = with_vars(
@@ -3589,13 +3586,14 @@ fn a_scanned_round_whose_group_ended_badly_stops_in_its_failure_stage() {
 
 #[test]
 fn a_no_changes_round_whose_group_was_abandoned_stops_in_its_failure_stage() {
-    // The failure guard used to require `scanned`, and the `no_changes` exit sits behind it,
-    // so a round with a `completed` + `result = 'abandoned'` group ended as
-    // `result = 'no_changes'`: the project was told the design space already matches the code
-    // although that group's design never landed. This is exactly the pin-migration shape -
-    // the old `dispatch` parked with its group, the maintainer gave the group up, and the
-    // scanner then reports that the sources did not change. Both exits that report a finished
-    // round (`scanned` and `no_changes`) take the same guard now.
+    // Base `dispatch` had no failure guard: every round with a group child went to `waiting`,
+    // whatever the state of that group, and `no_changes` only applied to rounds without any
+    // group children. Now that `dispatch` decides a finished batch itself (only an in-flight
+    // group is handed to `waiting`), the bad-ending check `waiting` used to receive has to
+    // happen here, before both exits that report a finished round (`scanned` and `no_changes`).
+    // Without it a round whose group was abandoned would end as `result = 'no_changes'` - the
+    // project told the design space already matches the code although that group's design
+    // never landed.
     let workflow = builtin("design_consistency_maintenance");
     let scanner = Uuid::now_v7();
     let parent = with_vars(

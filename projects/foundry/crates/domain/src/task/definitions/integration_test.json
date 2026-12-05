@@ -8,7 +8,7 @@
     {"name": "finalizer", "kind": "agent", "assignment": "integration_test"}
   ],
   "vars": {
-    "failed_levels": {"type": "int", "display_name": "Failed levels (count)", "reset_on_retry": true}
+    "failed_levels": {"type": "int", "display_name": "Levels of this round that did not pass", "reset_on_retry": true}
   },
   "initial_stage": "test_l2",
   "stages": [
