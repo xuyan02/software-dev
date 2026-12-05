@@ -950,6 +950,7 @@ async fn architecture_design_dispatcher(
         context,
         task_id,
         request.stage.as_deref() == Some("waiting"),
+        DESIGN_BATCH_LIMIT,
         "architecture_design_pool_batch",
         "architecture_design",
         "架构设计",
@@ -969,6 +970,7 @@ async fn detailed_design_dispatcher(
         context,
         task_id,
         request.stage.as_deref() == Some("waiting"),
+        DESIGN_BATCH_LIMIT,
         "detailed_design_pool_batch",
         "detailed_design",
         "详细设计",
@@ -1853,6 +1855,7 @@ async fn interaction_design_dispatcher(
         context,
         task_id,
         request.stage.as_deref() == Some("waiting"),
+        DESIGN_BATCH_LIMIT,
         "interaction_pool_batch",
         "interaction_design",
         "交互设计",
@@ -1893,6 +1896,7 @@ async fn visual_design_dispatcher(
         context,
         task_id,
         request.stage.as_deref() == Some("waiting"),
+        DESIGN_BATCH_LIMIT,
         "visual_pool_batch",
         "visual_design",
         "视觉设计",
@@ -1933,6 +1937,7 @@ async fn requirements_dispatcher(
         context,
         task_id,
         request.stage.as_deref() == Some("waiting"),
+        DESIGN_BATCH_LIMIT,
         "requirements_pool_batch",
         "requirement_design",
         "需求设计",
@@ -1951,6 +1956,7 @@ async fn test_dispatcher(
         context,
         task_id,
         request.stage.as_deref() == Some("waiting"),
+        DESIGN_BATCH_LIMIT,
         "tests_pool_batch",
         "integration_test",
         "集成测试",
@@ -1958,17 +1964,25 @@ async fn test_dispatcher(
     .await
 }
 
+/// Dispatch one batch of pooled Issues to child tasks.
+///
+/// `limit` is the caller's batch size: the design pools name it `DESIGN_BATCH_LIMIT` and a
+/// development pool would name its own. It used to be a literal `5` inside this function,
+/// next to constants that said the same thing, so the two answers drifted for a caller that
+/// wanted a smaller batch.
+#[allow(clippy::too_many_arguments)]
 async fn batch_dispatcher(
     tools: &ToolRegistry,
     context: &ToolContext,
     task_id: Uuid,
     waiting: bool,
+    limit: usize,
     pool_tool: &str,
     child_workflow: &str,
     label: &str,
 ) -> Result<String, RunError> {
     let pooled = tool_json(tools, context, pool_tool, json!({})).await?;
-    let selected = select_pool_issues(&pooled, 5);
+    let selected = select_pool_issues(&pooled, limit);
     if selected.is_empty() {
         comment(
             tools,
@@ -3109,7 +3123,7 @@ mod tests {
             { "id": "6", "title": "six", "status": "pooled" },
             { "id": "7", "title": "seven", "status": "pooled" }
         ]);
-        let selected = select_pool_issues(&pooled, 5);
+        let selected = select_pool_issues(&pooled, DESIGN_BATCH_LIMIT);
         let ids = selected
             .iter()
             .filter_map(|issue| issue.get("id").and_then(Value::as_str))

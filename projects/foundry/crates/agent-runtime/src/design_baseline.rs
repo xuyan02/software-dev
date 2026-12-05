@@ -718,14 +718,11 @@ async fn restore_workspace(
         )
         .await?;
     } else {
+        // `arche status` is parsed by the one owner of that format: a second copy here read
+        // only the `branch: ` line, so a change to the report changed one reader and not the
+        // other.
         let status = arche(shell, arche_workspace, "status".to_owned()).await?;
-        let current = status
-            .stdout
-            .lines()
-            .find_map(|line| line.strip_prefix("branch: "))
-            .map(str::trim)
-            .unwrap_or_default()
-            .to_owned();
+        let current = crate::workspace::parse_status(&status.stdout).branch;
         if current != branch {
             let checkout = arche(
                 shell,
