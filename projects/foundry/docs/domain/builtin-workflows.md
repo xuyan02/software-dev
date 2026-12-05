@@ -93,12 +93,28 @@ RFC 0008 的完整生命周期还包括需求基线、变更请求、事故响�
 
 ## 技术设计一致性维护
 
-`software_development` 是推荐的项目根流程；`design_consistency_maintenance` 已停用（`DISABLED_WORKFLOWS`），不再接受从外部新建任务：`TriggerService::create` 对停用流程返回 422，控制台的触发器表单（`trigger_workflow_options`）也不再列出它，`TaskService::create_task`/`spawn_children` 同样拒绝；它只为历史任务保留 pinned 版本（工作流内部的 `create_child` 不受这份清单限制）。`dispatch` 阶段由 Scanner 智能体完成基础同步、变化扫描和分组。本流程不在 `dispatch` 里声明 `create_child`：分组是按扫描结果动态切分、定义期无法枚举的，而 `code_summary_group` 又已停用、外部 `spawn_children` 会拒绝，所以出口不能要求这类子任务存在。`dispatch` 的出口因此不依赖子任务：`groups_created` 之后有 `code_summary_group` 子任务就进 `waiting` 等它们结束，一个子任务都没有就直接进 `structure_survey`，`waiting → structure_survey → … → merge → cleanup` 主链因此可达；仍有在飞子任务时（例如重试重新进入 `dispatch`）同样直接进 `waiting`，不会重扫一遍。子任务串行执行，依次经过 summary、文风审查、内容审查、合入集成分支和删除组分支。
+`software_development` 是推荐的项目根流程；`design_consistency_maintenance` 已停用（`DISABLED_WORKFLOWS`），
+不再接受从外部新建任务：`TriggerService::create` 对停用流程返回 422，控制台的触发器表单
+（`trigger_workflow_options`）也不再列出它，`TaskService::create_task`/`spawn_children` 同样拒绝；它只为历史
+任务保留 pinned 版本（工作流内部的 `create_child` 不受这份清单限制）。
 
-所有组完成后，模块架构师依次执行 `structure_survey`（盘点系统和元素）和 `structure_synthesis`（逐系统划分模块、绑定唯一成员、写模块文档），然后由独立的结构审查和文风审查两个阶段把关。通过后创建集成分支到 DS 主分支的最终 MR，进行集成内容审查和人类审批；合入前清理设计评论，合入后删除集成分支。
+`dispatch` 阶段由 Scanner 智能体完成基础同步、变化扫描和分组，完成后发送 `dispatch:groups_created`（本轮
+没有 `code_summary_group` 子任务时也发送）。本流程不在 `dispatch` 里声明 `create_child`：分组是按扫描结果
+动态切分、定义期无法枚举的，而 `code_summary_group` 已停用、外部 `spawn_children` 会拒绝，所以新建任务走
+不到组分支。新建任务的实际路径因此是 `groups_created` →（`scanned` 为真、没有组子任务）`structure_survey`
+→ `structure_synthesis` → … → `merge` → `cleanup`。`waiting` 只服务于 pin 到旧版本、已经带着
+`code_summary_group` 子任务的历史任务，以及重试重新进入 `dispatch` 时仍有在飞组任务的情况：前者的
+`groups_created` 之后存在组子任务就进 `waiting` 等它们结束，后者只要有活跃组就直接进 `waiting`，不再重扫
+一遍。历史任务的组子任务串行执行，依次经过 summary、文风审查、内容审查、合入集成分支和删除组分支。
 
-组任务失败进入 `failed` 阶段（重试回到 `summary`），组分支删除失败进入 `cleanup_failed`（重试只回到
-`cleanup` 重删分支）；两者都可由项目维护者重试或放弃，重试复用同一 Task 和同一 MR。
+进入 `structure_survey` 后（历史任务是等所有组完成后），模块架构师先盘点系统和元素，再执行
+`structure_synthesis`（逐系统划分模块、绑定唯一成员、写模块文档），然后由独立的结构审查和文风审查两个
+阶段把关。通过后创建集成分支到 DS 主分支的最终 MR，进行集成内容审查和人类审批；合入前清理设计评论，
+合入后删除集成分支。
+
+以下组分支细节只适用于 pin 到旧版本、仍带 `code_summary_group` 子任务的历史任务。组任务失败进入 `failed`
+阶段（重试回到 `summary`），组分支删除失败进入 `cleanup_failed`（重试只回到 `cleanup` 重删分支）；两者
+都可由项目维护者重试或放弃，重试复用同一 Task 和同一 MR。
 
 `waiting` 阶段的判据读组任务**当前状态**，不用事件累加：`count_failed_children('code_summary_group') > 0`
 时本轮进入 `waiting_failed`（失败的组不是终态，串行排在它后面的组因为依赖未满足不会启动，所以没有可等

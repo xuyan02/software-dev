@@ -32,8 +32,8 @@
       "operations": [
         {
           "name": "groups_created",
-          "display_name": "完成扫描和分组",
-          "description": "基础同步、变化扫描和分组完成。阶段出口不再要求 code_summary_group 子任务必须存在：本操作之后有子任务就进 waiting 等它们结束，一个子任务都没有就直接进 structure_survey，主链因此可达。",
+          "display_name": "扫描完成",
+          "description": "基础同步、变化扫描和分组完成。本轮有 code_summary_group 子任务时进入 waiting 等它们结束，没有这类子任务时同样发送本操作，直接进入结构盘点。",
           "roles": [
             "scanner"
           ],

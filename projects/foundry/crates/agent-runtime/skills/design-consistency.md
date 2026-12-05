@@ -57,7 +57,7 @@ design-consistency/<根任务 id>
 ```
 
 7. 没有变化：发送 `dispatch:no_changes`。
-8. 有子任务：发送 `dispatch:groups_created`。
+8. 扫描和分组完成：发送 `dispatch:groups_created`（本轮没有分组子任务时也发送，阶段靠它进入结构盘点）。
 9. 失败：发送 `dispatch:failed`。
 
 #### 命令参考

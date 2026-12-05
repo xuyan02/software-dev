@@ -1857,12 +1857,14 @@ fn autonomous_treats_an_abandoned_child_as_a_failed_stage() {
 
 #[test]
 fn autonomous_child_success_advances_to_the_next_stage() {
-    // Every stage handler but `development` ended the success branch with an extra
-    // `if <failure results> {} else { outcome = 'failed' }`, so a child that completed with
-    // `completed`/`approved`/`released` was rewritten to `outcome = 'failed'` right after
+    // The stage handlers for everything but `development` ended the success branch with an
+    // extra `if <failure results> {} else { outcome = 'failed' }`, so a child that completed
+    // with `completed`/`approved`/`released` was rewritten to `outcome = 'failed'` right after
     // `outcome = 'approved'` and the lifecycle stopped in its first stage. The success branch
     // is the one that has to win, and only a result it does not recognise (an `abandoned`
-    // one, say) may fall through to `failed`.
+    // one, say) may fall through to `failed`. `development` already ended its chain with
+    // `else if … else { next = true }`; it is in the table so every stage that has a success
+    // successor is covered.
     for (stage, child_workflow) in [
         ("goal", "goal_clarification"),
         ("requirements_analysis", "requirements_analysis"),
@@ -1870,6 +1872,7 @@ fn autonomous_child_success_advances_to_the_next_stage() {
         ("architecture", "architecture_design"),
         ("detailed_design", "detailed_design"),
         ("test_planning", "test_planning"),
+        ("development", "iteration"),
         ("test_execution", "test_execution"),
         ("design_baseline", "design_baseline"),
     ] {
@@ -1911,23 +1914,8 @@ fn autonomous_release_success_advances_to_running() {
         "release",
         "released",
     );
-    assert_eq!(mutation.task.stage.as_deref(), Some("running"));
+    assert_eq!(mutation.task.stage.as_deref(), Some(next_stage("release")));
     assert_eq!(mutation.task.state, TaskState::InProgress);
-}
-
-/// The stage `autonomous_software_development` enters after `stage` succeeds.
-fn next_stage(stage: &str) -> &'static str {
-    match stage {
-        "goal" => "requirements_analysis",
-        "requirements_analysis" => "interaction_design",
-        "interaction_design" => "architecture",
-        "architecture" => "detailed_design",
-        "detailed_design" => "test_planning",
-        "test_planning" => "development",
-        "test_execution" => "design_baseline",
-        "design_baseline" => "release",
-        other => panic!("no success successor for stage {other}"),
-    }
 }
 
 #[test]
@@ -3312,6 +3300,25 @@ fn development_iteration_gives_up_after_three_blocked_rounds() {
     );
     let mutation = operation(&workflow, state, "blocked", verifier);
     assert_eq!(mutation.task.stage.as_deref(), Some("waiting"));
+}
+
+/// The stage `autonomous_software_development` enters when `stage`'s child succeeds:
+/// `test_planning` hands the lifecycle to `development`, `release` to `running`, and `running`
+/// is the last stage, so it has no successor.
+fn next_stage(stage: &str) -> &'static str {
+    match stage {
+        "goal" => "requirements_analysis",
+        "requirements_analysis" => "interaction_design",
+        "interaction_design" => "architecture",
+        "architecture" => "detailed_design",
+        "detailed_design" => "test_planning",
+        "test_planning" => "development",
+        "development" => "test_execution",
+        "test_execution" => "design_baseline",
+        "design_baseline" => "release",
+        "release" => "running",
+        other => panic!("`{other}` is not a stage with a success successor"),
+    }
 }
 
 /// `task` with its variables as a running task has them: the `created` event initializes the
