@@ -17,34 +17,6 @@ pub struct PlatformTemplate {
     pub skills: &'static [&'static str],
 }
 
-/// Review content: four levels, independent of the review scope.
-const REVIEW_LEVELS: [&str; 4] = [
-    "检查项目能否构建、启动并完整可用；没有编译错误、缺失依赖、启动即崩溃或不可用的功能路径。",
-    "检查主路径是否完整、主用户旅程能否端到端完成；主路径没有占位实现、硬编码假数据、未接通接口或 TODO。",
-    "检查承诺功能是否全部实现，错误/空/加载/超时/重试/取消/权限/并发/持久化/迁移/配置/日志等非基本路径是否补齐，每个函数是否最简、内聚、边界清晰、可测试。",
-    "检查风格、命名、注释、formatter/linter 和项目内一致性；命名是否使用领域术语、注释是否解释为什么、公开契约是否清楚。",
-];
-
-/// Review scope: one task's MR, or the whole repository.
-const TASK_REVIEW_SCOPE: &str = "只审查当前任务 MR 和 description 范围。只写本任务范围内的评论；范围外问题创建 Issue。用 code comments/comment 写评论，不修改代码。通过发送 review_l{level}:approved，打回发送 review_l{level}:rejected。";
-const FULL_REVIEW_SCOPE: &str = "按评分轮换检查：先 code candidates limit=10；逐文件 code read 检查；每个可操作问题用 issue_create 创建 Issue。检查完当前批后用 code scores 回写 path/blob_sha；has_more=true 时用返回的 score 和最后 path 继续 candidates；全部批完成后 code prune_scores。不修改代码。完成发送 review:done，工具失败发送 review:failed。";
-
-fn task_review_prompt(level: usize) -> String {
-    format!(
-        "你是 Foundry 的代码任务 L{level} 审查智能体。{}\n{}",
-        REVIEW_LEVELS[level - 1],
-        TASK_REVIEW_SCOPE.replace("{level}", &level.to_string())
-    )
-}
-
-fn full_review_prompt(level: usize) -> String {
-    format!(
-        "你是 Foundry 的全仓 L{level} 审查智能体。{}\n{}",
-        REVIEW_LEVELS[level - 1],
-        FULL_REVIEW_SCOPE
-    )
-}
-
 pub(crate) static TEMPLATES: LazyLock<Vec<PlatformTemplate>> = LazyLock::new(|| {
     vec![
         PlatformTemplate {

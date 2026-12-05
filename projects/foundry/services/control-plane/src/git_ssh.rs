@@ -148,15 +148,6 @@ impl GitSsh {
         repository_url(&self.base, project_id)
     }
 
-    pub async fn revoke_account(&self, account_id: Uuid) -> Result<(), String> {
-        sqlx::query("update agent_git_keys set revoked_at = now() where account_id = $1")
-            .bind(account_id)
-            .execute(&self.pool)
-            .await
-            .map_err(|error| format!("revoke agent Git key: {error}"))?;
-        Ok(())
-    }
-
     async fn load_key(&self, account_id: Uuid) -> Result<Option<(String, String)>, String> {
         let row = sqlx::query(
             "select public_key, private_key_ciphertext from agent_git_keys \

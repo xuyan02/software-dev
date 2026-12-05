@@ -19,6 +19,4 @@ mod tests;
 
 pub use provision::ensure_project_agents;
 pub use reconcile::role_needs_model;
-#[cfg(test)]
-pub use templates::template;
 pub use templates::{template_for_role, templates};
