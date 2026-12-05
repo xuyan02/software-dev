@@ -46,7 +46,31 @@ pub trait MergeRequestRepository: Send + Sync {
         id: Uuid,
     ) -> Result<Option<ArcheMergeRequestDAO>, RepoError>;
 
-    async fn list(&self, project_id: Uuid) -> Result<Vec<ArcheMergeRequestDAO>, RepoError>;
+    /// The newest `limit` requests of one project.
+    ///
+    /// The console page, the JSON listing and the create-time reuse scan all read this, and a
+    /// project's requests only accumulate, so the bound belongs to the query: reading every
+    /// row made each of those requests cost the project's whole history.
+    async fn list(
+        &self,
+        project_id: Uuid,
+        limit: usize,
+    ) -> Result<Vec<ArcheMergeRequestDAO>, RepoError>;
+
+    /// Requests for one pair of branches that have not been merged yet, newest first.
+    ///
+    /// `create` reuses a request that is still open for the same two branches instead of
+    /// opening a second one. It used to find that request by reading the project's whole
+    /// request list and asking `is_open` for each candidate, so every create cost the
+    /// project's history; the branch pair and "not merged" are conditions of the query.
+    /// `limit` bounds the candidates whose review task still has to be read.
+    async fn open_for_branches(
+        &self,
+        project_id: Uuid,
+        source_branch: &str,
+        target_branch: &str,
+        limit: usize,
+    ) -> Result<Vec<ArcheMergeRequestDAO>, RepoError>;
 
     async fn save_merge_commit(
         &self,

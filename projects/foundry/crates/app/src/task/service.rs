@@ -289,6 +289,34 @@ impl TaskService {
         Ok(tasks)
     }
 
+    /// Fetch the tasks named in `ids` and assemble each view, refusing tasks of another project.
+    ///
+    /// The merge-request list shows one row per request and each row carries its review task:
+    /// asking `get` per row made a page of N requests cost N `tasks.get` round trips plus N
+    /// actor queries. The rows and their actors are read in one query each; the view assembly
+    /// then reuses one [`ViewCache`], so a page costs one actor query instead of one per row.
+    pub async fn get_many(
+        &self,
+        project_id: Uuid,
+        ids: &[Uuid],
+        viewer: TaskViewer,
+    ) -> Result<Vec<Task>, ServiceError> {
+        let rows = self.repository.get_many(ids).await?;
+        let ids: Vec<Uuid> = rows.iter().map(|task| task.id).collect();
+        let mut cache = ViewCache::default();
+        if !ids.is_empty() {
+            cache.actors = self.repository.actors_many(&ids).await?;
+        }
+        let mut tasks = Vec::with_capacity(rows.len());
+        for row in rows {
+            if row.project_id != project_id {
+                continue;
+            }
+            tasks.push(self.view(row, viewer, true, &mut cache).await?);
+        }
+        Ok(tasks)
+    }
+
     /// Send an operation on behalf of one of the stage's roles.
     ///
     /// The reserved operations belong to their own endpoints, and each of those checks who
@@ -1055,6 +1083,14 @@ pub trait TaskUseCases: Send + Sync {
         viewer: TaskViewer,
     ) -> Result<Vec<Task>, ServiceError>;
 
+    /// Fetch the tasks named in `ids` in one read, in the order the repository answers.
+    async fn get_many(
+        &self,
+        project_id: Uuid,
+        ids: &[Uuid],
+        viewer: TaskViewer,
+    ) -> Result<Vec<Task>, ServiceError>;
+
     async fn send_operation(
         &self,
         project_id: Uuid,
@@ -1160,6 +1196,15 @@ impl TaskUseCases for TaskService {
         viewer: TaskViewer,
     ) -> Result<Vec<Task>, ServiceError> {
         self.list(project_id, filter, viewer).await
+    }
+
+    async fn get_many(
+        &self,
+        project_id: Uuid,
+        ids: &[Uuid],
+        viewer: TaskViewer,
+    ) -> Result<Vec<Task>, ServiceError> {
+        self.get_many(project_id, ids, viewer).await
     }
 
     async fn send_operation(

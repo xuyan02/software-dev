@@ -203,16 +203,48 @@ impl MergeRequestRepository for PostgresStore {
         Ok(row.map(row_to_merge_request))
     }
 
-    async fn list(&self, project_id: Uuid) -> Result<Vec<ArcheMergeRequestDAO>, RepoError> {
+    async fn list(
+        &self,
+        project_id: Uuid,
+        limit: usize,
+    ) -> Result<Vec<ArcheMergeRequestDAO>, RepoError> {
         let rows: Vec<MergeRequestRow> = sqlx::query_as(
             "select id, project_id, title, description, source_branch, target_branch, \
              source_commit, target_commit, task_id, merge_commit, \
               approved_content_digest, approved_source_commit, approved_by, approved_at, \
               created_by, created_at, updated_at \
              from arche_merge_requests where project_id = $1 \
-             order by created_at desc",
+             order by created_at desc, id desc limit $2",
         )
         .bind(project_id)
+        .bind(limit as i64)
+        .fetch_all(self.pool())
+        .await
+        .map_err(backend)?;
+        Ok(rows.into_iter().map(row_to_merge_request).collect())
+    }
+
+    async fn open_for_branches(
+        &self,
+        project_id: Uuid,
+        source_branch: &str,
+        target_branch: &str,
+        limit: usize,
+    ) -> Result<Vec<ArcheMergeRequestDAO>, RepoError> {
+        let rows: Vec<MergeRequestRow> = sqlx::query_as(
+            "select id, project_id, title, description, source_branch, target_branch, \
+             source_commit, target_commit, task_id, merge_commit, \
+              approved_content_digest, approved_source_commit, approved_by, approved_at, \
+              created_by, created_at, updated_at \
+             from arche_merge_requests \
+             where project_id = $1 and source_branch = $2 and target_branch = $3 \
+               and merge_commit is null \
+             order by created_at desc, id desc limit $4",
+        )
+        .bind(project_id)
+        .bind(source_branch)
+        .bind(target_branch)
+        .bind(limit as i64)
         .fetch_all(self.pool())
         .await
         .map_err(backend)?;

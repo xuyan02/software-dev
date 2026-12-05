@@ -18,6 +18,38 @@ use std::sync::Arc;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
+/// How many requests one page of the merge-request list may answer with.
+///
+/// The list is a console page and a JSON listing, not an export: requests are never deleted,
+/// so a project that has reviewed for a year has thousands of them and the page shows a fixed
+/// number. The bound is applied by the query (`MergeRequestRepository::list` takes it).
+pub const MERGE_REQUEST_LIST_LIMIT: usize = 100;
+
+/// How many still-open requests for one branch pair `create` inspects before opening a new one.
+///
+/// The query answers only the requests for these two branches that have not been merged, so
+/// this bounds "does one of them still have a live review task" - the one part of the reuse
+/// scan the database cannot answer on its own - instead of the project's whole history.
+const BRANCH_REUSE_CANDIDATES: usize = 3;
+
+/// One request plus the review task it hangs on and the status derived from both.
+///
+/// The status is read off the view that is returned, so the list, the single-item view and
+/// the create answer cannot disagree about how a state maps to "approved"/"merged".
+fn review_of(request: &ArcheMergeRequestDAO, task: foundry_domain::Task) -> MergeRequestReview {
+    let merge_request = ArcheMergeRequest::from(request.clone());
+    let status = merge_request.status_from(
+        task.state,
+        task.stage.as_ref().map(|stage| stage.as_str()),
+        task.result.as_ref().map(|result| result.as_str()),
+    );
+    MergeRequestReview {
+        merge_request,
+        task,
+        status,
+    }
+}
+
 pub struct MergeRequestService {
     repository: Arc<dyn MergeRequestRepository>,
     tasks: Arc<dyn TaskUseCases>,
@@ -274,12 +306,19 @@ impl MergeRequestService {
         // Reusing the request that is still open for the same two branches is what
         // `create_for_task` already does per task.
         let mut reusable = None;
-        for request in self.repository.list(project.id).await? {
-            if request.source_branch == source_branch
-                && request.target_branch == target_branch
-                && self
-                    .is_open(project, &request, TaskViewer::member(account_id))
-                    .await
+        for request in self
+            .repository
+            .open_for_branches(
+                project.id,
+                &source_branch,
+                &target_branch,
+                BRANCH_REUSE_CANDIDATES,
+            )
+            .await?
+        {
+            if self
+                .is_open(project, &request, TaskViewer::member(account_id))
+                .await
             {
                 reusable = Some(request);
                 break;
@@ -449,11 +488,28 @@ impl MergeRequestService {
         project: &Project,
         viewer: TaskViewer,
     ) -> Result<Vec<MergeRequestReview>, ServiceError> {
-        let mut requests = self.repository.list(project.id).await?;
-        requests.sort_by_key(|request| std::cmp::Reverse(request.created_at));
+        let requests = self
+            .repository
+            .list(project.id, MERGE_REQUEST_LIST_LIMIT)
+            .await?;
+        // One read for the page's review tasks instead of one `tasks.get` per request: the
+        // view only needs each task's state/stage/result, and asking per row made the cost of
+        // the page the number of requests the project ever opened.
+        let task_ids: Vec<Uuid> = requests.iter().map(|request| request.task_id).collect();
+        let tasks: std::collections::HashMap<Uuid, foundry_domain::Task> = self
+            .tasks
+            .get_many(project.id, &task_ids, viewer)
+            .await?
+            .into_iter()
+            .map(|task| (task.id, task))
+            .collect();
         let mut views = Vec::with_capacity(requests.len());
         for request in requests {
-            views.push(self.view(project, &request, viewer).await?);
+            let task = tasks
+                .get(&request.task_id)
+                .cloned()
+                .ok_or_else(|| ServiceError::not_found("task", request.task_id))?;
+            views.push(review_of(&request, task));
         }
         Ok(views)
     }
@@ -854,19 +910,7 @@ impl MergeRequestService {
         viewer: TaskViewer,
     ) -> Result<MergeRequestReview, ServiceError> {
         let task = self.tasks.get(project.id, request.task_id, viewer).await?;
-        // One conversion for both answers: the status is read off the view that is returned,
-        // instead of building the view twice.
-        let merge_request = ArcheMergeRequest::from(request.clone());
-        let status = merge_request.status_from(
-            task.state,
-            task.stage.as_ref().map(|stage| stage.as_str()),
-            task.result.as_ref().map(|result| result.as_str()),
-        );
-        Ok(MergeRequestReview {
-            merge_request,
-            task,
-            status,
-        })
+        Ok(review_of(request, task))
     }
 
     async fn reviewer_account(

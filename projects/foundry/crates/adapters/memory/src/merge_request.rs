@@ -159,7 +159,11 @@ impl MergeRequestRepository for InMemoryStore {
             .cloned())
     }
 
-    async fn list(&self, project_id: Uuid) -> Result<Vec<ArcheMergeRequestDAO>, RepoError> {
+    async fn list(
+        &self,
+        project_id: Uuid,
+        limit: usize,
+    ) -> Result<Vec<ArcheMergeRequestDAO>, RepoError> {
         let mut requests: Vec<ArcheMergeRequestDAO> = self
             .merge_requests
             .read()
@@ -169,6 +173,32 @@ impl MergeRequestRepository for InMemoryStore {
             .cloned()
             .collect();
         requests.sort_by_key(|request| std::cmp::Reverse(request.created_at));
+        requests.truncate(limit);
+        Ok(requests)
+    }
+
+    async fn open_for_branches(
+        &self,
+        project_id: Uuid,
+        source_branch: &str,
+        target_branch: &str,
+        limit: usize,
+    ) -> Result<Vec<ArcheMergeRequestDAO>, RepoError> {
+        let mut requests: Vec<ArcheMergeRequestDAO> = self
+            .merge_requests
+            .read()
+            .expect("lock poisoned")
+            .values()
+            .filter(|request| {
+                request.project_id == project_id
+                    && request.source_branch == source_branch
+                    && request.target_branch == target_branch
+                    && request.merge_commit.is_none()
+            })
+            .cloned()
+            .collect();
+        requests.sort_by_key(|request| std::cmp::Reverse(request.created_at));
+        requests.truncate(limit);
         Ok(requests)
     }
 
