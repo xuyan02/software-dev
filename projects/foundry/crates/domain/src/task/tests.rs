@@ -3398,6 +3398,10 @@ fn with_vars(workflow: &DefinitionWorkflow, mut task: TaskDAO) -> TaskDAO {
 }
 
 /// A `code_summary_group` child of `design_consistency_maintenance` in `state`.
+///
+/// Only a round pinned to an older definition has these children: the current `dispatch`
+/// declares no `create_child`, and `task_spawn_children` rejects `code_summary_group` because
+/// it is in `DISABLED_WORKFLOWS`. Every test that builds one pins its round to that shape.
 fn group(task_id: Uuid, state: TaskState, result: &str) -> ChildState {
     ChildState {
         task_id,
@@ -3408,7 +3412,10 @@ fn group(task_id: Uuid, state: TaskState, result: &str) -> ChildState {
 }
 
 #[test]
-fn a_round_that_already_spawned_its_groups_still_advances() {
+fn a_pinned_round_that_already_spawned_its_groups_still_advances() {
+    // A round pinned to an older definition, i.e. one that already carries the
+    // `code_summary_group` children that version spawned.
+    //
     // `dispatch:groups_created` is sent *after* the children were spawned, and the comment
     // before it can fail; the round then has its group children but never recorded a reason to
     // leave `dispatch`, so nothing but a second scan (which spawned a second batch of the same
@@ -3477,7 +3484,9 @@ fn a_scanned_round_without_groups_reaches_the_structure_survey() {
 }
 
 #[test]
-fn a_scanned_round_with_groups_waits_for_them() {
+fn a_scanned_pinned_round_with_groups_in_flight_waits_for_them() {
+    // Only a round pinned to an older definition still has group children in flight when the
+    // scan reports; a round created by this version never spawns one.
     let workflow = builtin("design_consistency_maintenance");
     let scanner = Uuid::now_v7();
     let parent = with_vars(
@@ -3502,7 +3511,9 @@ fn a_scanned_round_with_groups_waits_for_them() {
 }
 
 #[test]
-fn a_scanned_round_whose_groups_already_finished_reaches_the_structure_survey() {
+fn a_scanned_pinned_round_whose_groups_already_finished_reaches_the_structure_survey() {
+    // The round is pinned to an older definition; the current one never spawns group children.
+    //
     // A group that already finished is no reason to wait. Base `dispatch` moved every round
     // with a group child to `waiting` (`count_children('code_summary_group') > 0`, whatever the
     // state of those children), and `waiting` is only re-evaluated on a later
@@ -3536,7 +3547,9 @@ fn a_scanned_round_whose_groups_already_finished_reaches_the_structure_survey() 
 }
 
 #[test]
-fn a_scanned_round_whose_group_ended_badly_stops_in_its_failure_stage() {
+fn a_scanned_pinned_round_whose_group_ended_badly_stops_in_its_failure_stage() {
+    // The round is pinned to an older definition; the current one never spawns group children.
+    //
     // The same shape from the other side: with every group finished, `dispatch` used to send
     // the round to `waiting` as well, where the failure exit was never evaluated because no
     // further `child.state_changed` arrives. The scan is the last event of the stage, so it
@@ -3585,7 +3598,9 @@ fn a_scanned_round_whose_group_ended_badly_stops_in_its_failure_stage() {
 }
 
 #[test]
-fn a_no_changes_round_whose_group_was_abandoned_stops_in_its_failure_stage() {
+fn a_no_changes_pinned_round_whose_group_was_abandoned_stops_in_its_failure_stage() {
+    // The round is pinned to an older definition; the current one never spawns group children.
+    //
     // Base `dispatch` had no failure guard: every round with a group child went to `waiting`,
     // whatever the state of that group, and `no_changes` only applied to rounds without any
     // group children. Now that `dispatch` decides a finished batch itself (only an in-flight
@@ -3623,7 +3638,9 @@ fn a_no_changes_round_whose_group_was_abandoned_stops_in_its_failure_stage() {
 }
 
 #[test]
-fn a_no_changes_round_whose_group_failed_stops_in_its_failure_stage() {
+fn a_no_changes_pinned_round_whose_group_failed_stops_in_its_failure_stage() {
+    // The round is pinned to an older definition; the current one never spawns group children.
+    //
     // The same hole from the other side: a `failed` group is not an active child either, so
     // without the guard the round would take `no_changes and count_children(...) > 0 →
     // structure_survey` and go through the survey, the reviews and the merge; only the
@@ -3653,7 +3670,9 @@ fn a_no_changes_round_whose_group_failed_stops_in_its_failure_stage() {
 }
 
 #[test]
-fn a_no_changes_round_with_clean_groups_reaches_the_structure_survey() {
+fn a_no_changes_pinned_round_with_clean_groups_reaches_the_structure_survey() {
+    // The round is pinned to an older definition; the current one never spawns group children.
+    //
     // A round whose groups all merged is not a round with nothing to do: the groups merge into
     // the integration branch, and the integration branch only reaches the design-space branch
     // through `integration_review` -> `human_review` -> `merge`. Letting the scan end the round
