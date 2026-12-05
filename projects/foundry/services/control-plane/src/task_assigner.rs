@@ -71,9 +71,10 @@ async fn assign_ready_tasks(
                         .find(|definition| definition.enabled && definition.role == role_key)
                         .map(|definition| definition.id);
 
-                    // An idle project agent is reused. One that is already
-                    // running another active task cannot take a second one, so
-                    // a new agent is created from the template instead.
+                    // A project has one enabled agent per role, and that agent
+                    // can serve one active task at a time. If it is busy, this
+                    // task waits instead of failing the sweep; the next sweep
+                    // tries again once the active task finishes.
                     if let Some(agent_id) = existing {
                         match agents
                             .assign_task(
@@ -90,7 +91,11 @@ async fn assign_ready_tasks(
                             Err(error)
                                 if error
                                     .to_string()
-                                    .contains("already assigned to an active task") => {}
+                                    .contains("already assigned to an active task") =>
+                            {
+                                can_start = false;
+                                continue;
+                            }
                             Err(error) => return Err(error),
                         }
                     }
