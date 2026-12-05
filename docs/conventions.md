@@ -40,8 +40,13 @@ scripts/new-project.sh <name>
 ```
 
 脚本创建 `projects/<name>/crates/<name>/`，把该路径插入根 `Cargo.toml` 的 `members`、把新包名写进
-`deny-layers.toml` 每一层的依赖方向列表、在 `docs/projects.md`（唯一的工程登记处）追加一行。任何一步
-失败都会把目录与这三个文件恢复到运行前，因此失败后可以直接重试。
+`deny-layers.toml` 每一层的依赖方向列表、在 `docs/projects.md`（唯一的工程登记处）追加一行，最后刷新根
+`Cargo.lock`（锁记录的是 workspace 成员本身，新增成员必然让它过期）。任何一步失败都会把目录与这些文件
+（含 `Cargo.lock`）恢复到运行前，因此失败后可以直接重试。
+
+锁必须由这一步刷新之后才跑门禁：门禁是 `--locked` 的（见下），成员变了而锁没更新会被它拒绝，而不是被
+cargo 悄悄改写。所以生成完成后直接 `scripts/check-all.sh` 就是对的；手工加成员时同样先把 `Cargo.lock`
+一起改好再跑门禁。
 
 `<name>` 是 kebab-case，而且必须是 cargo 能当包名、换算出的 crate 名能过 lint 门禁的名称：不能有首尾或
 连续连字符（`demo--app` 的 crate 名 `demo__app` 不是 snake case，`clippy -D warnings` 直接失败），不能以
@@ -64,15 +69,19 @@ scripts/new-project.sh <name>
 
 ```bash
 cargo fmt --all -- --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked
 ```
+
+（`clippy`/`test` 带 `--locked`：依赖或成员变了而 `Cargo.lock` 没更新时门禁失败，不会用「CI 顺手改写
+锁」的方式让这次变绿；`cargo fmt` 不解析依赖，没有这个参数。）
 
 或 `./scripts/check-all.sh`：门禁只有这一份定义。它依次执行上面三条、
 `scripts/check-deny-coverage-selftest.sh`（`check-deny-coverage.sh` 读取的 manifest 依赖写法回归）、
-`scripts/check-deny-coverage.sh`（每一层是否为每个 member 作出取舍）、`cargo deny check`
-（license/advisory/依赖方向策略，见 `deny.toml`）与 `scripts/check-migrations.sh`（已应用的迁移不可变，
-见下），再对独立 workspace（见 `docs/projects.md`）各跑一遍 fmt/clippy/test **与
+`scripts/check-deny-coverage.sh`（每一层是否点名了它看不到的每个 member，声明见 `deny-layers.toml`）、
+`cargo deny check`（`licenses` / `advisories` / `multiple-versions` 策略，见 `deny.toml`）与
+`scripts/check-migrations.sh`（已应用的迁移不可变，见下），再对独立 workspace（见
+`docs/projects.md`）各跑一遍 fmt/clippy/test **与
 `cargo deny check`**——它们的依赖树不在根 `Cargo.lock` 里，根目录那次 deny 看不到它们；独立
 workspace 的清单也只在这个脚本里。CI 的 `check` 作业就是 `scripts/check-all.sh`（不再有单独列一遍
 命令的 `standalone` 作业），因此「加一条门禁」或「提升一个 workspace」只改脚本一处。另一处例外是
@@ -90,3 +99,8 @@ workflow-editor SPA：它是 npm 包、需要 node 而不是 Rust 工具链，�
 这条规则由 `scripts/check-migrations.sh` 执行：`projects/foundry/migrations.checksums.txt` 记录每个
 迁移文件的 sha256，内容与记录不符即失败。新增迁移后用 `scripts/check-migrations.sh --add` 记录它
 ——该模式只追加未记录的文件，绝不重写已有的记录，所以改过的旧迁移不会因为重跑脚本而「合法化」。
+
+只有一种情况可以手工重录一条已有记录：能证明没有任何数据库持有该记录对应的版本（例如那段 SQL 在创建
+对象时就必然失败，记录的版本从未在任何库上应用过）。即便如此也要在该记录旁写明证据——旧内容为何无法
+应用、修复它的提交号；`migrations.checksums.txt` 里 0083 就是按这条规则重录的（触发器的 `WHEN` 里用了
+`tg_op`，Postgres 建触发器即拒绝）。没有这条证据，改过的旧迁移仍然失败，修复只能写进新迁移。

@@ -62,31 +62,36 @@ if [[ -e "$ROOT/$PROJECT_DIR" ]]; then
 fi
 
 CARGO_TOML="$ROOT/Cargo.toml"
+CARGO_LOCK="$ROOT/Cargo.lock"
 DENY_LAYERS="$ROOT/deny-layers.toml"
 REGISTRY="$ROOT/docs/projects.md"
 MEMBER_MARKER="# new projects: insert member below this line"
 
 # Every step below either completes or leaves the repository exactly as it was: the
-# directory and both edited files are restored on any failure. `set -e` alone used to be
-# enough to stop, but not to undo: a `sed` that failed on a read-only or concurrently
-# replaced `Cargo.toml` left `projects/<name>` on disk with no member line, and the next run
-# refused to start ("already exists") while the gate failed on a member that was not there.
+# directory and every edited file (including `Cargo.lock`, refreshed at the end) are restored
+# on any failure. `set -e` alone used to be enough to stop, but not to undo: a `sed` that
+# failed on a read-only or concurrently replaced `Cargo.toml` left `projects/<name>` on disk
+# with no member line, and the next run refused to start ("already exists") while the gate
+# failed on a member that was not there.
 CARGO_BACKUP="$(mktemp)"
+CARGO_LOCK_BACKUP="$(mktemp)"
 DENY_LAYERS_BACKUP="$(mktemp)"
 REGISTRY_BACKUP="$(mktemp)"
 # `mktemp` creates the backups empty, so a rollback that copies them before the real content
-# was written would replace the three files with nothing. Each flag records that the backup
+# was written would replace the edited files with nothing. Each flag records that the backup
 # of that one file has been written; the rollback restores only those, and leaves the others
 # exactly as they are.
 CARGO_BACKED_UP=0
+CARGO_LOCK_BACKED_UP=0
 DENY_LAYERS_BACKED_UP=0
 REGISTRY_BACKED_UP=0
 cleanup() {
-  rm -f "$CARGO_BACKUP" "$DENY_LAYERS_BACKUP" "$REGISTRY_BACKUP"
+  rm -f "$CARGO_BACKUP" "$CARGO_LOCK_BACKUP" "$DENY_LAYERS_BACKUP" "$REGISTRY_BACKUP"
 }
 rollback() {
   [[ -d "$ROOT/$PROJECT_DIR" ]] && rm -rf "$ROOT/$PROJECT_DIR"
   if [[ "$CARGO_BACKED_UP" == 1 ]]; then cp "$CARGO_BACKUP" "$CARGO_TOML"; fi
+  if [[ "$CARGO_LOCK_BACKED_UP" == 1 ]]; then cp "$CARGO_LOCK_BACKUP" "$CARGO_LOCK"; fi
   if [[ "$DENY_LAYERS_BACKED_UP" == 1 ]]; then cp "$DENY_LAYERS_BACKUP" "$DENY_LAYERS"; fi
   if [[ "$REGISTRY_BACKED_UP" == 1 ]]; then cp "$REGISTRY_BACKUP" "$REGISTRY"; fi
   cleanup
@@ -100,6 +105,10 @@ fail() {
 
 cp "$CARGO_TOML" "$CARGO_BACKUP" || fail "cannot back up $CARGO_TOML"
 CARGO_BACKED_UP=1
+if [[ -f "$CARGO_LOCK" ]]; then
+  cp "$CARGO_LOCK" "$CARGO_LOCK_BACKUP" || fail "cannot back up $CARGO_LOCK"
+  CARGO_LOCK_BACKED_UP=1
+fi
 cp "$DENY_LAYERS" "$DENY_LAYERS_BACKUP" || fail "cannot back up $DENY_LAYERS"
 DENY_LAYERS_BACKED_UP=1
 cp "$REGISTRY" "$REGISTRY_BACKUP" || fail "cannot back up $REGISTRY"
@@ -207,10 +216,21 @@ awk -v header="$REGISTRY_HEADER" -v row="$REGISTRY_ROW" '
   }
 ' "$REGISTRY" || fail "failed to register $NAME in docs/projects.md (the row is not in the project table)"
 
+# `Cargo.lock` records every workspace member, so the new member invalidates it, and
+# `scripts/check-all.sh` runs `cargo clippy/test --locked`: a stale lock turns the very next
+# command this script prints into "the lock file ... needs to be updated but --locked was
+# passed", which says nothing about "this is the expected next step of a new project".
+# Refreshing it here makes "generate a project, then run the gate" work; the lock is in the
+# rollback set above, so a failure in this step restores it rather than leaving a half-written
+# one behind.
+cargo metadata --format-version 1 --quiet --manifest-path "$CARGO_TOML" > /dev/null ||
+  fail "failed to refresh Cargo.lock after adding $CRATE_DIR to the workspace"
+
 trap cleanup EXIT
 
 echo "created $DEST"
 echo "registered    $REGISTRY"
 echo "added member  $CRATE_DIR (root Cargo.toml)"
+echo "refreshed     Cargo.lock (new workspace member)"
 echo "added to      every deny-layers.toml layer list"
 echo "next: run scripts/check-all.sh"
