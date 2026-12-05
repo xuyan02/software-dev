@@ -143,8 +143,9 @@ if [ "$mode" = add ]; then
     # Sorted by file name, so adding one migration is one line in the diff. A comment block
     # in front of a record is the evidence the rule above asks for, so it is part of that
     # record: the block is sorted together with the record it precedes instead of each
-    # comment line being sorted on its own (a `#` sorts before every file name, and a
-    # comment's second word sorts after them, which used to break the block apart).
+    # comment line being sorted on its own (`sort -k2` takes a line's second field as its
+    # key, so each comment line then sorts by its second word, and the lines of one block
+    # land between the records, or after all of them, and the block comes apart).
     # The block's newlines become \001 while it is sorted, so the whole block is one sort
     # line with the record it belongs to; they are turned back into newlines afterwards.
     # A block thus belongs to the record that follows it, and the two must be adjacent: blank
