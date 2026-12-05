@@ -181,7 +181,7 @@ arche push
 
 ### integration_content_review（content_reviewer）
 
-检查整个集成分支相对主分支的完整差异，包括基础同步、所有组的设计对象、关系、设计字段、引用、删除和重命名。不要只看文字。发现问题写 comment 并发送 `integration_content_review:rejected`。
+检查整个集成分支相对主分支的完整差异，包括基础同步、结构盘点和模块合成写入的系统、模块、层及其设计字段、关系、引用、删除和重命名（pin 到旧版本、仍带 `code_summary_group` 子任务的历史任务还包括各组写入的组对象）。不要只看文字。发现问题写 comment 并发送 `integration_content_review:rejected`。
 
 ### integration_fix（integrator）
 
@@ -230,11 +230,11 @@ arche push
 2. 成功发送 `cleanup:cleaned`。
 3. 失败发送 `cleanup:failed`。
 
-### 冲突解决（conflict_resolver）
-
-组冲突：删除旧组分支，重新从最新集成分支生成；返回 summary，复用同一个 MR。
+### integration_conflict_resolution（conflict_resolver）
 
 集成冲突：尽可能把集成分支重新落到最新主分支。解决后必须重新走集成内容审查和人类审批；无法解决发送 `failed`。
+
+组冲突不属于根任务：根任务的冲突解决阶段只处理最终 MR 的集成冲突。组冲突只出现在 pin 到旧版本、仍带 `code_summary_group` 子任务的历史任务里，由组任务自己的 `conflict_resolution` 阶段处理——检出最新集成分支、删除旧组分支、发 `conflict_resolution:resolved` 回 summary 并复用同一个组 MR（见 §3）。
 
 ## 3. 组任务阶段（只适用于历史任务）
 
