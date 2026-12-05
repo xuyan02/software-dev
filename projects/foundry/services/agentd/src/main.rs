@@ -1656,10 +1656,10 @@ mod tests {
                         .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
                     && (TOOL_NAME_PREFIXES
                         .iter()
-                        .any(|prefix| name.starts_with(prefix))
+                        .any(|prefix| name.starts_with(*prefix))
                         || TOOL_NAME_SUFFIXES
                             .iter()
-                            .any(|suffix| name.ends_with(suffix))
+                            .any(|suffix| name.ends_with(*suffix))
                         || TOOL_NAMES.contains(&name));
                 if shaped && !NOT_TOOLS.contains(&name) {
                     names.insert(name.to_string());
