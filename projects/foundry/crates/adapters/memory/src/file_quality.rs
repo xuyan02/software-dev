@@ -163,7 +163,10 @@ mod tests {
     #[tokio::test]
     async fn an_award_with_no_blobs_is_a_no_op() {
         let store = InMemoryStore::new();
-        for project_id in [Uuid::now_v7(), uuid_for_a_stored_project(&store).await] {
+        let missing = Uuid::now_v7();
+        let stored = project();
+        ProjectRepository::insert(&store, &stored).await.unwrap();
+        for project_id in [missing, stored.id] {
             for level in [0u8, 1, 5] {
                 store
                     .award_file_quality_scores(project_id, level, &[])
@@ -172,13 +175,6 @@ mod tests {
             }
         }
         assert!(store.file_quality_scores.read().unwrap().is_empty());
-    }
-
-    async fn uuid_for_a_stored_project(store: &InMemoryStore) -> Uuid {
-        let project = project();
-        let id = project.id;
-        ProjectRepository::insert(store, &project).await.unwrap();
-        id
     }
 
     /// `project_id` is a foreign key in Postgres, so a score cannot outlive its project.

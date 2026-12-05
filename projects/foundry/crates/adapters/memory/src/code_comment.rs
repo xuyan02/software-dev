@@ -1,10 +1,13 @@
 //! In-memory code review comments.
 //!
-//! Lock order: `projects` -> `tasks` -> `code_comments` -> `code_comment_replies` (and the
-//! `accounts` row an author is read from last), the order `ProjectRepository::delete` clears
-//! these rows in. A write re-checks the rows it points at under that same critical section, the
-//! way Postgres' foreign keys would, and refuses an id that is already stored - `code_comments`
-//! and `code_comment_replies` both have the id as their primary key.
+//! Lock order: `projects` -> `tasks` -> `code_comments` -> `code_comment_replies`, the order
+//! `ProjectRepository::delete` clears these rows in. The author account is only ever read
+//! (`account_by_id`), never written here: a write resolves it after taking its own lock, and
+//! `thread_view` resolves it before reading `code_comment_replies` (and again while that read
+//! guard is held), so it is not a link in that chain. A write re-checks the rows it points at
+//! under that same critical section, the way Postgres' foreign keys would, and refuses an id
+//! that is already stored - `code_comments` and `code_comment_replies` both have the id as
+//! their primary key.
 
 use crate::InMemoryStore;
 use async_trait::async_trait;
