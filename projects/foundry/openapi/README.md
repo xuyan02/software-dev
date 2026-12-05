@@ -2,7 +2,8 @@
 
 `openapi.yaml` will be generated from the Axum router and checked in CI, so the
 spec cannot drift from the implementation. Until then the authoritative
-contract is `docs/api/README.md` plus the handler tests in
+contract is `docs/api/` (`README.md` for the cross-surface conventions, `rest.md`
+for REST v1, `mcp.md` for MCP, `console.md` for the rendered console) plus the handler tests in
 `crates/api-http/src/routes.rs`.
 
 Planned workflow:
