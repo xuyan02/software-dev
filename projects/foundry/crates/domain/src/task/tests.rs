@@ -1594,9 +1594,9 @@ fn an_abandoned_audit_is_not_reported_as_a_passed_check() {
 
 #[test]
 fn integration_test_retry_clears_the_failed_levels() {
-    // `failed_levels` says which levels of *this* round did not pass, but nothing zeroed it on
-    // `retry`: after one failed level every later round hit `done and failed_levels > 0` and
-    // the task ended `failed` again even when the four tests all passed, so `retry` never
+    // `failed_levels` counts how many levels of *this* round did not pass, but nothing zeroed
+    // it on `retry`: after one failed level every later round hit `done and failed_levels > 0`
+    // and the task ended `failed` again even when the four tests all passed, so `retry` never
     // bought a second evaluation. It is declared `reset_on_retry`, like the iterations'
     // `blocked_rounds`.
     let workflow = builtin("integration_test");
@@ -1863,8 +1863,10 @@ fn autonomous_child_success_advances_to_the_next_stage() {
     // `outcome = 'approved'` and the lifecycle stopped in its first stage. The success branch
     // is the one that has to win, and only a result it does not recognise (an `abandoned`
     // one, say) may fall through to `failed`. `development` already ended its chain with
-    // `else if … else { next = true }`; it is in the table so every stage that has a success
-    // successor is covered.
+    // `else if … else { next = true }`. The table holds the stages whose child succeeds with
+    // `completed`/`approved`; `release` is not in it because its child (`release`) succeeds with
+    // `released` and has its own test below, and `running` is the last stage, so it has no
+    // successor (`next_stage` would panic on it).
     for (stage, child_workflow) in [
         ("goal", "goal_clarification"),
         ("requirements_analysis", "requirements_analysis"),

@@ -111,13 +111,14 @@ RFC 0008 的完整生命周期还包括需求基线、变更请求、事故响�
 `scanned` 变量和上面这条不依赖子任务的出口是本版本新发布的语义，只对拿到本版本的任务生效：pin 到更早版本
 的任务继续跑旧 AST，旧版 `groups_created` 的 action 为空、出口只有 `count_children('code_summary_group') > 0`，
 所以没有组子任务时发送它不产生任何转移——任务停在 `dispatch`，既不会进 `dispatch_failed`，也没有事件再唤醒
-Scanner。阶段的操作列表和任务字段在旧版本上与本版本完全相同，Scanner 在发送前分辨不出自己 pin 的是哪一版；
-技能文本又随二进制提供、不随工作流版本化（`crates/agent-runtime/src/skills.rs`），所以
-`skills/design-consistency.md` 要求 Scanner 在 `dispatch:groups_created` 之后用 `task_get` 确认 `stage` 已离开
-`dispatch`，仍停在 `dispatch` 且没有组子任务时不要重扫，也不要再发 `groups_created` 或 `no_changes`（旧版会把
-后者当成“设计空间已经和代码一致”收尾），只在任务评论里报告并结束本轮。这类在途任务必须显式处理：把它们
-的 pin 迁移到本版本，或 abandon 之后按新版本重建（见本文件「修改内置流程」）；在迁移之前不要按新步骤再跑
-一轮。
+Scanner。pin 的版本号由 `task_get` 的 `workflow_version` 直接给出；但技能文本随二进制提供、不随工作流版本化
+（`crates/agent-runtime/src/skills.rs`），里面没有「哪个版本号开始声明 `scanned`」的映射，所以 Scanner 无法只凭
+版本号判断该走哪条路，`skills/design-consistency.md` 要求它在发送 `dispatch:groups_created` 之后用 `task_get`
+确认 `stage` 已离开 `dispatch`：仍停在 `dispatch`、又没有 `code_summary_group` 子任务（`task_children`）时，它
+pin 的是没有本出口的旧版本，此时不要重扫，也不要再发 `groups_created` 或 `no_changes`（旧版会把后者当成
+“设计空间已经和代码一致”收尾），只在任务评论里写明 `workflow_version` 并结束本轮。这类在途任务必须显式
+处理：把它们的 pin 迁移到本版本，或 abandon 之后按新版本重建（见本文件「修改内置流程」）；在迁移之前不要
+按新步骤再跑一轮。
 
 进入 `structure_survey` 后（历史任务是等所有组完成后），模块架构师先盘点系统和元素，再执行
 `structure_synthesis`（逐系统划分模块、绑定唯一成员、写模块文档），然后由独立的结构审查和文风审查两个

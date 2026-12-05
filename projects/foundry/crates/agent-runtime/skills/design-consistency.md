@@ -34,7 +34,7 @@ design-consistency/<根任务 id>
 5. 在集成分支上执行基础同步：更新 File/Directory 和 `source_commit`，提交并推送集成分支，不写设计文字。
 6. 没有变化：发送 `dispatch:no_changes`。
 7. 扫描和基础同步完成：发送 `dispatch:groups_created`，随后用 `task_get` 确认任务的 `stage` 已不是 `dispatch`。
-   这是本版本 `dispatch` 推进到结构盘点的唯一路径，也是判断任务是否 pin 到旧版本的唯一手段（见下）。
+   这是本版本 `dispatch` 推进到结构盘点的路径；`task_get` 的 `workflow_version` 同时给出本任务 pin 的版本号。
 8. 失败：发送 `dispatch:failed`。
 
 本阶段不分组，也不创建 `code_summary_group` 子任务：`design_consistency_maintenance` 已停用，
@@ -43,14 +43,14 @@ design-consistency/<根任务 id>
 `structure_survey` 的全量盘点和 `structure_synthesis` 的设计更新吸收，不需要先切成文件组。
 
 上面的步骤只属于本版本的 `dispatch`：它声明 `scanned` 变量，并有 `scanned → structure_survey` 这条不依赖
-子任务的出口。pin 到更早版本的任务继续跑旧 AST（发布式版本，见 `docs/domain/builtin-workflows.md` 的
+子任务的出口。pin 到更早版本的任务继续跑已 pin 的旧 AST（见 `docs/domain/builtin-workflows.md` 的
 「修改内置流程」）：旧版 `groups_created` 的 action 为空，出口只有 `count_children('code_summary_group') > 0`，
-所以没有组子任务时发送它不产生任何转移，任务停在 `dispatch`，也不会进 `dispatch_failed`；而阶段的操作
-列表和任务字段在旧版本上与本版本完全一样，发出去之前无法分辨自己 pin 的是哪一版。因此第 7 步的 `task_get` 是
-判定手段：任务仍在 `dispatch`、又没有 `code_summary_group` 子任务（`task_children`）时，就是这种旧版本任务。
-此时不要重扫、不要再发一次 `groups_created`、也不要发 `no_changes`（旧版会把它当成“设计空间已经和代码一致”
-收尾，而设计对象从未处理），在任务评论里写明它 pin 的旧版本没有本出口，需要把 pin 迁移到当前版本、或由
-维护者 abandon 之后按新版本重建，然后结束本轮。
+所以没有组子任务时发送它不产生任何转移，任务停在 `dispatch`，也不会进 `dispatch_failed`。本技能文本不随工作流
+版本化，里面没有「哪个版本号开始声明 `scanned`」的映射，所以用发送后的 `stage` 判断：任务仍在 `dispatch`、
+又没有 `code_summary_group` 子任务（`task_children`）时，它 pin 的版本没有本出口。此时不要重扫、不要再发一次
+`groups_created`、也不要发 `no_changes`（旧版会把它当成“设计空间已经和代码一致”收尾，而设计对象从未处理），
+在任务评论里写明它 pin 的 `workflow_version` 没有本出口，需要把 pin 迁移到当前版本、或由维护者 abandon 之后
+按新版本重建，然后结束本轮。
 
 #### 命令参考
 
