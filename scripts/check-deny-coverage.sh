@@ -198,17 +198,18 @@ dep_reader_awk="$(cat <<'AWK'
       seg[n] = unquote(cur)
       return n
     }
-    # A table-form dependency name is held in `pending` instead of printed as soon as the
-    # header is read: the header comes before the lines of the table itself, so a
-    # `package = "..."` line inside that table would arrive after the name was printed.
-    # Deferring the print to the end of the table (the next header, or END) is what lets that
-    # line replace the local alias with the real package; see the `pending != ""` rule below.
+    # A table-form dependency name is held in `pending` - and the `pending_inherit` flag with
+    # it - instead of printed as soon as the header is read: the header comes before the lines
+    # of the table itself, so a `package = "..."` line inside that table would arrive after the
+    # name was printed. Deferring the print to the end of the table (the next header, or END)
+    # is what lets that line replace the local alias with the real package; see the
+    # `pending != ""` rule below.
     function flush_pending() {
       if (pending == "") return
       if (mode == "renames") {
         # Only a rename is printed in this mode: the alias is the name the member writes, the
         # package is the edge it declares through `workspace = true`.
-        if (pending_workspace && pending != pending_alias) print pending_alias "\t" pending
+        if (pending_in_workspace && pending != pending_alias) print pending_alias "\t" pending
       } else {
         print_name(pending, pending_inherit)
       }
@@ -254,16 +255,16 @@ dep_reader_awk="$(cat <<'AWK'
       return open
     }
     # A dependency whose inline table is still open (`alias = {`, the `}` on a later line) is
-    # held in `row_key`/`row_pkg`/`row_ws` instead of printed at its first line: the continuation
-    # lines belong to it, and a `package = "..."` or a `workspace = true` among them still says
-    # where the edge goes. Read as rows of their own they would invent dependencies called
-    # `package`, `path`, `version`, ...
+    # held in `row_key`/`row_pkg`/`row_inherit` instead of printed at its first line: the
+    # continuation lines belong to it, and a `package = "..."` or a `workspace = true` among
+    # them still says where the edge goes. Read as rows of their own they would invent
+    # dependencies called `package`, `path`, `version`, ...
     function flush_row() {
-      if (row_key != "") emit_row(row_key, (row_pkg != "" ? row_pkg : row_key), row_ws)
+      if (row_key != "") emit_row(row_key, (row_pkg != "" ? row_pkg : row_key), row_inherit)
       row_key = ""
       row_pkg = ""
       row_open = 0
-      row_ws = 0
+      row_inherit = 0
     }
     # The dependency name a `key = ...` / `key.workspace = ...` line declares, or "". The text
     # after the key is left in `key_rest` for `inherits_workspace`.
@@ -327,7 +328,8 @@ dep_reader_awk="$(cat <<'AWK'
     }
     /^[[:space:]]*\[/ {
       # Both deferrals are resolved before the table they belong to is left: `flush_row` still
-      # needs `in_workspace` of that table, `flush_pending` the mode.
+      # needs `in_workspace` of that table, and the `pending` assigned below would overwrite the
+      # one the previous header deferred.
       flush_row()
       flush_pending()
       in_deps = 0
@@ -348,7 +350,7 @@ dep_reader_awk="$(cat <<'AWK'
           # may still rename this alias, so the name is only flushed at the end of the table.
           pending = seg[i + 1]
           pending_alias = pending
-          pending_workspace = in_workspace
+          pending_in_workspace = in_workspace
           pending_inherit = 0
         }
         break
@@ -364,7 +366,8 @@ dep_reader_awk="$(cat <<'AWK'
           pkg = package_name(line)
           if (pkg != "") row_pkg = pkg
         }
-        if (!row_ws && line ~ /^[[:space:]]*workspace[[:space:]]*=[[:space:]]*true/) row_ws = 1
+        if (!row_inherit && line ~ /^[[:space:]]*workspace[[:space:]]*=[[:space:]]*true/)
+          row_inherit = 1
         row_open += bracket_delta(line)
         if (row_open <= 0) flush_row()
         next
@@ -375,13 +378,13 @@ dep_reader_awk="$(cat <<'AWK'
       pkg = (key == "package" ? "" : package_name(line))
       row_key = key
       row_pkg = pkg
-      row_ws = inherits_workspace(key_rest)
+      row_inherit = inherits_workspace(key_rest)
       row_open = bracket_delta(line)
       if (row_open > 0) next
-      emit_row(key, (pkg != "" ? pkg : key), row_ws)
+      emit_row(key, (pkg != "" ? pkg : key), row_inherit)
       row_key = ""
       row_pkg = ""
-      row_ws = 0
+      row_inherit = 0
       next
     }
     pending != "" && /^[[:space:]]*package[[:space:]]*=/ {
