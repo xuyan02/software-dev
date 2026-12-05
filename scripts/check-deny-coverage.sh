@@ -203,11 +203,17 @@ internal_deps() {
       if (s !~ /^[[:space:]]*(\.|=)/) return ""
       return key
     }
-    # The value of a `package = "..."` rename on the line, or "".
-    function package_name(line,   pat, rest, quote, i, c, out) {
-      pat = "package[[:space:]]*=[[:space:]]*[\"" sq "]"
-      if (!match(line, pat)) return ""
-      rest = substr(line, RSTART + RLENGTH - 1)
+    # The value of a `package = "..."` rename on the line, or "". Only a `package` that
+    # stands as a key renames a dependency: a dependency whose own name ends in `package`
+    # (`my-package = "1"`, a version string rather than an internal one) is not a rename,
+    # and reading it as one would drop the edge that line declares.
+    function package_name(line,   pat, s, rest, quote, i, c, out) {
+      # The leading space stands for the start of the line, so every key is then preceded by
+      # whitespace, `{` or `,` and a `package` inside a longer name no longer matches.
+      s = " " line
+      pat = "[{,[:space:]]package[[:space:]]*=[[:space:]]*[\"" sq "]"
+      if (!match(s, pat)) return ""
+      rest = substr(s, RSTART + RLENGTH - 1)
       quote = substr(rest, 1, 1)
       out = ""
       for (i = 2; i <= length(rest); i++) {

@@ -10,6 +10,11 @@
 # here against a fixture workspace: a shape the parser loses makes a case below stop failing
 # (a denied edge is then taken as legal) or makes the covered case fail.
 #
+# Both halves of the rule are pinned here: an edge the parser reads must be compared against the
+# layer lists (`layer ... denies ...`), and a layer that names no member it cannot reach must be
+# reported (`layer ... has no entry for workspace member ...`) - the second half is what makes a
+# member's absence from a list a decision rather than a hole.
+#
 # The fixture is a temporary directory with hand-written manifests: no dependency is resolved,
 # no lock file is read, and no tool beyond `bash` and the usual coreutils (`mktemp`, `cp`,
 # `mkdir`, `cat`, `rm`) runs. It is removed on exit.
@@ -22,13 +27,16 @@ tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 
 # The fixture is a chain, one manifest shape per link: `ws` -> `ren` -> `tab` -> `plain` ->
-# `target` -> `table` -> `builddep` -> `build`. A link the parser loses breaks the chain (the
-# members after it stop being reachable), so the covered case and that link's own case fail.
-# The chain alone cannot show a shape read under a name that is not a member (the check drops
-# such a name silently), so every link also carries its own case below.
+# `target` -> `triple` -> `table` -> `builddep` -> `build`. A link the parser loses breaks the
+# chain (the members after it stop being reachable), so the covered case and that link's own
+# case fail. The chain alone cannot show a shape read under a name that is not a member (the
+# check drops such a name silently), so every link also carries its own case below.
 fixture() {
   local dir="$1"
-  mkdir -p "$dir"/{ws,ren,tab,plain,target,table,builddep,build}
+  mkdir -p "$dir"/{ws,ren,tab,plain,target,triple,table,builddep,build}
+  # The root is also a workspace Cargo itself accepts: members inherit `version` and the shared
+  # dependencies from these tables, so the fixture stays usable for a `cargo metadata` based
+  # reader (the shapes stay the point, not this manifest).
   cat >"$dir/Cargo.toml" <<'EOF'
 [workspace]
 resolver = "3"
@@ -39,10 +47,24 @@ members = [
     "tab",
     "plain",
     "target",
+    "triple",
     "table",
     "builddep",
     "build",
 ]
+
+[workspace.package]
+version = "0.0.0"
+
+[workspace.dependencies]
+ren = { path = "ren" }
+tab = { path = "tab" }
+plain = { path = "plain" }
+target = { path = "target" }
+triple = { path = "triple" }
+table = { path = "table" }
+builddep = { path = "builddep" }
+build = { path = "build" }
 EOF
   # Spaces inside the table header and a quoted dependency key.
   cat >"$dir/ws/Cargo.toml" <<'EOF'
@@ -81,13 +103,22 @@ version.workspace = true
 [dependencies]
 target.workspace = true
 EOF
-  # A target-specific dependency table.
+  # A target-specific dependency table, with the target scope as a quoted key.
   cat >"$dir/target/Cargo.toml" <<'EOF'
 [package]
 name = "target"
 version.workspace = true
 
 [target.'cfg(unix)'.dependencies]
+triple.workspace = true
+EOF
+  # The same table with a bare target triple, which is a different input: no quotes to strip.
+  cat >"$dir/triple/Cargo.toml" <<'EOF'
+[package]
+name = "triple"
+version.workspace = true
+
+[target.x86_64-unknown-linux-gnu.dependencies]
 table.workspace = true
 EOF
   # The dependency as a table of its own.
@@ -119,7 +150,7 @@ EOF
 # nothing before it, so each layer denies exactly the members earlier in the chain; the check
 # has to reproduce that closure from the manifests. Each value is a space-separated list of
 # member names (trailing space included), which is why it is left unquoted where it is written.
-order=(ws ren tab plain target table builddep build)
+order=(ws ren tab plain target triple table builddep build)
 declare -A deny_of=()
 reset_deny() {
   local i j
@@ -151,6 +182,23 @@ write_deny_toml() {
   } >"$file"
 }
 
+# One run's verdict: the expected exit code, and `want_text` as a substring of the output when
+# it is not empty.
+expect() {
+  local label="$1" out="$2" rc="$3" want_rc="$4" want_text="$5"
+  if [[ "$rc" -ne "$want_rc" ]]; then
+    echo "FAIL: $label: expected exit $want_rc, got $rc" >&2
+    printf '%s\n' "$out" >&2
+    return 1
+  fi
+  if [[ -n "$want_text" && "$out" != *"$want_text"* ]]; then
+    echo "FAIL: $label: output does not contain: $want_text" >&2
+    printf '%s\n' "$out" >&2
+    return 1
+  fi
+  echo "ok: $label"
+}
+
 # One case: a fresh copy of the fixture, the default deny lists of the chain with `layer`'s
 # list also naming `denied` (when given), then one run of the check expected to exit `want_rc`
 # and to print `want_text` when it is not empty.
@@ -165,17 +213,28 @@ case_run() {
   fi
   write_deny_toml "$dir/deny.toml"
   out="$("$CHECK" "$dir" 2>&1)" || rc=$?
-  if [[ "$rc" -ne "$want_rc" ]]; then
-    echo "FAIL: $label: expected exit $want_rc, got $rc" >&2
-    printf '%s\n' "$out" >&2
-    return 1
-  fi
-  if [[ -n "$want_text" && "$out" != *"$want_text"* ]]; then
-    echo "FAIL: $label: output does not contain: $want_text" >&2
-    printf '%s\n' "$out" >&2
-    return 1
-  fi
-  echo "ok: $label"
+  expect "$label" "$out" "$rc" "$want_rc" "$want_text"
+}
+
+# The other half of the rule: a layer must also *name* every member it cannot reach. Here one
+# entry is removed from `layer`'s list of the default chain, so the check has to report the
+# member it says nothing about - the behaviour that stops an unnamed member from being a hole.
+case_run_missing() {
+  local label="$1" layer="$2" dropped="$3" want_rc="$4" want_text="$5"
+  local dir out rc=0 entry kept=""
+  dir="$tmp/$label"
+  cp -R "$tmp/base" "$dir"
+  reset_deny
+  # Unquoted on purpose: the value is a space-separated list of member names.
+  # shellcheck disable=SC2086
+  for entry in ${deny_of[$layer]}; do
+    [[ "$entry" == "$dropped" ]] && continue
+    kept+="$entry "
+  done
+  deny_of["$layer"]="$kept"
+  write_deny_toml "$dir/deny.toml"
+  out="$("$CHECK" "$dir" 2>&1)" || rc=$?
+  expect "$label" "$out" "$rc" "$want_rc" "$want_text"
 }
 
 fixture "$tmp/base"
@@ -191,12 +250,16 @@ case_run tab-denies-plain tab plain 1 \
   "layer tab denies plain, which it depends on" || status=1
 case_run plain-denies-target plain target 1 \
   "layer plain denies target, which it depends on" || status=1
-case_run target-denies-table target table 1 \
-  "layer target denies table, which it depends on" || status=1
+case_run target-denies-triple target triple 1 \
+  "layer target denies triple, which it depends on" || status=1
+case_run triple-denies-table triple table 1 \
+  "layer triple denies table, which it depends on" || status=1
 case_run table-denies-builddep table builddep 1 \
   "layer table denies builddep, which it depends on" || status=1
 case_run builddep-denies-build builddep build 1 \
   "layer builddep denies build, which it depends on" || status=1
+case_run_missing build-omits-ws build ws 1 \
+  "layer build has no entry for workspace member ws" || status=1
 
 if (( status != 0 )); then
   echo "error: scripts/check-deny-coverage.sh no longer reads every manifest shape" >&2
