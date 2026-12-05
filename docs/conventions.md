@@ -89,6 +89,9 @@ workflow-editor SPA：它是 npm 包、需要 node 而不是 Rust 工具链，�
 `npm ci && npm run build && npm test`（它的 `dist/` 是控制面镜像的一部分），脚本结束时也会打印
 同样三条命令。
 
+`cargo deny` 的版本在 workflow 里钉住（`cargo-deny@0.22.3`），本地也装同一个：`deny.toml` 的键按该
+版本校验，未知键是硬错误，所以升级时要与 `deny.toml` 一起改，否则门禁会在仓库没有任何改动的那天变红。
+
 ### 数据库迁移
 
 `projects/foundry/migrations/*.sql` 里已经应用过的文件**不可修改**：`sqlx::migrate!` 在编译期嵌入每个

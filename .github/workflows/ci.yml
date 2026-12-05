@@ -44,10 +44,14 @@ jobs:
       - name: Toolchain
         run: rustup show
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      # `cargo deny check` is part of the gate; the action installs the binary only.
+      # `cargo deny check` is part of the gate; the action installs the binary only. The
+      # version is pinned like every action above: `deny.toml` is written against the keys
+      # of one cargo-deny release (an unknown key is a hard error, and a release has
+      # already renamed them once), so "latest" would let the gate turn red on a day when
+      # nothing in this repository changed. Bump this and `deny.toml` together.
       - uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2
         with:
-          tool: cargo-deny
+          tool: cargo-deny@0.22.3
       - name: Gates
         run: scripts/check-all.sh
 

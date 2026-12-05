@@ -92,7 +92,8 @@ recorded_hash() {
 
 status=0
 added="$(mktemp)"
-trap 'rm -f "$added"' EXIT
+sorted="$(mktemp)"
+trap 'rm -f "$added" "$sorted"' EXIT
 
 for path in "${files[@]}"; do
   name="$(basename "$path")"
@@ -127,8 +128,19 @@ done
 if [ "$mode" = add ]; then
   if [ -s "$added" ]; then
     cat "$added" >> "$MANIFEST"
-    # Sorted by file name, so adding one migration is one line in the diff.
-    sort -k2 "$MANIFEST" -o "$MANIFEST"
+    # Sorted by file name, so adding one migration is one line in the diff. A comment block
+    # in front of a record is the evidence the rule above asks for, so it is part of that
+    # record: the block is sorted together with the record it precedes instead of each
+    # comment line being sorted on its own (a `#` sorts before every file name, and a
+    # comment's second word sorts after them, which used to break the block apart).
+    # The block's newlines become \001 while it is sorted, so the whole block is one sort
+    # line with the record it belongs to; they are turned back into newlines afterwards.
+    awk '
+      /^#/ { block = block $0 "\001"; next }
+      { printf "%s\t%s%s\n", $2, block, $0; block = "" }
+      END { if (block != "") printf "\t%s\n", block }
+    ' "$MANIFEST" | sort -t "$(printf '\t')" -k1,1 | cut -f2- | tr '\001' '\n' > "$sorted"
+    cat "$sorted" > "$MANIFEST"
     echo "migrations: recorded $(wc -l < "$added" | tr -d ' ') new migration(s)"
   fi
   exit "$status"

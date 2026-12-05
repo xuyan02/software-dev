@@ -543,7 +543,10 @@ pairs="$(
       if (match($0, /deny = \[/)) {
         if (match($0, /name = "[^"]*"/)) {
           layer = substr($0, RSTART + 8, RLENGTH - 9)
-          print layer "\t" layer
+          # A marker no package name can collide with: the loop below uses it to tell
+          # "this line opens a layer" from "this line is an entry", so an entry that names
+          # its own layer is caught instead of being mistaken for the layer header.
+          print layer "\t@layer"
           next
         }
       }
@@ -565,12 +568,17 @@ status=0
 
 while IFS=$'\t' read -r layer entry; do
   [[ -n "$layer" ]] || continue
-  if [[ "$layer" == "$entry" ]]; then
+  if [[ "$entry" == "@layer" ]]; then
     layers["$layer"]=1
     continue
   fi
   if ! is_member "$layer"; then
     echo "error: deny-layers.toml has a layer for $layer, which is not a workspace member" >&2
+    status=1
+    continue
+  fi
+  if [[ "$entry" == "$layer" ]]; then
+    echo "error: layer $layer names itself; a layer's list is the members it may not see" >&2
     status=1
     continue
   fi
