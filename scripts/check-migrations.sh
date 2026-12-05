@@ -22,8 +22,10 @@
 # entry names - e.g. the SQL necessarily fails when it creates its object, so the recorded
 # version could never have been applied anywhere. The evidence goes next to the record in
 # `projects/foundry/migrations.checksums.txt`: why the old content could not apply, and the
-# commit that fixed it (0083 is recorded that way). Without that evidence an edited migration
-# is still a failure, and the repair belongs in a new migration.
+# commit that fixed it (0083 is recorded that way). The evidence is a comment block directly
+# above the entry it documents - that is the form `--add` re-sorts without separating the two.
+# Without that evidence an edited migration is still a failure, and the repair belongs in a
+# new migration.
 #
 # `scripts/check-all.sh` runs this with no argument, so it is part of the one gate.
 set -euo pipefail
@@ -127,7 +129,6 @@ done
 
 if [ "$mode" = add ]; then
   if [ -s "$added" ]; then
-    cat "$added" >> "$MANIFEST"
     # Sorted by file name, so adding one migration is one line in the diff. A comment block
     # in front of a record is the evidence the rule above asks for, so it is part of that
     # record: the block is sorted together with the record it precedes instead of each
@@ -135,11 +136,28 @@ if [ "$mode" = add ]; then
     # comment's second word sorts after them, which used to break the block apart).
     # The block's newlines become \001 while it is sorted, so the whole block is one sort
     # line with the record it belongs to; they are turned back into newlines afterwards.
-    awk '
+    # A block thus belongs to the record that follows it, and the two must be adjacent: blank
+    # lines are skipped (they have no file name, so they would sort to the top of the file as
+    # an empty-keyed line), and a block with no record after it is an error instead of a
+    # record-less line that the sort would silently move to the first line of the manifest.
+    # A block at the end of the manifest is exactly that case, and appending the new records
+    # first would hide it by pairing the block with the first of them, so the current manifest
+    # is passed as a file of its own and any block still open when it ends is reported. The
+    # new records follow as a second file; `$MANIFEST` may not exist yet (first recording).
+    existing="$MANIFEST"
+    [ -f "$existing" ] || existing=/dev/null
+    awk -v manifest="${MANIFEST#"$ROOT"/}" '
+      FNR == 1 && NR > 1 && block != "" { exit 1 }   # the block ends the manifest; END reports it
+      /^[[:space:]]*$/ { next }
       /^#/ { block = block $0 "\001"; next }
       { printf "%s\t%s%s\n", $2, block, $0; block = "" }
-      END { if (block != "") printf "\t%s\n", block }
-    ' "$MANIFEST" | sort -t "$(printf '\t')" -k1,1 | cut -f2- | tr '\001' '\n' > "$sorted"
+      END {
+        if (block != "") {
+          print "error: a comment block at the end of " manifest " has no record after it" > "/dev/stderr"
+          exit 1
+        }
+      }
+    ' "$existing" "$added" | sort -t "$(printf '\t')" -k1,1 | cut -f2- | tr '\001' '\n' > "$sorted"
     cat "$sorted" > "$MANIFEST"
     echo "migrations: recorded $(wc -l < "$added" | tr -d ' ') new migration(s)"
   fi

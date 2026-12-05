@@ -14,15 +14,20 @@ fn main() {
         .unwrap_or_else(|| "check".to_string());
     match task.as_str() {
         "fmt" => run(&["fmt", "--all"]),
+        // `lint` and `test` take `--locked` for the same reason the gate does: they resolve
+        // dependencies, so without it cargo rewrites `Cargo.lock` and answers green while the
+        // manifest and the lock disagree - the state `scripts/check-all.sh` then rejects.
+        // `fmt` does not resolve dependencies, so it has no such flag.
         "lint" => run(&[
             "clippy",
             "--workspace",
             "--all-targets",
+            "--locked",
             "--",
             "-D",
             "warnings",
         ]),
-        "test" => run(&["test", "--workspace"]),
+        "test" => run(&["test", "--workspace", "--locked"]),
         // The gate is one command, and it is the repository's script: `check` used to run
         // only fmt/clippy/test, so a task-runner check answered green while `deny.toml`'s
         // license/advisory policy, the dependency-direction rule in `deny-layers.toml`, the

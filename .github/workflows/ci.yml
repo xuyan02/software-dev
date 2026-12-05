@@ -11,11 +11,14 @@ on:
 permissions:
   contents: read
 
-# One run per ref: a push that supersedes an in-flight run cancels it, so the queue
-# holds the newest commit per branch instead of every commit pushed to a busy one.
+# One run per ref. A new push to a pull request cancels the run it supersedes - only the
+# newest commit of that PR is worth the runner. A push to master does not: those commits are
+# already merged, and a cancelled run gives them no verdict at all (`cancelled` is neither
+# green nor red, and GitHub does not rerun it), so a second merge arriving during a run waits
+# for the first instead. The 45 minute bound on `check` keeps that wait finite.
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
