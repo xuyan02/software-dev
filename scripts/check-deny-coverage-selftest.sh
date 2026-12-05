@@ -35,8 +35,10 @@ trap 'rm -rf "$tmp"' EXIT
 # breaks the chain (the members after it stop being reachable), so the covered case and that
 # link's own case fail. The first link is a rename the root applies in `[workspace.dependencies]`,
 # which the member's own manifest cannot show: `inherit` writes `inherited.workspace = true` and
-# the edge goes to `ws`. The chain alone cannot show a shape read under a name that is not a
-# member (the check drops such a name silently), so every link also carries its own case below.
+# the edge goes to `ws`. The chain says that a shape broke, not which one, and only a `deny` case
+# reaches the `denies` branch: the covered case runs the chain's default lists, which never pair a
+# reachable member with a denied one, so a lost edge there fails as `has no entry` and never proves
+# that a read edge is compared. Each link therefore carries its own case below.
 fixture() {
   local dir="$1"
   mkdir -p "$dir"/{inherit,ws,ren,tab,plain,target,triple,table,builddep,build}
