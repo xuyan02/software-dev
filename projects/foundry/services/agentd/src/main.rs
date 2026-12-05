@@ -130,7 +130,7 @@ impl Config {
     }
 }
 
-#[tokio::main]
+#[tokio::main(flavor = "current_thread")]
 async fn main() -> anyhow::Result<()> {
     foundry_shared::init_agent_tracing_with_agent_files(
         "foundry_agentd=info,foundry_agent_runtime=info,graph_lang=info",
@@ -153,6 +153,16 @@ async fn main() -> anyhow::Result<()> {
     let store =
         Arc::new(PostgresStore::connect_with_max_connections(&config.database_url, 16).await?);
 
+    // Every agent is a `LocalSet` task on this one thread. Graph futures hold
+    // `Rc` and a Lua state, so they cannot be `tokio::spawn`ed on a
+    // multi-threaded runtime; a local set runs them concurrently without
+    // dedicating a thread to each.
+    tokio::task::LocalSet::new()
+        .run_until(run_agentd(store, config))
+        .await
+}
+
+async fn run_agentd(store: Arc<PostgresStore>, config: Config) -> anyhow::Result<()> {
     if let Some(socket) = config.control_socket.clone() {
         return run_control_server(store, config, socket).await;
     }
@@ -227,7 +237,7 @@ async fn run_control_server(
             accepted = listener.accept() => {
                 match accepted {
                     Ok((stream, _)) => {
-                        tokio::spawn(handle_control_connection(
+                        tokio::task::spawn_local(handle_control_connection(
                             stream,
                             Arc::clone(&store),
                             config.clone(),
@@ -360,7 +370,7 @@ fn start_worker(
     // The span carries the id the per-agent log layer needs to route this
     // worker's events away from the shared agentd stream.
     let span = tracing::info_span!("agent", agent_id = %agent_id);
-    let task = tokio::spawn(
+    let task = tokio::task::spawn_local(
         async move {
             let prepared = prepare_worker(
                 Arc::clone(&worker_store),

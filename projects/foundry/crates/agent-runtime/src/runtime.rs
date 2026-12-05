@@ -1,8 +1,8 @@
 //! One agent's graph runtime.
 //!
-//! graph-lang's runtime uses `Rc` and `?Send`. An agentd task is `Send`, so the
-//! graph is built and run on a blocking thread while the model and the Foundry
-//! tools stay in the `Send` owner.
+//! graph-lang's runtime uses `Rc` and `?Send`. The graph is awaited directly,
+//! so it must run on a single-threaded executor (`LocalSet`), which is how
+//! agentd runs its workers; it never blocks or moves to another thread.
 
 use crate::{ContextBundle, RunError};
 use async_trait::async_trait;
@@ -108,29 +108,19 @@ impl AgentRuntime {
     }
 
     pub async fn run(&self, request: AgentRunRequest) -> Result<RunResult, RunError> {
-        let name = self.name.clone();
-        let graph = self.graph.clone();
-        let model = Arc::clone(&self.model);
-        let tools = Arc::clone(&self.tools);
-        let handle = tokio::runtime::Handle::current();
-        // The graph runs on a blocking thread, where a thread-local span of the
-        // worker is not active. Enter it explicitly so the graph's LLM and tool
-        // events still reach the per-agent log.
-        let span = tracing::Span::current();
-
-        tokio::task::spawn_blocking(move || {
-            let _entered = span.enter();
-            let graph_tools = crate::graph_runtime::tools_for_graph(&tools);
-            handle.block_on(crate::graph_runtime::run_graph(
-                &name,
-                &graph,
-                Rc::new(SharedModel(model)),
-                graph_tools,
-                &request,
-            ))
-        })
+        // The graph future is `!Send` (it holds `Rc` and a Lua state). Awaiting
+        // it directly keeps it on the caller's task: agentd runs its workers on
+        // one current-thread runtime with `LocalSet`, so this never blocks a
+        // thread and never migrates to another one.
+        let graph_tools = crate::graph_runtime::tools_for_graph(&self.tools);
+        crate::graph_runtime::run_graph(
+            &self.name,
+            &self.graph,
+            Rc::new(SharedModel(Arc::clone(&self.model))),
+            graph_tools,
+            &request,
+        )
         .await
-        .map_err(|error| RunError::Graph(format!("agent graph task failed: {error}")))?
     }
 }
 
