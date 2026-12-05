@@ -17,6 +17,11 @@
 //! `limit`/`offset` window. A module owns the rules
 //! of its aggregate - which rows a write re-checks and in which lock order - so
 //! changing one aggregate is not read through the others.
+//!
+//! The error classes are the Postgres adapter's as well: a write that stores an id
+//! that is already there is `RepoError::Duplicate` (Postgres maps SQLSTATE 23505 to
+//! it, and the service layer answers 409), never `RepoError::Backend`, and a write
+//! that names a row that is not there is refused the way the foreign key would.
 
 use foundry_domain::{Account, Issue, Project, ProjectQuality, ProjectQualityHistory, Session};
 use std::collections::HashMap;
