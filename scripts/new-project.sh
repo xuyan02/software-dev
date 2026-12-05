@@ -111,8 +111,10 @@ fail() {
 cp "$CARGO_TOML" "$CARGO_BACKUP" || fail "cannot back up $CARGO_TOML"
 CARGO_BACKED_UP=1
 # A repository that has never been built has no lock to back up; `cargo metadata` below
-# creates one, and `CARGO_LOCK_CREATED` lets the rollback delete it again. Restoring the other
-# three files is unconditional because they always exist.
+# creates one, and `CARGO_LOCK_CREATED` lets the rollback delete it again. Backing up the other
+# three files is unconditional because they always exist; the rollback restores each one only
+# after its backup was written, so a `cp` that failed leaves that file untouched instead of
+# replacing it with the still-empty backup.
 if [[ -f "$CARGO_LOCK" ]]; then
   cp "$CARGO_LOCK" "$CARGO_LOCK_BACKUP" || fail "cannot back up $CARGO_LOCK"
   CARGO_LOCK_BACKED_UP=1

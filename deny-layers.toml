@@ -28,6 +28,10 @@
 # layer declares a decision for every member except itself, and never names itself; the
 # coverage check fails on a missing entry, a name that is not a member, or a layer that
 # names itself.
+#
+# `__project__` is the new-project template (`shared/templates/rust-service`): a member that
+# depends on nothing else, so every layer names it like any other member.
+# `scripts/new-project.sh` appends the same shape of entry for each project it generates.
 layers = [
   { name = "foundry-domain", deny = [
       { name = "__project__" },
