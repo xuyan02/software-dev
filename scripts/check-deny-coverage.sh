@@ -3,7 +3,7 @@
 # Check that `deny.toml` names, in every layer, exactly the workspace members that layer
 # may not see.
 #
-# usage: scripts/check-deny-coverage.sh [workspace-dir]
+# usage: check-deny-coverage.sh [workspace-dir]
 #
 # The workspace to check is the repository root, or the directory named on the command line: both
 # `Cargo.toml` (the members, and the renames the root applies under `[workspace.dependencies]`) and
@@ -39,7 +39,7 @@
 set -euo pipefail
 
 # The workspace directory: the repository root unless one is named on the command line (see
-# `usage` at the top); `Cargo.toml` and `deny.toml` are both read from it.
+# the `usage:` line at the top); `Cargo.toml` and `deny.toml` are both read from it.
 ROOT="${1:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
 if [[ ! -d "$ROOT" ]]; then
   echo "error: $ROOT is not a directory" >&2

@@ -72,8 +72,7 @@ cargo test --workspace
 `scripts/check-deny-coverage-selftest.sh`（`check-deny-coverage.sh` 读取的 manifest 依赖写法回归）、
 `scripts/check-deny-coverage.sh`（每一层是否为每个 member 作出取舍）、`cargo deny check`
 （license/advisory/依赖方向策略，见 `deny.toml`）与 `scripts/check-migrations.sh`（已应用的迁移不可变，
-见下），再对独立 workspace（见
-`docs/projects.md`）各跑一遍 fmt/clippy/test **与
+见下），再对独立 workspace（见 `docs/projects.md`）各跑一遍 fmt/clippy/test **与
 `cargo deny check`**——它们的依赖树不在根 `Cargo.lock` 里，根目录那次 deny 看不到它们；独立
 workspace 的清单也只在这个脚本里。CI 的 `check` 作业就是 `scripts/check-all.sh`（不再有单独列一遍
 命令的 `standalone` 作业），因此「加一条门禁」或「提升一个 workspace」只改脚本一处。另一处例外是
