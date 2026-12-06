@@ -84,10 +84,22 @@ pub trait InputObject {
 /// A typed writer for one stored object record.
 ///
 /// The codec writes only object fields. `commit` adds whatever envelope the
-/// backend needs, including a loose-file magic when applicable, and stores the
-/// record under the object hash computed by the codec.
+/// backend needs, including a loose-file magic when applicable, and then decides
+/// the record's name from the bytes it is about to publish - the name is an
+/// output of `commit`, never an input supplied by the codec or its caller.
+///
+/// The version a codec writes is not free either: it is the layout version
+/// `object::object_version` names for [`Self::kind`], because a record's name is
+/// computed from its kind and version, and every codec's `save` refuses any other
+/// version (`ensure_writing_version`). A version is the field layout, not a value
+/// the caller picks.
 pub trait OutputObject {
     /// The record version to write into the envelope.
+    ///
+    /// It must equal the layout version `object::object_version` names for
+    /// [`Self::kind`]: every codec's `save` rejects any other version, since the
+    /// version is part of what the record's name and its reader's field layout
+    /// are derived from.
     fn version(&self) -> u8;
     /// The object kind to write into the envelope; it is also what decides the version
     /// [`Self::version`] has to return, since a record's name is computed from it.
