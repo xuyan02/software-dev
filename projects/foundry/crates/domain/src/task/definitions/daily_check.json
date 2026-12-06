@@ -64,14 +64,20 @@
         {
           "name": "synthesized",
           "display_name": "检查汇总完成",
-          "description": "本轮检查发现已去重、归并并转成后续 Issue。失败的审计会把本轮结果置为 failed。",
+          "description": "本轮检查发现已去重、归并并转成后续 Issue。失败的审计会把本轮结果置为 failed。若有被重试的审计仍在运行，本轮等它结束后再收尾（结论仍是 audits 阶段记录的结果）。",
           "roles": ["synthesizer"],
           "action": "synthesized = true"
         }
       ],
+      "events": [
+        {
+          "event": "child.state_changed",
+          "action": ""
+        }
+      ],
       "transitions": [
         {
-          "on": "synthesized",
+          "on": "synthesized and (count_active_children('requirements_audit') + count_active_children('design_audit') + count_active_children('code_audit') + count_active_children('test_audit')) == 0",
           "action": "if failed > 0 { result = 'failed' } else { result = 'completed' }",
           "to": "ended"
         }

@@ -433,12 +433,20 @@ detailed_design、development、tests）。
 或 `completed` 且 result 不是 `completed`，例如 `abandoned`）都会把 `failed` 计数带到 `synthesis`，由它把
 本轮结果写成 `failed`，不会把任务停在无人可操作的阶段。
 
-失败的审计子任务留在子任务列表里，不在本轮处置：本轮以 `failed` 结束时完成闸门允许带着 `failed` 子任务
-收尾，此后父任务已 `Completed`，它的 `child.state_changed` 会在运行期的终态短路处被丢弃，`retry` 该子任务
-不会改变本轮结果、也不会重开一轮；触发器只按本轮任务的状态判断是否开新一轮，同样不看这些子任务。
-`failed` 的审计子任务因此必须由维护者在轮次结束后 `abandon`——`failed` 不是终态，不处置就会一直留在任务
-列表里。`completed` 且 result 不是 `completed` 的审计（例如 `abandoned`）按失败计入本轮结果，但它在结束
-前就已经被处置过，不需要再 `abandon`。
+`synthesis` 的出口是 `synthesized`（汇总智能体已发出本轮结论）且没有活跃审计子任务：`failed` 的子任务不是
+活跃子任务，所以它不会挡住收尾。维护者可以在本轮结束前 `retry` 那个失败的审计（平台对这个状态提供的正是
+`retry`），此时审计变成 `in_progress`；完成闸门不允许父任务带着运行中的子任务收尾，所以 `synthesized` 只
+记下「汇总已做」，阶段先等审计结束。`synthesis` 声明了 `child.state_changed` 事件，审计在重试后结束
+（`failed` 或 `completed`）时阶段重新判定并随即收尾，不需要人工补发 `synthesized`，也不会停在没有人能推动
+的中间态。本轮结论仍是 `audits` 阶段记录的结果：`failed > 0` 时报 `failed`，重试后才通过的审计不会把结论
+改回 `completed`，它的新评论也不在本轮汇总的输入里。
+
+失败的审计子任务留在子任务列表里：本轮以 `failed` 结束时完成闸门允许带着 `failed` 子任务收尾，此后父任务
+已 `Completed`，它的 `child.state_changed` 会在运行期的终态短路处被丢弃，`retry` 该子任务不会改变本轮结果、
+也不会重开一轮；触发器只按本轮任务的状态判断是否开新一轮，同样不看这些子任务。`failed` 的审计子任务因此
+必须由维护者处置——在轮次结束前 `retry`（本轮会等它结束再收尾，见上），或在本轮结束后 `abandon`（`failed`
+不是终态，不处置就会一直留在任务列表里）。`completed` 且 result 不是 `completed` 的审计（例如
+`abandoned`）按失败计入本轮结果，但它在结束前就已经被处置过，不需要再 `abandon`。
 
 `feedback_cycle` 的 `audits`/`synthesis` 是同一套定义，处置方式相同。`feedback_cycle` 仍是包含产品试用审计
 的五维反馈流程。

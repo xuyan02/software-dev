@@ -4673,6 +4673,122 @@ fn daily_check_reports_a_failed_audit_through_synthesis() {
 }
 
 #[test]
+fn a_retried_audit_does_not_park_the_synthesized_round() {
+    // `audits` lets a failed audit reach `synthesis` (`Failed` is neither terminal nor active),
+    // and the platform offers `retry` exactly for a `Failed` child: a maintainer seeing the
+    // failed audit in the round may use it before the round ends. The child is `in_progress`
+    // then, and the completion gate refuses to end a parent under a running child, so an exit
+    // that is the `synthesized` operation itself tried to complete in the same mutation the
+    // operation ran and answered `ChildrenNotCompleted`: the whole mutation rolled back, the
+    // stage stayed `synthesis` - an active synthesizer, but no event could move it again - and
+    // its `child.state_changed` was dropped for want of a handler. `synthesis` declares that
+    // handler now and its exit also requires the audits to be finished, so `synthesized` only
+    // records the summary and the retried audit's ending moves the round.
+    for (workflow_id, audits) in [
+        (
+            "daily_check",
+            vec![
+                "requirements_audit",
+                "design_audit",
+                "code_audit",
+                "test_audit",
+            ],
+        ),
+        (
+            "feedback_cycle",
+            vec![
+                "requirements_audit",
+                "design_audit",
+                "code_audit",
+                "test_audit",
+                "product_audit",
+            ],
+        ),
+    ] {
+        let workflow = builtin(workflow_id);
+        let synthesizer = Uuid::now_v7();
+        let completed_id = Uuid::now_v7();
+        let retried_id = Uuid::now_v7();
+        let mut parent = with_vars(
+            &workflow,
+            task(workflow_id, TaskState::InProgress, Some("synthesis")),
+        );
+        // The `audits` stage recorded the failure before the maintainer retried the audit.
+        parent
+            .task_variables
+            .insert("failed".to_string(), VariableValue::Int(1));
+        let task_id = parent.id;
+        let state = aggregate(
+            parent,
+            vec![actor(task_id, "synthesizer", synthesizer, true)],
+            vec![],
+            vec![
+                ChildState {
+                    task_id: completed_id,
+                    workflow: WorkflowId::new(audits[0]),
+                    state: TaskState::Completed,
+                    result: Some(TaskResult::new("completed")),
+                },
+                ChildState {
+                    task_id: retried_id,
+                    workflow: WorkflowId::new(audits[1]),
+                    state: TaskState::InProgress,
+                    result: None,
+                },
+            ],
+        );
+
+        // The summary is done, but the retried audit is still running: the round records the
+        // summary and waits instead of completing under a running child.
+        let waiting = operation(
+            &workflow,
+            state.clone(),
+            "synthesis:synthesized",
+            synthesizer,
+        );
+        assert_eq!(
+            waiting.task.stage.as_deref(),
+            Some("synthesis"),
+            "{workflow_id}"
+        );
+        assert_eq!(waiting.task.state, TaskState::InProgress, "{workflow_id}");
+        assert!(waiting.task.result.is_none(), "{workflow_id}");
+        assert_eq!(
+            waiting.task.stage_variables.get("synthesized"),
+            Some(&VariableValue::Bool(true)),
+            "{workflow_id}"
+        );
+
+        // The audit ends: its state change moves the round, not another `synthesized`.
+        let mut state = absorb(state, waiting);
+        for child in &mut state.children {
+            if child.task_id == retried_id {
+                child.state = TaskState::Completed;
+                child.result = Some(TaskResult::new("completed"));
+            }
+        }
+        let ended = apply(
+            &workflow,
+            state,
+            TaskEvent::ChildStateChanged {
+                child_id: retried_id,
+                child_workflow: WorkflowId::new(audits[1]),
+                child_state: TaskState::Completed,
+                result: Some(TaskResult::new("completed")),
+            },
+            now(),
+        )
+        .unwrap();
+        assert_eq!(ended.task.state, TaskState::Completed, "{workflow_id}");
+        assert_eq!(
+            ended.task.result.as_deref(),
+            Some("failed"),
+            "{workflow_id}"
+        );
+    }
+}
+
+#[test]
 fn a_failed_audit_is_left_for_the_maintainer_after_the_round() {
     // The `audits` exit lets a failed audit reach `synthesis` with the child still `Failed`
     // (`complete` exempts exactly that child because the result ends in failure), and nothing
