@@ -42,7 +42,12 @@ cargo test --workspace --locked
 # green; that header also lists what the two scripts need.
 scripts/check-deny-coverage-selftest.sh
 scripts/check-deny-coverage.sh
-cargo deny check
+# `scripts/check-deny.sh`, not `cargo deny check`: the advisory database is a snapshot in
+# `.cache/cargo-deny` (declared by `[advisories] db-path` in `deny.toml`), and the wrapper
+# fetches it only when it is missing and checks with `--offline`, so this step's verdict
+# depends on the tree rather than on GitHub being reachable. Its failure output separates
+# "advisory database unavailable" (exit 3) from a policy failure (cargo-deny's own error).
+scripts/check-deny.sh
 
 # An applied migration is immutable, and that rule only holds if something reads
 # it: `sqlx::migrate!` checksums each migration it applied and `store.migrate()`
@@ -63,7 +68,11 @@ for dir in "${STANDALONE[@]}"; do
     # are not part of the root lock file, so `cargo deny check` above never
     # looks at them. `licenses` and `advisories` can fail this step; the
     # `multiple-versions` warning is reported, and as in the root run it does not.
-    cargo deny check
+    # Same wrapper and same database snapshot as the root run: neither directory
+    # has a `deny.toml`, so the root config is passed explicitly and the wrapper
+    # resolves the relative `db-path` from the repository root. `--manifest-path`
+    # is needed because the wrapper itself cd's to the root.
+    "$ROOT/scripts/check-deny.sh" --manifest-path "$ROOT/$dir/Cargo.toml"
   )
 done
 
