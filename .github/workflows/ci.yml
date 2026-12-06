@@ -29,9 +29,14 @@ env:
 jobs:
   # The gates are defined once, in `scripts/check-all.sh`, and this job calls it: fmt,
   # clippy, tests, `scripts/check-deny-coverage.sh` and `cargo deny check` for the root
-  # workspace, then the same set for every workspace that is not a member of it (they
-  # carry their own `[workspace]`, so `--workspace` above never reaches them; the list
-  # lives in the script). Spelling the steps out again here - and the standalone
+  # workspace, then fmt, clippy, tests and `cargo deny check` for every workspace that is
+  # not a member of it (they carry their own `[workspace]`, so `--workspace` above never
+  # reaches them; the list lives in the script). The two root-only steps stay root-only on
+  # purpose: `deny-layers.toml` names the root workspace's members only, and the migration
+  # files live in the root tree, so `scripts/check-deny-coverage.sh` and
+  # `scripts/check-migrations.sh` would either fail or check nothing there - the script's
+  # `STANDALONE` loop is the complete list of what those workspaces get. Spelling the steps
+  # out again here - and the standalone
   # workspace list in a matrix - meant every new gate had to be added twice, and three
   # of this repository's rounds were fixes for exactly that: `cargo deny check` and
   # `scripts/check-deny-coverage.sh` landed in the script first, and a workspace
@@ -39,7 +44,8 @@ jobs:
   check:
     runs-on: ubuntu-latest
     # `scripts/check-all.sh` builds and tests the root workspace and runs `cargo deny check`
-    # once over it, then the same set for each standalone workspace (three passes today);
+    # once over it, then fmt/clippy/test and one `cargo deny check` per standalone workspace
+    # (three passes today); the two root-only steps are not repeated there;
     # a hung step (a database wait, a lock) must fail the job instead of holding the runner
     # for the default six hours. 45 is not a tuned number: this script takes 150-280s end to
     # end on a dev machine, and the slowest run recorded for it is 350s; 45 minutes is ~8x

@@ -24,3 +24,11 @@ workspace：默认是「根 workspace」，随 `cargo test --workspace` 一起�
 （CI 的 `check` 作业执行的就是这个脚本，没有第二份清单），否则它们的测试、lint 与许可证检查不会在
 任何环节执行。
 当前只有两个 capsule 属于这一类。
+
+登记为「根 workspace」还有第二步，可以逐项核对：新成员必须在 `deny-layers.toml` 的**每一层**
+`deny` 名单里点名（`foundry-domain`、`foundry-app`、`arche-core` 三层各一条 `{ name = "<包名>" }`），
+否则 `scripts/check-deny-coverage.sh`（同一道门禁）会报 `layer <层> has no entry for workspace member
+<包名>` 并以非 0 退出。原因与做法见 `deny-layers.toml` 的头注释：每层要对每个看不到的成员作出取舍，
+漏一个就是依赖方向规则里的一个洞。`scripts/new-project.sh` 在生成工程时自动写入这些条目，手工加成员
+时要么照做，要么用 `cargo xtask check` / `scripts/check-all.sh` 复核（`deny-layers.toml` 现有三层的
+名单里都能看到 `graph-lang`、`template-core` 这些后加成员，可直接对照）。
