@@ -1074,6 +1074,17 @@ async fn scan_assigned_tasks(
         .await
         {
             tracing::warn!(task_id = %task.task_id, error = %error, "agent task execution failed");
+            // A round that could not start (no credentials, no workspace) is
+            // the same silent stop as a node failure: report it the same way.
+            let client =
+                FoundryClient::new(&config.foundry_url, token, task.project_id.to_string());
+            report_task_failure(
+                &client,
+                task.task_id,
+                task.stage.as_deref(),
+                &error.to_string(),
+            )
+            .await;
         }
         let _ = store.agent_process_idle(definition.id).await;
     }
@@ -1168,9 +1179,10 @@ async fn execute_task(
                     // to be reported the same way: `write_git_credential` refuses an entry
                     // without a url/token and `shell_ok` fails when the container refuses the
                     // `mkdir`/`chmod`/`rm`, so a task can reach the run with no usable
-                    // credential. Answering that with a warn left the task in its stage with
-                    // no operation and no comment, while the sibling branch below sent
-                    // `{stage}:failed`.
+                    // credential. Returning the error lets `scan_assigned_tasks` report it
+                    // with `report_task_failure`, which writes the task comment and sends
+                    // `{stage}:failed`; answering with a warn left the task in its stage with
+                    // no operation and no comment.
                     return Err(error);
                 }
                 credential_refresh = start_git_credential_refresh(
@@ -1234,6 +1246,13 @@ async fn execute_task(
                 error = %task_error_log_field(&error.to_string()),
                 "agent task failed"
             );
+            report_task_failure(
+                &client,
+                task.task_id,
+                task.stage.as_deref(),
+                &error.to_string(),
+            )
+            .await;
         }
     }
 
@@ -1242,6 +1261,58 @@ async fn execute_task(
         clear_task_credentials(shell.as_ref()).await;
     }
     Ok(())
+}
+
+/// Report a failed agent round where the task can see it.
+///
+/// Two paths reach this: a graph run that ends in an error (a node's own
+/// `error(...)` in a `def fn`, a graph build error, a tool bridge error) and an
+/// `execute_task` that returns before the run starts (no credentials, no
+/// workspace). Neither reaches a stage operation on its own: nothing in the
+/// runtime sends one for the role. Logging alone left the task in its stage
+/// with no comment and no operation, and the fingerprint in
+/// `scan_assigned_tasks`' `handled` map keeps the worker from looking at the
+/// same task again - the silent stop `skills/arche.md` and the interaction
+/// reviewer prompts tell the model the runtime handles.
+///
+/// The comment carries `reason` through [`redact_log_line`] (it can quote a
+/// failed `shell` call). The operation is the platform-level `{stage}:failed`
+/// (the reserved `failed` operation, qualified with the stage the task is in):
+/// it parks the task in `failed` without moving the stage, so a retry resumes
+/// the same stage. Review stages have no `review_lN:failed` operation, which is
+/// why this is the only sender for that side.
+async fn report_task_failure(
+    client: &FoundryClient,
+    task_id: Uuid,
+    stage: Option<&str>,
+    reason: &str,
+) {
+    let reason = redact_log_line(reason);
+    let stage_name = stage.unwrap_or("unknown");
+    let body =
+        format!("本轮在阶段 `{stage_name}` 运行时失败，任务停在原阶段，可用 retry 重试：{reason}");
+    if let Err(comment_error) = client.comment_task(task_id, &body).await {
+        tracing::warn!(
+            task_id = %task_id,
+            error = %comment_error,
+            "cannot write the failure comment"
+        );
+    }
+    let Some(stage) = stage else {
+        // A task without a stage cannot take a qualified operation, and a bare
+        // `failed` is rejected by the API: the comment above is all we can do.
+        return;
+    };
+    let operation = format!("{stage}:{}", foundry_domain::FAILED_OPERATION);
+    let key = Uuid::now_v7().to_string();
+    if let Err(operation_error) = client.send_task_operation(task_id, &operation, &key).await {
+        tracing::warn!(
+            task_id = %task_id,
+            operation = %operation,
+            error = %operation_error,
+            "cannot send the failure operation"
+        );
+    }
 }
 
 ///
@@ -1859,6 +1930,7 @@ mod tests {
         "structure_survey",
         "structure_synthesis",
         "style_inspection",
+        "task_merge_request_creator",
     ];
 
     /// Single-word tool names that the shape rule below could not recognise on
@@ -1971,8 +2043,8 @@ mod tests {
 
     /// Every shipped instruction the runtime reads, labelled with what an
     /// assertion should print for it: the skills from the runtime's own table,
-    /// the prompt files under `agents/prompts`, the control-plane role prompts
-    /// (the system prompts written into agent definitions) and
+    /// the prompt files under `agents/prompts` (including the role prompts in
+    /// `agents/prompts/control-plane`, which the graphs name as `system`) and
     /// `workflows/agents.md`.
     ///
     /// The skills come from `skills::all()` instead of walking
@@ -1993,7 +2065,6 @@ mod tests {
         // directly, so they have no table to derive them from.
         let mut files = Vec::new();
         markdown_files(&foundry.join("agents/prompts"), &mut files);
-        markdown_files(&foundry.join("services/control-plane/prompts"), &mut files);
         files.push(foundry.join("workflows/agents.md"));
         for file in files {
             let source = std::fs::read_to_string(&file)
@@ -2087,19 +2158,18 @@ mod tests {
     }
 
     /// The coverage test is only as wide as its source list, and the role
-    /// prompts under `services/control-plane/prompts` are the instructions the
-    /// control plane writes into an agent definition. This MR edits those files
-    /// (`integration-test-l2..l5`), so the scan has to read them: a tool name
-    /// that moves in a role prompt is otherwise invisible to the registry test.
+    /// prompts under `agents/prompts/control-plane` are the instructions the
+    /// graphs attach with `system`. The scan has to read them: a tool name that
+    /// moves in a role prompt is otherwise invisible to the registry test.
     #[test]
-    fn the_scan_reads_the_role_prompts_the_control_plane_writes() {
+    fn the_scan_reads_the_shipped_role_prompts() {
         let labels: Vec<String> = instruction_sources()
             .into_iter()
             .map(|(label, _)| label)
             .collect();
         for prompt in [
-            "services/control-plane/prompts/integration-test-l2/system.md",
-            "services/control-plane/prompts/visual-designer/system.md",
+            "agents/prompts/control-plane/integration-test-l2/system.md",
+            "agents/prompts/control-plane/visual-designer/system.md",
         ] {
             assert!(
                 labels.iter().any(|label| label.ends_with(prompt)),
@@ -2926,7 +2996,7 @@ mod tests {
     /// to read, and that is exactly the case this scan has to catch, so the
     /// directory convention is the fallback.
     fn shipped_role_prompt(foundry: &Path, workflow: &str, role: &str) -> Option<PathBuf> {
-        let prompts = foundry.join("services/control-plane/prompts");
+        let prompts = foundry.join("agents/prompts/control-plane");
         if workflow == "integration_test" {
             if let Some(level) = role.strip_prefix("test_l") {
                 return Some(prompts.join(format!("integration-test-l{level}/system.md")));
@@ -2954,14 +3024,42 @@ mod tests {
         Some(prompts.join(format!("{stage}-{suffix}/system.md")))
     }
 
-    /// The skills a role composes. The shipped docs pin `test-execution` to the
-    /// product verification roles; every other role's skill list lives in the
-    /// platform's agent definition, which this repository does not write.
-    fn role_skills(workflow: &str) -> &'static [&'static str] {
-        match workflow {
-            "integration_test" => &["test-execution"],
-            _ => &[],
+    /// The five workflows that write a design space and grade it with the
+    /// review ladder.
+    const DESIGN_WORKFLOWS: &[&str] = &[
+        "requirement_design",
+        "interaction_design",
+        "visual_design",
+        "architecture_design",
+        "detailed_design",
+    ];
+
+    /// The agent roles of a design workflow that the platform completes
+    /// deterministically, so they run no graph (`docs/domain/builtin-workflows.md`,
+    /// "确定性运行时（不调用 LLM）").
+    const DETERMINISTIC_DESIGN_ROLES: &[&str] = &["finalizer", "merge_request_creator"];
+
+    /// The skills a role composes.
+    ///
+    /// The shipped docs pin `test-execution` to the product verification roles.
+    /// A design workflow's designer and level reviewers work through the `arche`
+    /// CLI: their prompts say the workspace and reading discipline live in the
+    /// `arche` skill, and that skill names `shell` (one call returns only the
+    /// first 64 KiB), so those roles need a `capsule shell` even when their own
+    /// prompt never spells the tool name.
+    ///
+    /// The role list is explicit because the platform's agent definitions record
+    /// an empty skill list; a new LLM role in a design workflow therefore has to
+    /// be added here, and the completeness assertion in the test below fails when
+    /// it is not.
+    fn role_skills(workflow: &str, role: &str) -> &'static [&'static str] {
+        if workflow == "integration_test" {
+            return &["test-execution"];
         }
+        if DESIGN_WORKFLOWS.contains(&workflow) && !DETERMINISTIC_DESIGN_ROLES.contains(&role) {
+            return &["arche"];
+        }
+        &[]
     }
 
     /// The complement of `every_role_graph_gets_the_capsule_tools_its_capsules_declare`:
@@ -3007,7 +3105,7 @@ mod tests {
                         .unwrap_or_else(|error| panic!("read {}: {error}", path.display()));
                     sources.push((display(&path), text));
                 }
-                for skill_id in role_skills(id) {
+                for skill_id in role_skills(id, &role.name) {
                     let skill = foundry_agent_runtime::skills::skill(skill_id)
                         .unwrap_or_else(|| panic!("{id}: no shipped skill {skill_id}"));
                     sources.push((format!("skills/{}", skill.id), skill.prompt.to_string()));
@@ -3060,14 +3158,56 @@ mod tests {
              does not declare `capsule shell`:\n{}",
             failures.join("\n")
         );
+
+        // A new LLM role in a design workflow must not fall out of this scan: a
+        // role without a skill list is never checked, so the test would stay
+        // green while the role has no graph. Every agent role that is not a
+        // documented deterministic runtime role has to compose a skill.
+        let mut unaccounted = Vec::new();
+        for workflow in foundry_domain::builtin_workflows() {
+            let id = workflow.id();
+            if !DESIGN_WORKFLOWS.contains(&id) {
+                continue;
+            }
+            for role in &workflow.body_ref().roles {
+                if role.kind != RoleKind::Agent
+                    || DETERMINISTIC_DESIGN_ROLES.contains(&role.name.as_str())
+                {
+                    continue;
+                }
+                if role_skills(id, &role.name).is_empty() {
+                    unaccounted.push(format!("{id}:{}", role.name));
+                }
+            }
+        }
+        assert!(
+            unaccounted.is_empty(),
+            "design-workflow roles with no declared skill list, so their graph and capsule are \
+             never checked: {unaccounted:?}"
+        );
+
         for role in [
             "integration_test:test_l2",
             "integration_test:test_l3",
             "integration_test:test_l4",
             "integration_test:test_l5",
             "integration_test:finalizer",
+            "requirement_design:designer",
+            "requirement_design:l2_reviewer",
+            "requirement_design:l3_reviewer",
+            "requirement_design:l4_reviewer",
+            "requirement_design:l5_reviewer",
+            "interaction_design:designer",
+            "interaction_design:l2_reviewer",
+            "interaction_design:l3_reviewer",
+            "interaction_design:l4_reviewer",
+            "interaction_design:l5_reviewer",
             "visual_design:designer",
             "visual_design:l2_reviewer",
+            "architecture_design:designer",
+            "architecture_design:l2_reviewer",
+            "detailed_design:designer",
+            "detailed_design:l2_reviewer",
         ] {
             assert!(
                 checked.iter().any(|name| name == role),
@@ -3080,9 +3220,8 @@ mod tests {
     /// operations: `prepare_worker` runs the graph and nothing in the runtime
     /// sends a role's stage operation for it. The review ladder
     /// (`review_l2..l5`) and the `design` stage are exactly that shape, and the
-    /// visual/requirement designer and the visual/architecture/detailed
-    /// reviewers ship graphs for them, so each of those graphs has to name the
-    /// operation it sends:
+    /// five design workflows' designers and level reviewers ship graphs for
+    /// them, so each of those graphs has to name the operation it sends:
     ///
     /// - a review graph carries the deterministic decision node
     ///   (`docs/domain/quality-grading.md` §6: no comment approves, a comment
@@ -3093,9 +3232,10 @@ mod tests {
     /// The operation may also come from the role's instructions, but only for a
     /// stage whose prompt tells the model to send it: `integration_test`'s
     /// `test_l2:passed` / `failed` and `finalize:done` are written in the role
-    /// prompts, not in the graphs. A role without a graph is out of scope here
-    /// (it cannot run at all, so its stage has no sender either way); Issue
-    /// `01a2499d` tracks those.
+    /// prompts, not in the graphs. A role without a graph is out of scope here:
+    /// `roles_whose_instructions_need_a_shell_declare_capsule_shell` requires a
+    /// graph for every design-workflow LLM role, so a missing graph fails there
+    /// first.
     #[test]
     fn the_graphs_of_a_single_role_stage_name_the_operation_they_send() {
         use foundry_domain::{RoleKind, TaskWorkflow};
@@ -3197,14 +3337,22 @@ mod tests {
         );
         for role in [
             "requirement_design:designer",
+            "requirement_design:l2_reviewer",
+            "requirement_design:l5_reviewer",
+            "interaction_design:designer",
+            "interaction_design:l2_reviewer",
+            "interaction_design:l5_reviewer",
             "visual_design:designer",
             "visual_design:l2_reviewer",
             "visual_design:l3_reviewer",
             "visual_design:l4_reviewer",
             "visual_design:l5_reviewer",
+            "architecture_design:designer",
+            "architecture_design:l2_reviewer",
             "architecture_design:l3_reviewer",
             "architecture_design:l4_reviewer",
             "architecture_design:l5_reviewer",
+            "detailed_design:designer",
             "detailed_design:l2_reviewer",
             "detailed_design:l3_reviewer",
             "detailed_design:l4_reviewer",
@@ -3215,6 +3363,217 @@ mod tests {
                 "the scan no longer finds {role} as a stage's only agent role: {checked:?}"
             );
         }
+    }
+
+    /// Copy one directory tree, so a test can treat it as the image's
+    /// `FOUNDRY_AGENT_DIR`.
+    fn copy_tree(from: &Path, to: &Path) {
+        std::fs::create_dir_all(to)
+            .unwrap_or_else(|error| panic!("create {}: {error}", to.display()));
+        for entry in std::fs::read_dir(from)
+            .unwrap_or_else(|error| panic!("read {}: {error}", from.display()))
+        {
+            let entry = entry.expect("directory entry");
+            let target = to.join(entry.file_name());
+            if entry.file_type().expect("file type").is_dir() {
+                copy_tree(&entry.path(), &target);
+            } else {
+                std::fs::copy(entry.path(), &target).unwrap_or_else(|error| {
+                    panic!(
+                        "copy {} to {}: {error}",
+                        entry.path().display(),
+                        target.display()
+                    )
+                });
+            }
+        }
+    }
+
+    /// Resolve `..` and `.` lexically: the path may not exist (yet), so
+    /// `canonicalize` is not an option, and the question is only whether the
+    /// path stays inside the agent directory.
+    fn normalize_path(path: &Path) -> PathBuf {
+        use std::path::Component;
+        let mut normalized = PathBuf::new();
+        for component in path.components() {
+            match component {
+                Component::ParentDir => {
+                    normalized.pop();
+                }
+                Component::CurDir => {}
+                other => normalized.push(other.as_os_str()),
+            }
+        }
+        normalized
+    }
+
+    /// The deploy image ships only `agents/`: `deploy/docker/Dockerfile` copies
+    /// that one directory and sets `FOUNDRY_AGENT_DIR`. A graph's `system "..."`
+    /// path is resolved relative to the graph file and nothing rewrites it at
+    /// deploy time, so a prompt that lives outside `agents/` makes the worker
+    /// fail to build the graph in the image - a failure the repository checkout
+    /// cannot show, because `services/control-plane/prompts` sits next to it.
+    ///
+    /// The check is the image, not the checkout: copy `agents/` to a temporary
+    /// directory, require every file-backed `system` path to stay inside the
+    /// copy, and build every graph from there. A prompt that is still outside
+    /// `agents/` fails the first assertion and the build.
+    #[tokio::test]
+    async fn every_graph_builds_from_a_copy_of_the_agent_directory() {
+        let agents = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../agents");
+        let copy = std::env::temp_dir().join(format!("foundry-agentd-image-{}", Uuid::now_v7()));
+        copy_tree(&agents, &copy);
+        let copy_root = std::fs::canonicalize(&copy).expect("resolve the copied agent directory");
+
+        let mut shipped = Vec::new();
+        graph_files(&agents, &mut shipped);
+        let mut graphs = Vec::new();
+        graph_files(&copy, &mut graphs);
+        assert_eq!(
+            graphs.len(),
+            shipped.len(),
+            "the copy of {} does not hold the same graphs",
+            agents.display()
+        );
+        assert!(graphs.len() >= 31, "found {} graphs", graphs.len());
+
+        for graph in graphs {
+            for prompt in graph_prompt_files(&graph) {
+                let resolved = normalize_path(&prompt);
+                assert!(
+                    resolved.starts_with(&copy_root),
+                    "{}: `system` path {} leaves the agent directory, so the image does not \
+                     ship it",
+                    graph.display(),
+                    resolved.display()
+                );
+                assert!(
+                    resolved.is_file(),
+                    "{}: `system` path {} is missing from the image copy",
+                    graph.display(),
+                    resolved.display()
+                );
+            }
+            foundry_agent_runtime::graph_runtime::graph_capsules(&graph)
+                .await
+                .unwrap_or_else(|error| {
+                    panic!(
+                        "{}: the image copy cannot build this graph: {error}",
+                        graph.display()
+                    )
+                });
+        }
+
+        std::fs::remove_dir_all(&copy).expect("cleanup");
+    }
+
+    /// Answer `count` requests with `{"ok":true}` and hand the raw requests back.
+    async fn answer_requests(count: usize) -> (String, tokio::task::JoinHandle<Vec<String>>) {
+        use tokio::io::AsyncWriteExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind the stub listener");
+        let address = listener.local_addr().expect("stub address");
+        let handle = tokio::spawn(async move {
+            let mut requests = Vec::new();
+            for _ in 0..count {
+                let (mut socket, _) = listener.accept().await.expect("accept the request");
+                requests.push(read_http_request(&mut socket).await);
+                let body = "{\"ok\":true}";
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                socket
+                    .write_all(response.as_bytes())
+                    .await
+                    .expect("write the stub response");
+                let _ = socket.shutdown().await;
+            }
+            requests
+        });
+        (format!("http://{address}"), handle)
+    }
+
+    /// Read one HTTP request: the headers, then as many body bytes as
+    /// `content-length` announces.
+    async fn read_http_request(socket: &mut tokio::net::TcpStream) -> String {
+        use tokio::io::AsyncReadExt;
+        let mut data = Vec::new();
+        let mut buffer = [0u8; 4096];
+        loop {
+            let read = socket.read(&mut buffer).await.expect("read the request");
+            if read == 0 {
+                break;
+            }
+            data.extend_from_slice(&buffer[..read]);
+            let text = String::from_utf8_lossy(&data).to_string();
+            let Some(headers_end) = text.find("\r\n\r\n") else {
+                continue;
+            };
+            let content_length = text[..headers_end]
+                .lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("content-length")
+                        .then(|| value.trim().parse::<usize>().ok())?
+                })
+                .unwrap_or(0);
+            if data.len() >= headers_end + 4 + content_length {
+                break;
+            }
+        }
+        String::from_utf8_lossy(&data).to_string()
+    }
+
+    /// A graph node that fails leaves no operation behind, so the task sits in
+    /// its stage for ever unless the runtime reports it. `report_task_failure`
+    /// is that report: one comment carrying the (redacted) reason and the
+    /// platform-level `{stage}:failed`, which parks the task without moving the
+    /// stage. No capsule or podman is involved: the task API is a local stub.
+    #[tokio::test]
+    async fn a_failed_agent_round_reports_a_comment_and_the_failed_operation() {
+        let task_id = Uuid::now_v7();
+        let project_id = Uuid::now_v7();
+        // A command failure can quote a credential, so the comment goes through
+        // the same redaction as the log line. Use a value long enough for
+        // `remember_secret`.
+        let secret = "sk-live-0123456789abcdef0123456789abcdef";
+        remember_secret(secret);
+
+        let (base, handle) = answer_requests(2).await;
+        let client = FoundryClient::new(&base, "token", project_id.to_string());
+        let reason =
+            format!("agent graph error: cannot snapshot the open review comments: {secret}");
+        report_task_failure(&client, task_id, Some("review_l2"), &reason).await;
+        let requests = handle.await.expect("the stub answered");
+
+        assert_eq!(requests.len(), 2, "{requests:?}");
+        assert!(
+            requests[0].starts_with(&format!("POST /api/v1/tasks/{task_id}/comments ")),
+            "{}",
+            requests[0]
+        );
+        assert!(
+            requests[0].contains("review_l2") && requests[0].contains("agent graph error"),
+            "the task comment has to name the stage and the failure: {}",
+            requests[0]
+        );
+        assert!(
+            !requests[0].contains(secret) && requests[0].contains("***"),
+            "the failure comment leaks a secret: {}",
+            requests[0]
+        );
+        assert!(
+            requests[1].starts_with(&format!("POST /api/v1/tasks/{task_id}/operations ")),
+            "{}",
+            requests[1]
+        );
+        assert!(
+            requests[1].contains("\"operation\":\"review_l2:failed\""),
+            "the task has to be parked with the platform-level failed operation: {}",
+            requests[1]
+        );
     }
 
     fn graph_files(dir: &Path, files: &mut Vec<PathBuf>) {

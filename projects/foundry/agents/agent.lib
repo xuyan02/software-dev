@@ -1,4 +1,6 @@
-# The result shape shared by every Foundry agent graph.
+# The result shape the review and design graphs return (`{message}`).
+# A graph that returns `lang.string` instead - `development_iteration/inspector`
+# does - does not use it, even when it imports this library for other defs.
 
 schema foundry.agent.result {
   "type": "object",

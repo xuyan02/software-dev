@@ -20,7 +20,7 @@ def llm foundry.agent.visual.designer {
   output foundry.agent.result
   llm foundry.agent.result
   system "../prompts/context.md"
-  system "../../services/control-plane/prompts/visual-designer/system.md"
+  system "../prompts/control-plane/visual-designer/system.md"
   user lang.string """
   {{input}}
   """

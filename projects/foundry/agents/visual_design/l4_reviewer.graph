@@ -40,7 +40,7 @@ def llm foundry.agent.visual.l4reviewer {
   output foundry.agent.result
   llm foundry.agent.result
   system "../prompts/context.md"
-  system "../../services/control-plane/prompts/visual-l4-reviewer/system.md"
+  system "../prompts/control-plane/visual-l4-reviewer/system.md"
   user lang.string """
   {{input}}
   """

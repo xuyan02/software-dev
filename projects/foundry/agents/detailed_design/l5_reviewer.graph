@@ -41,7 +41,7 @@ def llm foundry.agent.detail.l5reviewer {
   output foundry.agent.result
   llm foundry.agent.result
   system "../prompts/context.md"
-  system "../../services/control-plane/prompts/detail-l5-reviewer/system.md"
+  system "../prompts/control-plane/detail-l5-reviewer/system.md"
   user lang.string """
   {{input}}
   """

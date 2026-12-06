@@ -30,7 +30,7 @@ check:
     bash ../../scripts/check-all.sh
 
 # The control plane starts `foundry-agentd` from its own directory, so both
-# binaries have to exist before it runs (README "本地启动").
+# binaries have to exist before it runs (README "快速开始").
 run:
     cargo build --bins
     cargo run -p foundry-control-plane
