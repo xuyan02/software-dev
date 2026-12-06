@@ -1095,7 +1095,7 @@ pub fn find(dir: &Path, kind: PackKind, hash: Hash32) -> Result<Option<Vec<u8>>>
 /// This is [`find`] for a caller that is answering with the record: what it holds of the
 /// record at one time is one piece, not the whole payload, and a caller that has decided the
 /// record is not one it will carry answers `false` to a piece - no room for it, or larger
-/// than one answer may be - and the read stops there ([`PackIndex::read_payload_into`]).
+/// than one answer may be - and the read stops there (see `PackIndex::read_payload_into`).
 /// The record is the first pack that names it, in the order of the set, and a name no pack
 /// holds any more answers `false` like [`find`] answers `None`.
 pub fn find_into(

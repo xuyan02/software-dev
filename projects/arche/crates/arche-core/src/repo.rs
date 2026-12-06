@@ -514,11 +514,12 @@ impl ListField {
 
 /// The kind of record a record path names, and the hash that name spells.
 ///
-/// Every record tree is content addressed and every record name is a hash: an
-/// object, symbol or commit is stored under the hash of its content and a pack
-/// under the hash of the bytes it was written from. The name is the only thing
-/// that points at a record, so the pair is what a record that arrives from another
-/// end is checked against before it is stored under it.
+/// Every record tree is content addressed and every record name is a hash: an object, symbol
+/// or commit is stored under the hash of its content, and a pack under the name of the
+/// record set it holds - which is not the hash of the file's bytes, see
+/// [`crate::pack::record_set_name`]. The name is the only thing that points at a record, so
+/// the pair is what a record that arrives from another end is checked against before it is
+/// stored under it.
 fn record_path_name(relative: &str) -> Result<(PackKind, Hash32)> {
     let kind = if relative.starts_with("objects/") {
         PackKind::Object

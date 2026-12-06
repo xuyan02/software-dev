@@ -1,3 +1,19 @@
+//! Object records: what each object writes, and how an older record is read.
+//!
+//! A record is the object kind and record version carried by the envelope, followed by the
+//! fields `ObjectCodec::save` writes in the order `ObjectCodec::load_into` reads them. The
+//! envelope itself belongs to the store and not to this module: a loose file has a magic,
+//! a pack entry does not, which is why the codec only sees a [`crate::data::InputObject`]
+//! or [`crate::data::OutputObject`] and never raw record bytes.
+//!
+//! The version is chosen per kind (`crate::object::object_version`), and a reader
+//! normalizes every older version into the current inline form, so a loaded object always
+//! has the same shape whatever version its record was written at. The v1 records keep the
+//! fields that are now inline text, paragraph and topic lists as references to child
+//! objects; `load_v1` resolves them through the store, and that walk is depth-limited
+//! (`MAX_LEGACY_DOCUMENT_DEPTH`) because the length of the chain is chosen by whichever
+//! repository sent the record.
+
 use anyhow::{Result, bail};
 use base64::Engine;
 use sha2::{Digest, Sha256};
@@ -456,6 +472,12 @@ impl Object {
         }
     }
 
+    /// Write this object's record into `store` and answer the name it is stored under.
+    ///
+    /// The record is written at the version `object_version(kind)` names, the object hash is
+    /// the hash of the bytes [`Self::write`] produced, and the store publishes the record
+    /// under that name - which is the value returned. This is [`Self::write`] plus a store
+    /// to publish into.
     pub fn save(&self, store: &dyn Store) -> Result<ObjectHash> {
         let mut output = store.create_object(object_version(self.kind()), self.kind())?;
         let hash = ObjectHash(self.write(output.as_mut())?);
@@ -540,13 +562,15 @@ impl Object {
         Ok(sink.into_symbols())
     }
 
+    /// The name this object's record earns, computed without storing anything.
+    ///
+    /// The name is `compute_object_hash(object_version(kind))`: [`Self::save`] writes a
+    /// record at that version, and [`crate::store::object_record_name`] hashes the payload
+    /// with the version it reads out of the record header. A name computed at any other
+    /// version is one the repository never stores, so a caller comparing this value with a
+    /// record name would never match - which is why the version is taken from the kind here
+    /// rather than from the caller.
     pub fn compute_object_hash(&self) -> Hash32 {
-        // The name an object earns is `compute_object_hash(object_version(kind))`:
-        // `Object::save` writes a record at that version, and
-        // `store::object_record_name` hashes the payload with the version it reads
-        // out of the record header. Hashing with any other version produces a
-        // name the repository never stores, so a caller comparing this value with
-        // a record name would never match.
         let version = object_version(self.kind());
         match self {
             Self::TechnicalRoot(value) => value.compute_object_hash(version),

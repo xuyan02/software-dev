@@ -11,8 +11,16 @@ use crate::source::{SourcePath, SourceSpan};
 /// files have a magic, while pack entries do not. The codec then reads only
 /// object fields; it never sees raw record bytes or magic.
 pub trait InputObject {
+    /// The record version the backend read from the envelope (the store owns it, the codec
+    /// only asks).
     fn version(&self) -> u8;
+    /// The object kind the backend read from the envelope, which decides how the codec
+    /// reads the fields that follow.
     fn kind(&self) -> ObjectKind;
+    /// How many bytes of the record are still unread.
+    ///
+    /// [`Self::bounded_count`] uses it to refuse a count the remaining bytes cannot hold;
+    /// it is the same number a [`crate::codec::Reader`] would answer.
     fn remaining(&self) -> usize;
 
     fn u8(&mut self) -> Result<u8>;
@@ -64,6 +72,12 @@ pub trait InputObject {
         })
     }
 
+    /// Called once the codec has read every field of the record.
+    ///
+    /// Like [`crate::codec::Reader::finish`], an implementation must refuse a record that
+    /// still has bytes left: a record with a tail is not the record its name was computed
+    /// from, and accepting it here while the `Reader` path rejects the same bytes would give
+    /// one record two answers depending on the store that read it.
     fn finish(&self) -> Result<()>;
 }
 
@@ -73,7 +87,10 @@ pub trait InputObject {
 /// backend needs, including a loose-file magic when applicable, and stores the
 /// record under the object hash computed by the codec.
 pub trait OutputObject {
+    /// The record version to write into the envelope.
     fn version(&self) -> u8;
+    /// The object kind to write into the envelope; it is also what decides the version
+    /// [`Self::version`] has to return, since a record's name is computed from it.
     fn kind(&self) -> ObjectKind;
 
     fn u8(&mut self, value: u8);
@@ -109,5 +126,11 @@ pub trait OutputObject {
         self.u32(value.end);
     }
 
+    /// Publish the finished record and the envelope it wrote.
+    ///
+    /// `object_hash` is the name the codec already computed for the bytes it wrote
+    /// ([`crate::object::Object::write`]'s result): an implementation stores the record under
+    /// exactly that name and must not compute a name of its own, because a second answer
+    /// would put the record under a name its content does not hash to.
     fn commit(self: Box<Self>, object_hash: ObjectHash) -> Result<()>;
 }

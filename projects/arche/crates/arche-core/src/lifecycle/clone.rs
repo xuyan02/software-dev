@@ -13,7 +13,7 @@ use crate::util::{
 ///
 /// [`crate::lifecycle::claim::Initialisation`]'s lease covers the build alone: a clone does its transfer, the
 /// branches it completes and the refs it points after it, in a directory that already
-/// holds a repository ([`Occupancy::Repository`]) and carries no `init.lock`, which is
+/// holds a repository ([`crate::lifecycle::claim::Occupancy::Repository`]) and carries no `init.lock`, which is
 /// the longest and most killable part of a clone. This lease is what tells that window
 /// apart from a finished clone. See [`CloneLease`].
 ///
@@ -118,8 +118,8 @@ impl CloneLease {
 /// [`clone_leftover`] reads a free lease that does not say [`CLONE_FINISHED`] as "the
 /// clone that made this directory was killed and the directory is still its work". That is
 /// an answer about a clone, so it stops being true as soon as the directory is something
-/// else's: a build that fills it ([`Initialisation::fill`]), or any command that opens the
-/// repository in it ([`Repository::open`] - `arche fetch`, `arche pull`,
+/// else's: a build that fills it ([`crate::lifecycle::claim::Initialisation::fill`]), or any command that opens the
+/// repository in it ([`crate::object::repo::Repository::open`] - `arche fetch`, `arche pull`,
 /// `arche commit push`, `arche status`, `gc`). Nothing else takes the marker down, so
 /// without this the marker of one killed clone outlives every later use of the directory,
 /// and the next `arche clone` pointed at it takes the whole repository back as that
@@ -155,7 +155,7 @@ pub(crate) fn forget_clone_leftover(dir: &Path) {
 ///
 /// The marker alone is not a claim on a directory: it says a clone was there, and it is free from
 /// the moment the clone's build ended, while a directory is filled by taking `init.lock`
-/// ([`Initialisation::claim`]), which never looks at the marker. A caller that removed the
+/// ([`crate::lifecycle::claim::Initialisation::claim`]), which never looks at the marker. A caller that removed the
 /// directory on the marker alone therefore deleted the `.arche` an initialisation was filling - it
 /// went on writing into a directory that was being emptied, and both sides reported success - and
 /// the hold that would have kept it out is this value's.
@@ -174,7 +174,7 @@ pub(crate) fn forget_clone_leftover(dir: &Path) {
 pub(crate) struct CloneLeftover {
     /// The claim's lease on the directory, held while the leftover's caller takes the directory
     /// back: it is the name an initialisation takes a directory with, so a directory this value
-    /// holds is nobody else's ([`Initialisation::claim`]).
+    /// holds is nobody else's ([`crate::lifecycle::claim::Initialisation::claim`]).
     claim: Lease,
     /// The use of the directory, taken alone: a command that opened the repository in it is working
     /// in it right now, and it is emptied under nobody ([`UseOfADirectory`]).
@@ -193,7 +193,7 @@ impl CloneLeftover {
     /// directory that is going away.
     ///
     /// The removal is [`take_the_directory_away`]: the tree is moved away in one step and emptied
-    /// under the name it was moved to, so a kill during it leaves a name [`sweep_taken_back`]
+    /// under the name it was moved to, so a kill during it leaves a name [`crate::lifecycle::removal::sweep_taken_back`]
     /// collects, and never a `.arche` that lost a prefix of itself.
     ///
     /// A removal that could not move the tree out of the way leaves the directory and the claim's
@@ -268,7 +268,7 @@ impl CloneLeftover {
 /// ([`take_the_directory_away`]), so the names in it go with it and a claim or a command that
 /// started in the middle would be working in a directory that is no longer there. The use is held
 /// alone for the whole of it, and a claim takes it shared before it publishes a name
-/// ([`Initialisation::claim`]).
+/// ([`crate::lifecycle::claim::Initialisation::claim`]).
 pub(crate) fn clone_leftover(dir: &Path) -> Result<Option<CloneLeftover>> {
     let marker = dir.join(CLONE_LEASE);
     if !dir.is_dir() || !marker.is_file() {

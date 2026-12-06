@@ -1,3 +1,17 @@
+//! Constructors for the domain objects, one per object kind.
+//!
+//! Each function fills the fields of one record in the order `io.rs` writes and reads them,
+//! so it can be read next to the `save` and `load_v*` of that module. Identity is the three
+//! qname symbols (`qname`, `name`, `parent`) for most kinds; the document and part kinds
+//! take a store and a parent qname instead and intern their own identity
+//! ([`crate::object::construct`] has both shapes).
+//!
+//! Constructing an object does not store it: the caller saves it and gets its object hash
+//! back ([`crate::object::Object::save`]).
+
+// The parameter lists are long on purpose: the arguments are the record's fields in record
+// order, so a constructor reads against the `save`/`load_v*` it belongs with. Grouping them
+// into a builder would hide that correspondence and add a type the record does not have.
 #![allow(clippy::too_many_arguments)]
 
 use anyhow::Result;
@@ -33,6 +47,10 @@ pub(crate) fn new_identity(
 }
 
 impl Object {
+    /// A new object of `kind` with every field empty.
+    ///
+    /// This is what a reader starts from ([`Object::load`]) before it fills the fields from a
+    /// record; a caller that builds an object uses one of the constructors below instead.
     pub fn alloc(kind: ObjectKind) -> Self {
         match kind {
             ObjectKind::TechnicalRoot => Self::TechnicalRoot(TechnicalRoot::default()),
@@ -109,6 +127,7 @@ impl Object {
         }
     }
 
+    /// A project root: its identity, and the `document` object that carries its text.
     pub fn new_project_root(
         qname: SymbolHash,
         name: SymbolHash,
@@ -123,6 +142,7 @@ impl Object {
         })
     }
 
+    /// A project document: its identity, and the `document` object holding its content.
     pub fn new_project_document(
         qname: SymbolHash,
         name: SymbolHash,
@@ -137,6 +157,8 @@ impl Object {
         })
     }
 
+    /// A technical root: its identity, and the object lists of its `files`, `directories`,
+    /// `namespaces` and `systems`.
     pub fn new_technical_root(
         qname: SymbolHash,
         name: SymbolHash,
@@ -157,6 +179,8 @@ impl Object {
         })
     }
 
+    /// A requirement root: its identity, and the object lists of its `users`, `stories` and
+    /// `systems`.
     pub fn new_requirement_root(
         qname: SymbolHash,
         name: SymbolHash,
@@ -175,6 +199,8 @@ impl Object {
         })
     }
 
+    /// A concept directory: its identity, and the object lists of its child `directories`
+    /// and `concepts`.
     pub fn new_concept_directory(
         qname: SymbolHash,
         name: SymbolHash,
@@ -191,6 +217,14 @@ impl Object {
         })
     }
 
+    /// A technical system: its identity (`qname`, `name`, `parent`), the object lists of its
+    /// `members`, `modules`, `layers`, `constants` and `variables`, its `position` in the
+    /// tree, the free-text fields (`responsibilities`, `non_responsibilities`, `features`,
+    /// `non_features`, `invariants`, `constraints`, `design_principles`,
+    /// `external_dependencies`) and the two topic lists (`usage`, `design_points`).
+    ///
+    /// The order is the field order of the record, so this reads next to the `save` and
+    /// `load_v*` of `io.rs`.
     pub fn new_technical_system(
         qname: SymbolHash,
         name: SymbolHash,
@@ -235,6 +269,11 @@ impl Object {
         })
     }
 
+    /// A technical module: its identity, the object lists of its `members`, `constants` and
+    /// `variables`, the symbol list of the `dependencies` it names, its `position`, the
+    /// free-text fields (`responsibilities`, `non_responsibilities`, `features`,
+    /// `non_features`, `invariants`, `constraints`, `design_principles`) and the two topic
+    /// lists (`usage`, `design_points`).
     pub fn new_technical_module(
         qname: SymbolHash,
         name: SymbolHash,
@@ -275,6 +314,9 @@ impl Object {
         })
     }
 
+    /// The repository's root object: its identity (without a parent), the git commit of the
+    /// source tree it was built from (`source_commit`), and the object lists of the
+    /// `technical`, `requirement`, `concept` and `interaction` trees.
     pub fn new_root(
         qname: SymbolHash,
         name: SymbolHash,
@@ -295,6 +337,7 @@ impl Object {
         })
     }
 
+    /// An object list: its identity and the `items` it holds, in order.
     pub fn new_object_list(
         qname: SymbolHash,
         name: SymbolHash,
@@ -309,6 +352,11 @@ impl Object {
         })
     }
 
+    /// A text document with `content` as its text.
+    ///
+    /// `qname`, `name` and `parent` are interned from `parent_qname` and `name` (a random
+    /// name when `name` is `None`), so the caller gives the parent's qname rather than
+    /// three symbols.
     pub fn new_document_text(
         store: &dyn Store,
         parent_qname: &str,
@@ -324,6 +372,7 @@ impl Object {
         }))
     }
 
+    /// A document list: its identity and the `items` (document objects) it holds, in order.
     pub fn new_document_list(
         qname: SymbolHash,
         name: SymbolHash,
@@ -338,6 +387,8 @@ impl Object {
         })
     }
 
+    /// A paragraph list: its identity and the `items` (text documents, one per paragraph) it
+    /// holds, in order.
     pub fn new_document_paragraph_list(
         qname: SymbolHash,
         name: SymbolHash,
@@ -352,6 +403,11 @@ impl Object {
         })
     }
 
+    /// A topic in a document: its identity, its `title`, and the `body` object holding the
+    /// topic's text.
+    ///
+    /// `qname`, `name` and `parent` are interned from `parent_qname` and `name` (a random
+    /// name when `name` is `None`).
     pub fn new_document_topic(
         store: &dyn Store,
         parent_qname: &str,
@@ -369,6 +425,10 @@ impl Object {
         }))
     }
 
+    /// A code block: its identity, the `language` it is written in and its `source`.
+    ///
+    /// `qname`, `name` and `parent` are interned from `parent_qname` and `name` (a random
+    /// name when `name` is `None`).
     pub fn new_document_code(
         store: &dyn Store,
         parent_qname: &str,
@@ -386,6 +446,7 @@ impl Object {
         }))
     }
 
+    /// A Mermaid diagram: its identity and its `source`.
     pub fn new_document_mermaid(
         qname: SymbolHash,
         name: SymbolHash,
@@ -400,6 +461,10 @@ impl Object {
         })
     }
 
+    /// An HTML block: its identity and its `source`.
+    ///
+    /// `qname`, `name` and `parent` are interned from `parent_qname` and `name` (a random
+    /// name when `name` is `None`).
     pub fn new_document_html(
         store: &dyn Store,
         parent_qname: &str,
@@ -415,6 +480,10 @@ impl Object {
         }))
     }
 
+    /// An image: its identity, its `media_type` and the encoded `data`.
+    ///
+    /// `qname`, `name` and `parent` are interned from `parent_qname` and `name` (a random
+    /// name when `name` is `None`).
     pub fn new_document_image(
         store: &dyn Store,
         parent_qname: &str,
@@ -432,6 +501,8 @@ impl Object {
         }))
     }
 
+    /// A concept: its identity, the `display_name` shown for it, and the `explanation`
+    /// paragraphs that describe it.
     pub fn new_concept(
         qname: SymbolHash,
         name: SymbolHash,
@@ -448,6 +519,9 @@ impl Object {
         })
     }
 
+    /// A requirement user: its identity, its `display_name`, the profile fields (`age`,
+    /// `occupation`, `situations`, `hobbies`, `needs`), its `priority` level and the
+    /// `stories` it appears in.
     pub fn new_requirement_user(
         qname: SymbolHash,
         name: SymbolHash,
@@ -476,6 +550,10 @@ impl Object {
         })
     }
 
+    /// A requirement story: its identity, its `display_name`, what has to hold before it
+    /// (`preconditions`), its `frequency` level, the `narrative` object, the `requirement`
+    /// lines it asks for, the requirement symbols it `supporters` and `functions`, and its
+    /// `protagonist`.
     pub fn new_requirement_story(
         qname: SymbolHash,
         name: SymbolHash,
@@ -504,6 +582,8 @@ impl Object {
         })
     }
 
+    /// A requirement system: its identity, its `display_name`, its `position`, its
+    /// `app_form`, the `users` it serves and the object list of its `modules`.
     pub fn new_requirement_system(
         qname: SymbolHash,
         name: SymbolHash,
@@ -526,6 +606,8 @@ impl Object {
         })
     }
 
+    /// A requirement module: its identity, its `display_name`, its `position`, and the object
+    /// list of its `functions`.
     pub fn new_requirement_module(
         qname: SymbolHash,
         name: SymbolHash,
@@ -544,6 +626,9 @@ impl Object {
         })
     }
 
+    /// A requirement function: its identity, its `display_name`, its `function_type` level,
+    /// its `position`, and the free-text fields (`preconditions`, `inputs`, `outputs`,
+    /// `effects`).
     pub fn new_requirement_function(
         qname: SymbolHash,
         name: SymbolHash,
@@ -570,6 +655,8 @@ impl Object {
         })
     }
 
+    /// A technical directory: its identity, the source `path` it stands for, the object list
+    /// of its `children` and its `position`.
     pub fn new_technical_directory(
         qname: SymbolHash,
         name: SymbolHash,
@@ -588,6 +675,8 @@ impl Object {
         })
     }
 
+    /// A technical file: its identity, the source `path` it stands for, the object list of
+    /// the `entities` in it and its `position`.
     pub fn new_technical_file(
         qname: SymbolHash,
         name: SymbolHash,
@@ -606,6 +695,8 @@ impl Object {
         })
     }
 
+    /// A technical layer: its identity, the object list of its `members`, the `dependencies`
+    /// it names and its `position`.
     pub fn new_technical_layer(
         qname: SymbolHash,
         name: SymbolHash,
@@ -624,6 +715,8 @@ impl Object {
         })
     }
 
+    /// A technical namespace: its identity, the object lists of its `children`, `entities`,
+    /// `constants` and `variables`, and its `position`.
     pub fn new_technical_namespace(
         qname: SymbolHash,
         name: SymbolHash,
@@ -646,6 +739,13 @@ impl Object {
         })
     }
 
+    /// A technical class: its identity (`qname`, `name`, `parent`), the `namespace`, `file`
+    /// and `module` it belongs to, its source `span`, its `superclass`, `interfaces` and
+    /// `mixins`, its explicit and implicit `dependencies`, the object lists of its
+    /// `methods`, `types`, `parts`, `constants`, `members` and `properties`, its `position`,
+    /// the free-text fields (`responsibilities`, `non_responsibilities`, `features`,
+    /// `non_features`, `invariants`, `constraints`, `design_principles`) and the two topic
+    /// lists (`usage`, `design_points`).
     pub fn new_technical_class(
         qname: SymbolHash,
         name: SymbolHash,
@@ -708,6 +808,9 @@ impl Object {
         })
     }
 
+    /// A technical struct: its identity, its `namespace`, `file` and `module`, its source
+    /// `span`, the `dependencies` it names, the object lists of its `methods`, `types`,
+    /// `constants` and `members`, its `position` and its `invariants`.
     pub fn new_technical_struct(
         qname: SymbolHash,
         name: SymbolHash,
@@ -742,6 +845,9 @@ impl Object {
         })
     }
 
+    /// A technical enum: its identity, its `namespace`, `file` and `module`, its source
+    /// `span`, the `dependencies` it names, the object list of its `values` and its
+    /// `position`.
     pub fn new_technical_enum(
         qname: SymbolHash,
         name: SymbolHash,
@@ -768,6 +874,11 @@ impl Object {
         })
     }
 
+    /// A technical interface: its identity, its `namespace`, `file` and `module`, its source
+    /// `span`, the interface it `extends`, the `dependencies` it names, the object list of
+    /// its `methods`, its `position`, the free-text fields (`responsibilities`,
+    /// `non_responsibilities`, `features`, `non_features`, `invariants`) and the two topic
+    /// lists (`usage`, `design_points`).
     pub fn new_technical_interface(
         qname: SymbolHash,
         name: SymbolHash,
@@ -810,6 +921,10 @@ impl Object {
         })
     }
 
+    /// A technical method: its identity, its source `span`, its modifiers (`is_static`,
+    /// `is_async`, `is_abstract`, `is_const`), the method it `overrides`, its explicit and
+    /// implicit `dependencies`, its `position`, the object lists of its `arguments` and
+    /// `return_value`, and the two topic lists (`usage`, `design_points`).
     pub fn new_technical_method(
         qname: SymbolHash,
         name: SymbolHash,
@@ -848,6 +963,10 @@ impl Object {
         })
     }
 
+    /// A technical function: its identity, its `namespace`, `file` and `module`, its source
+    /// `span`, its `is_async` modifier, its explicit and implicit `dependencies`, its
+    /// `position`, the object lists of its `arguments` and `return_value`, and the two topic
+    /// lists (`usage`, `design_points`).
     pub fn new_technical_function(
         qname: SymbolHash,
         name: SymbolHash,
@@ -884,6 +1003,12 @@ impl Object {
         })
     }
 
+    /// A technical mixin: its identity, its `namespace`, `file` and `module`, its source
+    /// `span`, the classes it can be applied `on`, its `superclass`, `interfaces` and
+    /// `mixins`, its explicit and implicit `dependencies`, the object lists of its `methods`
+    /// and `types`, its `position`, the free-text fields (`responsibilities`,
+    /// `non_responsibilities`, `features`, `non_features`, `invariants`) and the two topic
+    /// lists (`usage`, `design_points`).
     pub fn new_technical_mixin(
         qname: SymbolHash,
         name: SymbolHash,
@@ -936,6 +1061,11 @@ impl Object {
         })
     }
 
+    /// A technical part of a class: its identity, its source `span`, its explicit and implicit
+    /// `dependencies`, and the object lists of its `members`, `methods` and `types`.
+    ///
+    /// `qname`, `name` and `parent` are interned from `parent_qname` and `name` (a random
+    /// name when `name` is `None`).
     pub fn new_technical_part(
         store: &dyn Store,
         parent_qname: &str,
@@ -961,6 +1091,8 @@ impl Object {
         }))
     }
 
+    /// A technical variable: its identity, its source `span`, its type (`ty`) and its
+    /// `position`.
     pub fn new_technical_variable(
         qname: SymbolHash,
         name: SymbolHash,
@@ -979,6 +1111,8 @@ impl Object {
         })
     }
 
+    /// A technical constant: its identity, its source `span`, its type (`ty`) and its
+    /// `position`.
     pub fn new_technical_constant(
         qname: SymbolHash,
         name: SymbolHash,
@@ -997,6 +1131,8 @@ impl Object {
         })
     }
 
+    /// A technical member (a field): its identity, its source `span`, its type (`ty`), its
+    /// modifiers (`is_static`, `is_const`) and its `position`.
     pub fn new_technical_member(
         qname: SymbolHash,
         name: SymbolHash,
@@ -1019,6 +1155,8 @@ impl Object {
         })
     }
 
+    /// A technical property: its identity, its type (`ty`), the spans of its `getter` and
+    /// `setter`, and its `position`.
     pub fn new_technical_property(
         qname: SymbolHash,
         name: SymbolHash,
@@ -1039,6 +1177,7 @@ impl Object {
         })
     }
 
+    /// A technical enum value: its identity, its source `span` and its `position`.
     pub fn new_technical_enum_value(
         qname: SymbolHash,
         name: SymbolHash,
@@ -1055,6 +1194,8 @@ impl Object {
         })
     }
 
+    /// A technical argument of a method or function: its identity, its source `span`, its
+    /// type (`ty`) and its `position`.
     pub fn new_technical_argument(
         qname: SymbolHash,
         name: SymbolHash,
@@ -1073,6 +1214,8 @@ impl Object {
         })
     }
 
+    /// A return value of a method or function: its identity, its source `span`, its type
+    /// (`ty`) and its `position`.
     pub fn new_technical_return_value(
         qname: SymbolHash,
         name: SymbolHash,
