@@ -23,7 +23,11 @@ cargo test --workspace
 # deny.toml (licenses, advisories, dependency directions) is policy, not
 # documentation: it only holds if a gate reads it. `cargo deny check` cannot see
 # a member the file never mentions, so the coverage of the layer lists is
-# checked separately.
+# checked separately, and the manifest shapes that check reads are enumerated
+# there; the self-test pins one fixture per shape it covers, so a hole in one of
+# those shapes fails here instead of leaving the lists green. The self-test's
+# header lists what it and the check it runs need.
+scripts/check-deny-coverage-selftest.sh
 scripts/check-deny-coverage.sh
 cargo deny check
 

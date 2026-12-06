@@ -1046,3 +1046,22 @@ async fn a_page_of_actors_is_answered_for_the_whole_page_at_once() {
     assert_eq!(grouped.get(&first.id).map(Vec::len), Some(1));
     assert_eq!(grouped.get(&second.id).map(Vec::len), Some(0));
 }
+
+/// A duplicate task id is a conflict, not a storage failure.
+///
+/// `tasks.id` is a primary key; Postgres answers the duplicate with 23505, which the adapter
+/// maps to `RepoError::Duplicate` and the service turns into 409. `Backend` here made the same
+/// write a 500 (`app/src/task/service.rs`: `From<RepoError> for TaskDispatchError`), so a
+/// retried create answered differently on the two adapters.
+#[tokio::test]
+async fn a_duplicate_task_id_is_a_conflict() {
+    let (store, project) = store_with_project().await;
+    let task = running_task(project.id, None, "development_iteration", "working");
+    TaskRepository::insert(&*store, &task, &[], &[])
+        .await
+        .unwrap();
+    assert!(matches!(
+        TaskRepository::insert(&*store, &task, &[], &[]).await,
+        Err(RepoError::Duplicate(_))
+    ));
+}
