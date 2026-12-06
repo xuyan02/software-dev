@@ -10,9 +10,10 @@
 # in both and could not be checked from either. They live here instead, so each
 # script keeps only its own policy (what to report, what to refuse).
 #
-# Sourced, not executed: the callers set `set -eu`, and every function here is
-# written to return the same status they would have read from the command they
-# used to run inline.
+# Sourced, not executed: the callers set `set -eu`. `sshd_effective_dump` is the
+# only function that forwards a status from `sshd` - its exit code says whether
+# sshd answered; the rest are pure filters over stdin or files, so their status
+# only describes the filter, never whether sshd answered.
 
 # Name of the key command, and the line that names it. `sshd` reads the first
 # AuthorizedKeysCommand it obtains per Match block, so a host with two of these
