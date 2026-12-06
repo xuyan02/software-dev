@@ -3,12 +3,14 @@
 //! Every `parse_*` here answers without reporting an error, because the values come from
 //! console selects that are generated from these same lists: most return the default variant of
 //! their enum, while `parse_issue_severity` returns `None` for an unknown value (the severity is
-//! optional, so "not set" must stay distinguishable from a concrete level). The strict
-//! counterparts are the `FromStr` parsers: `dto/tasks.rs` parses
-//! `TaskState`/`TaskDispatchState` that way and `dto/projects.rs` parses `CapsuleProfile` that
-//! way, so a bad value there is an error. `parse_workflow_scope` and `parse_version_ref`
-//! (`dto/workflows.rs`) are the same kind of tolerant mapping; they live next to the workflow
-//! forms that use them.
+//! optional, so "not set" must stay distinguishable from a concrete level).
+//!
+//! The strict counterpart is `dto/tasks.rs`, which parses `TaskState`/`TaskDispatchState` through
+//! `FromStr` and propagates the error, so a bad value there fails the request. Not every
+//! `FromStr` use is strict: `dto/projects.rs`'s `ProjectUpdateForm` calls `.parse().ok()` on
+//! `test_capsule`/`development_concurrency`, so a bad value there is dropped like the tolerant
+//! mappings here. `parse_workflow_scope` and `parse_version_ref` (`dto/workflows.rs`) are the
+//! same kind of tolerant mapping; they live next to the workflow forms that use them.
 
 use fornax_domain::{
     AccountKind, AccountRole, AccountStatus, IssueKind, IssueSeverity, IssueSourceKind,
