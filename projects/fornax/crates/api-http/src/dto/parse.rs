@@ -1,9 +1,26 @@
-//! The one place a wire string becomes a domain enum.
+//! Tolerant wire-string to domain-enum mappings.
+//!
+//! Every `parse_*` here answers without reporting an error, because the values come from
+//! console selects that are generated from these same lists: most return the default variant of
+//! their enum, while `parse_issue_severity` returns `None` for an unknown value (the severity is
+//! optional, so "not set" must stay distinguishable from a concrete level).
+//!
+//! The strict counterpart is `dto/tasks.rs`, which parses `TaskState`/`TaskDispatchState` through
+//! `FromStr` and propagates the error, so a bad value there fails the request. Not every
+//! `FromStr` use is strict: `dto/projects.rs`'s `UpdateProjectForm` calls `.parse().ok()` on
+//! `test_capsule`/`development_concurrency`, so a bad value there is dropped like the tolerant
+//! mappings here. `parse_workflow_scope` and `parse_version_ref` (`dto/workflows.rs`) are the
+//! same kind of tolerant mapping; they live next to the workflow forms that use them.
 
 use fornax_domain::{
     AccountKind, AccountRole, AccountStatus, IssueKind, IssueSeverity, IssueSourceKind,
     IssueStatus, ProjectRole, ProjectStatus,
 };
+
+/// `fallback` when `value` is empty, otherwise `value` unchanged.
+///
+/// Unlike `text::optional_text` this does not trim and returns a `String` rather than an
+/// `Option`: it is for form fields whose empty submission means "use this default label".
 pub(crate) fn default_if_empty(value: &str, fallback: &str) -> String {
     if value.is_empty() {
         fallback.to_string()

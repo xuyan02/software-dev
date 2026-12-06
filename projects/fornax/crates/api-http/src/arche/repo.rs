@@ -1,17 +1,19 @@
-//! Read-only access to an Arche v2 design repository for the console.
+//! Read-only access to an Arche design repository for the console.
 //!
 //! Arche stores documents as object fields and keeps comments outside the
-//! versioned graph. This module maps that model onto the console's existing
-//! read types so the v1 and v2 repositories can be served by the same
-//! `ArcheAccess` surface while projects migrate.
+//! versioned graph. This module maps that object model onto the console's read
+//! types (`ArcheOverview`, `ArcheDetail`, `ArcheSection`, …), which
+//! `super::ArcheAccess` serves to routes.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+use arche_core::repo::DocFieldValue;
 use arche_core::{
-    CommentFilter, Commit, CommitHash, Object, ObjectHash, PropertyAccess, PropertyValue,
-    Repository, SymbolHash, frequency_display, function_type_display, priority_display,
+    CommentFilter, Commit, CommitHash, GitCommit, Object, ObjectHash, PropertyAccess,
+    PropertyValue, Repository, SymbolHash, frequency_display, function_type_display,
+    priority_display,
 };
 use fornax_domain::{
     MergeRequestChange, MergeRequestChangeStatus, MergeRequestDiff, MergeRequestFieldChange,
@@ -22,8 +24,6 @@ use fornax_web::{
 use sha2::{Digest, Sha256};
 
 use super::{ArcheAccess, language_for_path, read_blob, source_lines};
-
-const ZERO_HEX: &str = "0000000000000000000000000000000000000000000000000000000000000000";
 
 fn open(path: &Path) -> Result<Repository, String> {
     Repository::open(path).map_err(|error| error.to_string())
@@ -38,7 +38,12 @@ fn commit_of(repo: &Repository, branch: &str) -> Result<Option<(CommitHash, Comm
     Ok(Some((hash, commit)))
 }
 
-fn symbol(repo: &Repository, value: SymbolHash) -> String {
+/// Resolve a symbol hash to its qname text.
+///
+/// Returns an empty string when the hash is zero or when the repository no longer resolves it:
+/// the callers treat the empty string as "this object has no qname" (the tree walk drops such
+/// objects), which is why this is a plain `String` rather than a `Result`.
+fn resolve_qname(repo: &Repository, value: SymbolHash) -> String {
     if value.is_zero() {
         String::new()
     } else {
@@ -72,14 +77,14 @@ fn name_of(repo: &Repository, object: &Object, qname: &str) -> String {
     if name.is_zero() {
         local_part(qname)
     } else {
-        symbol(repo, name)
+        resolve_qname(repo, name)
     }
 }
 
 fn source_info(repo: &Repository, object: &Object) -> (String, u32, u32) {
     match object {
-        Object::TechnicalDirectory(value) => (symbol(repo, value.source().path), 0, 0),
-        Object::TechnicalFile(value) => (symbol(repo, value.source().path), 0, 0),
+        Object::TechnicalDirectory(value) => (resolve_qname(repo, value.source().path), 0, 0),
+        Object::TechnicalFile(value) => (resolve_qname(repo, value.source().path), 0, 0),
         Object::TechnicalClass(value) => span(repo, value.source()),
         Object::TechnicalStruct(value) => span(repo, value.source()),
         Object::TechnicalEnum(value) => span(repo, value.source()),
@@ -107,7 +112,7 @@ fn source_info(repo: &Repository, object: &Object) -> (String, u32, u32) {
 }
 
 fn span(repo: &Repository, value: arche_core::SourceSpan) -> (String, u32, u32) {
-    (symbol(repo, value.path), value.start, value.end)
+    (resolve_qname(repo, value.path), value.start, value.end)
 }
 
 fn is_root(object: &Object) -> bool {
@@ -280,8 +285,9 @@ struct Graph {
     children: ChildIndex,
     by_hash: BTreeMap<String, usize>,
     by_qname: BTreeMap<String, usize>,
-    /// The git commit the design objects were built from, taken from `root`.
-    source_commit: String,
+    /// The commit hash the design objects were built from, taken from `root`; `None` when the
+    /// root does not name one (or names the zero hash).
+    source_commit: Option<GitCommit>,
 }
 
 impl Graph {
@@ -354,7 +360,7 @@ fn build_graph(repo: &Repository, commit: &Commit) -> Result<Graph, String> {
     let mut nodes = Vec::with_capacity(commit.objects.len());
     for (qname, hash) in &commit.objects {
         let object = repo.read(*hash).map_err(|error| error.to_string())?;
-        let qname = symbol(repo, *qname);
+        let qname = resolve_qname(repo, *qname);
         let name = name_of(repo, &object, &qname);
         let kind = kind_label(&object);
         nodes.push(Node {
@@ -399,12 +405,13 @@ fn build_graph(repo: &Repository, commit: &Commit) -> Result<Graph, String> {
     let mut elements = Vec::new();
     let mut skeleton = Vec::new();
     let mut children: ChildIndex = BTreeMap::new();
-    let mut source_commit = String::new();
+    let mut source_commit = None;
     for node in nodes {
         if node.qname == "root"
             && let Object::Root(root) = &node.object
         {
-            source_commit = root.source_commit().to_hex();
+            let source = root.source_commit();
+            source_commit = (!source.is_zero()).then_some(source);
         }
         if is_skeleton_qname(&node.qname) {
             skeleton.push(ArcheElement {
@@ -442,7 +449,7 @@ fn build_graph(repo: &Repository, commit: &Commit) -> Result<Graph, String> {
         let parent = list_parent
             .get(&node.qname)
             .cloned()
-            .unwrap_or_else(|| symbol(repo, node.object.parent()));
+            .unwrap_or_else(|| resolve_qname(repo, node.object.parent()));
         if parent.is_empty() {
             continue;
         }
@@ -490,7 +497,10 @@ pub(super) fn overview(path: &Path, branch: &str) -> Result<ArcheOverview, Strin
     };
     overview.version = Some(head.to_hex());
     let graph = graph(path, &repo, &head, &commit)?;
-    overview.source_commit = graph.source_commit.clone();
+    overview.source_commit = graph
+        .source_commit
+        .map(|commit| commit.to_hex())
+        .unwrap_or_default();
     for element in &graph.elements {
         if element.is_file {
             overview.file_count += 1;
@@ -558,7 +568,7 @@ pub(super) fn image(path: &Path, hash: &str) -> Result<(String, Vec<u8>), String
 pub(super) fn detail(path: &Path, hash: &str, branch: &str) -> Result<ArcheDetail, String> {
     let repo = open(path)?;
     let Some((head, commit)) = commit_of(&repo, branch)? else {
-        return Err("设计空间分支还没有提交".to_string());
+        return Err("Arche 仓库分支还没有提交".to_string());
     };
     let graph = graph(path, &repo, &head, &commit)?;
     let found = graph
@@ -628,7 +638,7 @@ pub(super) fn section(
 ) -> Result<String, String> {
     let repo = open(path)?;
     let Some((head, commit)) = commit_of(&repo, branch)? else {
-        return Err("设计空间分支还没有提交".to_string());
+        return Err("Arche 仓库分支还没有提交".to_string());
     };
     let graph = graph(path, &repo, &head, &commit)?;
     let found = graph
@@ -719,6 +729,52 @@ fn section_has_value(
     !(value.trim().is_empty() || value == "未标定")
 }
 
+/// Render one document field value as the markdown the console shows.
+///
+/// `render_section`, `field_map` and `design_markdown` all render document fields and each
+/// carried its own copy of these four arms; the comments in `section`/`detail` describe the
+/// drift that already came from keeping several renderings of one rule. The callers add their
+/// own heading/label and the blank lines around it.
+fn render_doc_field_value(
+    repo: &Repository,
+    value: &DocFieldValue,
+    level: usize,
+    out: &mut String,
+) -> Result<(), String> {
+    match value {
+        DocFieldValue::Ref(hash) => {
+            let field_object = repo.read(*hash).map_err(|error| error.to_string())?;
+            render_block(repo, &field_object, level, out)?;
+        }
+        DocFieldValue::Texts(values) => {
+            for value in values {
+                out.push_str(&format!("- {value}\n"));
+            }
+        }
+        DocFieldValue::Paragraphs(values) => {
+            for value in values.items() {
+                out.push_str(&format!("{value}\n\n"));
+            }
+        }
+        DocFieldValue::Topics(values) => {
+            for topic in values.items() {
+                out.push_str(&format!("### {}\n\n", topic.title()));
+                for value in topic.body().items() {
+                    out.push_str(&format!("{value}\n\n"));
+                }
+                if let Some(image) = topic.image() {
+                    out.push_str(&format!(
+                        "![{}](arche://{})\n\n",
+                        topic.title(),
+                        image.to_hex()
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Render one section of the design text from the field's own value.
 fn render_section(
     repo: &Repository,
@@ -757,7 +813,6 @@ fn render_section(
         return Ok(Some(out));
     }
     for (name, value) in arche_core::repo::doc_fields(object) {
-        use arche_core::repo::DocFieldValue;
         if name != field {
             continue;
         }
@@ -765,37 +820,7 @@ fn render_section(
             return Ok(None);
         }
         let mut out = format!("## {}\n\n", doc_field_label(object, field));
-        match value {
-            DocFieldValue::Ref(hash) => {
-                let field_object = repo.read(hash).map_err(|error| error.to_string())?;
-                render_block(repo, &field_object, 3, &mut out)?;
-            }
-            DocFieldValue::Texts(values) => {
-                for value in values {
-                    out.push_str(&format!("- {value}\n"));
-                }
-            }
-            DocFieldValue::Paragraphs(values) => {
-                for value in values.items() {
-                    out.push_str(&format!("{value}\n\n"));
-                }
-            }
-            DocFieldValue::Topics(values) => {
-                for topic in values.items() {
-                    out.push_str(&format!("### {}\n\n", topic.title()));
-                    for value in topic.body().items() {
-                        out.push_str(&format!("{value}\n\n"));
-                    }
-                    if let Some(image) = topic.image() {
-                        out.push_str(&format!(
-                            "![{}](arche://{})\n\n",
-                            topic.title(),
-                            image.to_hex()
-                        ));
-                    }
-                }
-            }
-        }
+        render_doc_field_value(repo, &value, 3, &mut out)?;
         return Ok(Some(out));
     }
     Ok(None)
@@ -810,7 +835,7 @@ pub(super) fn source(
 ) -> Result<ArcheSource, String> {
     let repo = open(path)?;
     let Some((head, commit)) = commit_of(&repo, branch)? else {
-        return Err("设计空间分支还没有提交".to_string());
+        return Err("Arche 仓库分支还没有提交".to_string());
     };
     let graph = graph(path, &repo, &head, &commit)?;
     let found = graph
@@ -819,10 +844,10 @@ pub(super) fn source(
     if found.path.is_empty() {
         return Err("该对象没有源码锚点".to_string());
     }
-    let git_commit = graph.source_commit.clone();
-    if git_commit.is_empty() || git_commit == ZERO_HEX {
-        return Err("该设计空间还没有绑定源码提交".to_string());
-    }
+    let git_commit = graph
+        .source_commit
+        .ok_or_else(|| "该 Arche 仓库还没有绑定源码提交".to_string())?
+        .to_hex();
     let worktree = access.ensure_source(project, &git_commit)?;
     let text = read_blob(&worktree, &git_commit, &found.path)?;
     source_lines(
@@ -901,7 +926,7 @@ pub(super) fn comment_count(path: &Path, branch: &str, commit: &str) -> Result<u
     let qnames = commit
         .objects
         .iter()
-        .map(|(qname, _)| symbol(&repo, *qname))
+        .map(|(qname, _)| resolve_qname(&repo, *qname))
         .collect::<BTreeSet<_>>();
     // Only unresolved comments block a merge: resolving a comment is the
     // workflow's way of saying it was handled, and every design prompt tells
@@ -929,7 +954,7 @@ pub(super) fn content_digest(path: &Path, commit: &str) -> Result<String, String
     let mut entries = commit
         .objects
         .iter()
-        .map(|(qname, object)| (symbol(&repo, *qname), object.to_hex()))
+        .map(|(qname, object)| (resolve_qname(&repo, *qname), object.to_hex()))
         .collect::<Vec<_>>();
     entries.sort();
     let mut hasher = Sha256::new();
@@ -991,7 +1016,7 @@ fn snapshot(repo: &Repository, commit: &Commit) -> Result<BTreeMap<String, Objec
     Ok(commit
         .objects
         .iter()
-        .map(|(qname, hash)| (symbol(repo, *qname), *hash))
+        .map(|(qname, hash)| (resolve_qname(repo, *qname), *hash))
         .collect())
 }
 
@@ -1030,8 +1055,6 @@ fn field_changes(
 }
 
 fn field_map(repo: &Repository, hash: ObjectHash) -> Result<BTreeMap<String, String>, String> {
-    use arche_core::repo::DocFieldValue;
-
     let object = repo.read(hash).map_err(|error| error.to_string())?;
     let mut map = BTreeMap::new();
     for (field, value) in arche_core::repo::doc_fields(&object) {
@@ -1039,37 +1062,7 @@ fn field_map(repo: &Repository, hash: ObjectHash) -> Result<BTreeMap<String, Str
             continue;
         }
         let mut text = String::new();
-        match value {
-            DocFieldValue::Ref(hash) => {
-                let field_object = repo.read(hash).map_err(|error| error.to_string())?;
-                render_block(repo, &field_object, 3, &mut text)?;
-            }
-            DocFieldValue::Texts(values) => {
-                for value in values {
-                    text.push_str(&format!("- {value}\n"));
-                }
-            }
-            DocFieldValue::Paragraphs(values) => {
-                for value in values.items() {
-                    text.push_str(&format!("{value}\n\n"));
-                }
-            }
-            DocFieldValue::Topics(values) => {
-                for topic in values.items() {
-                    text.push_str(&format!("### {}\n\n", topic.title()));
-                    for value in topic.body().items() {
-                        text.push_str(&format!("{value}\n\n"));
-                    }
-                    if let Some(image) = topic.image() {
-                        text.push_str(&format!(
-                            "![{}](arche://{})\n\n",
-                            topic.title(),
-                            image.to_hex()
-                        ));
-                    }
-                }
-            }
-        }
+        render_doc_field_value(repo, &value, 3, &mut text)?;
         map.insert(field.to_owned(), text.trim_end().to_owned());
     }
     Ok(map)
@@ -1282,42 +1275,11 @@ fn design_markdown(
         out.push_str("\n\n");
     }
     for (field, value) in arche_core::repo::doc_fields(object) {
-        use arche_core::repo::DocFieldValue;
         if value.is_empty() {
             continue;
         }
         out.push_str(&format!("## {}\n\n", doc_field_label(object, field)));
-        match value {
-            DocFieldValue::Ref(hash) => {
-                let field_object = repo.read(hash).map_err(|error| error.to_string())?;
-                render_block(repo, &field_object, 3, &mut out)?;
-            }
-            DocFieldValue::Texts(values) => {
-                for value in values {
-                    out.push_str(&format!("- {value}\n"));
-                }
-            }
-            DocFieldValue::Paragraphs(values) => {
-                for value in values.items() {
-                    out.push_str(&format!("{value}\n\n"));
-                }
-            }
-            DocFieldValue::Topics(values) => {
-                for topic in values.items() {
-                    out.push_str(&format!("### {}\n\n", topic.title()));
-                    for value in topic.body().items() {
-                        out.push_str(&format!("{value}\n\n"));
-                    }
-                    if let Some(image) = topic.image() {
-                        out.push_str(&format!(
-                            "![{}](arche://{})\n\n",
-                            topic.title(),
-                            image.to_hex()
-                        ));
-                    }
-                }
-            }
-        }
+        render_doc_field_value(repo, &value, 3, &mut out)?;
         out.push('\n');
     }
     if is_user {
@@ -1363,7 +1325,7 @@ fn render_block(
                         out.push_str(&format!(
                             "- {}: {}\n",
                             kind_label(&other),
-                            symbol(repo, other.qname())
+                            resolve_qname(repo, other.qname())
                         ));
                     }
                 }
@@ -1400,7 +1362,7 @@ fn render_block(
             out.push_str(&format!(
                 "- {}: {}\n\n",
                 kind_label(other),
-                symbol(repo, other.qname())
+                resolve_qname(repo, other.qname())
             ));
         }
     }

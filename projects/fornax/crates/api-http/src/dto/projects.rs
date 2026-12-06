@@ -8,10 +8,6 @@ use fornax_app::{
 };
 use fornax_domain::{CapsuleProfile, ProjectRole, ProjectStatus, WorkflowId};
 use serde::Deserialize;
-// ---------------------------------------------------------------------------
-// Projects
-// ---------------------------------------------------------------------------
-
 #[derive(Debug, Deserialize)]
 pub struct CreateProjectRequest {
     pub name: String,
@@ -115,6 +111,7 @@ impl SetMemberRoleRequest {
 pub struct SetMemberIdentityRequest {
     pub enabled: bool,
 }
+
 impl SetMemberIdentityRequest {
     pub fn into_command(self, project_id: uuid::Uuid, identity: String) -> SetMemberIdentity {
         SetMemberIdentity {
@@ -126,7 +123,7 @@ impl SetMemberIdentityRequest {
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
-pub struct NewProjectForm {
+pub struct CreateProjectForm {
     #[serde(default)]
     pub name: String,
     #[serde(default)]
@@ -139,7 +136,7 @@ pub struct NewProjectForm {
     pub root_workflow_id: String,
 }
 
-impl NewProjectForm {
+impl CreateProjectForm {
     pub fn into_command(self) -> CreateProject {
         CreateProject {
             name: self.name.trim().to_string(),
@@ -152,7 +149,7 @@ impl NewProjectForm {
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
-pub struct ProjectUpdateForm {
+pub struct UpdateProjectForm {
     #[serde(default)]
     pub name: String,
     #[serde(default)]
@@ -174,7 +171,7 @@ pub struct ProjectUpdateForm {
     pub git_repository: String,
 }
 
-impl ProjectUpdateForm {
+impl UpdateProjectForm {
     pub fn into_command(self, id: uuid::Uuid) -> UpdateProject {
         UpdateProject {
             id,

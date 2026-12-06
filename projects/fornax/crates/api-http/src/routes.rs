@@ -1,19 +1,19 @@
 use crate::ApiError;
-use crate::auth::{self, ApiSession, WebAccountSession, WebSession};
+use crate::auth::{self, ApiSession, SessionPermissions, WebAccountSession, WebSession};
 use crate::dto::{
-    AccountUpdateForm, AddMemberForm, AddMemberRequest, AgentListQuery, AssignAgentRequest,
-    BindTaskActorRequest, CommentIssueForm, CommentIssueRequest, CreateAccountRequest,
-    CreateInspectionRequest, CreateIssueRequest, CreateMergeRequestForm, CreateMergeRequestRequest,
-    CreateProjectRequest, CreateTriggerRequest, CreateWorkflowRequest, DeleteArcheBranchRequest,
+    AddMemberForm, AddMemberRequest, AgentListQuery, AssignAgentRequest, BindTaskActorRequest,
+    CommentIssueForm, CommentIssueRequest, CreateAccountForm, CreateAccountRequest,
+    CreateInspectionForm, CreateInspectionRequest, CreateIssueForm, CreateIssueRequest,
+    CreateMergeRequestRequest, CreateProjectForm, CreateProjectRequest, CreateTriggerForm,
+    CreateTriggerRequest, CreateWorkflowForm, CreateWorkflowRequest, DeleteArcheBranchRequest,
     FollowUpTaskRequest, IssueListQuery, IssueTransitionForm, LoginForm, LoginQuery, LoginRequest,
-    LoginResponse, MemberRoleForm, MergeRequestCommentForm, MergeRequestOperationForm,
-    NewAccountForm, NewInspectionForm, NewIssueForm, NewProjectForm, NewTriggerForm,
-    NewWorkflowForm, PageQuery, ProjectUpdateForm, PublishWorkflowForm, RenameWorkflowForm,
-    RenameWorkflowRequest, SaveDraftRequest, SelectProjectForm, SetMemberIdentityRequest,
-    SetMemberRoleRequest, SetupAdminForm, SetupLoginForm, SpawnChildTasksRequest,
-    TaskCommentRequest, TaskListQuery, TaskOperationForm, TaskOperationRequest,
-    TransitionIssueRequest, TriageIssueRequest, UpdateAccountRequest, UpdateProjectRequest,
-    UpdateTriggerRequest, ValidateWorkflowRequest,
+    LoginResponse, MemberRoleForm, MergeRequestCommentForm, MergeRequestOperationForm, PageQuery,
+    PublishWorkflowForm, RenameWorkflowForm, RenameWorkflowRequest, SaveDraftRequest,
+    SelectProjectForm, SetMemberIdentityRequest, SetMemberRoleRequest, SetupAdminForm,
+    SetupLoginForm, SpawnChildTasksRequest, TaskCommentRequest, TaskListQuery, TaskOperationForm,
+    TaskOperationRequest, TransitionIssueRequest, TriageIssueRequest, UpdateAccountForm,
+    UpdateAccountRequest, UpdateProjectForm, UpdateProjectRequest, UpdateTriggerRequest,
+    ValidateWorkflowRequest,
 };
 use crate::error::workflow_error;
 use axum::Form;
@@ -1014,7 +1014,7 @@ pub async fn accounts_index(State(state): State<AppState>, headers: HeaderMap) -
 pub async fn create_account_form(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Form(form): Form<NewAccountForm>,
+    Form(form): Form<CreateAccountForm>,
 ) -> Response {
     let session = match auth::web_account_session(&state, &headers).await {
         Ok(session) => session,
@@ -1086,7 +1086,7 @@ pub async fn update_account_form(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path(id): Path<Uuid>,
-    Form(form): Form<AccountUpdateForm>,
+    Form(form): Form<UpdateAccountForm>,
 ) -> Response {
     let session = match auth::web_account_session(&state, &headers).await {
         Ok(session) => session,
@@ -1199,7 +1199,7 @@ pub async fn projects_index(State(state): State<AppState>, headers: HeaderMap) -
 pub async fn create_project_form(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Form(form): Form<NewProjectForm>,
+    Form(form): Form<CreateProjectForm>,
 ) -> Response {
     let session = match auth::web_account_session(&state, &headers).await {
         Ok(session) => session,
@@ -1572,11 +1572,10 @@ async fn project_for_write(
     Ok(project)
 }
 
+/// Whether the account may contribute to the project; delegates to the shared judgement in
+/// `auth`, so form handlers and sessions cannot disagree.
 fn can_contribute_to_project(account: &fornax_domain::Account, project: &Project) -> bool {
-    account.is_admin()
-        || project
-            .role_of(account.id)
-            .is_some_and(ProjectRole::can_contribute)
+    auth::can_contribute(account, project)
 }
 
 pub async fn merge_requests_page(
@@ -1619,7 +1618,7 @@ pub async fn create_merge_request_form(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path(id): Path<Uuid>,
-    Form(form): Form<CreateMergeRequestForm>,
+    Form(form): Form<CreateMergeRequestRequest>,
 ) -> Response {
     let session = match auth::web_account_session(&state, &headers).await {
         Ok(session) => session,
@@ -2078,7 +2077,7 @@ pub async fn update_project_form(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path(id): Path<Uuid>,
-    Form(form): Form<ProjectUpdateForm>,
+    Form(form): Form<UpdateProjectForm>,
 ) -> Response {
     let session = match auth::web_session(&state, &headers).await {
         Ok(session) => session,
@@ -2572,9 +2571,7 @@ async fn can_manage_project(
         return Ok(true);
     }
     let project = state.projects.get(account.actor(), project_id).await?;
-    Ok(project
-        .role_of(account.id)
-        .is_some_and(fornax_domain::ProjectRole::can_manage_members))
+    Ok(auth::can_manage_members(account, &project))
 }
 
 async fn require_project_manager(
@@ -2590,11 +2587,9 @@ async fn require_project_manager(
     }
 }
 
+/// Delegates to the shared judgement in `auth`, so form handlers and sessions agree.
 fn account_can_manage(account: &fornax_domain::Account, project: &Project) -> bool {
-    account.is_admin()
-        || project
-            .role_of(account.id)
-            .is_some_and(fornax_domain::ProjectRole::can_manage_members)
+    auth::can_manage_members(account, project)
 }
 
 fn member_infos(detail: &ProjectDetail) -> Vec<MemberInfo> {
@@ -2613,7 +2608,7 @@ fn member_infos(detail: &ProjectDetail) -> Vec<MemberInfo> {
 }
 
 // ---------------------------------------------------------------------------
-// Issues
+// Triggers and inspections
 // ---------------------------------------------------------------------------
 
 pub async fn list_triggers(
@@ -2730,7 +2725,7 @@ pub async fn create_trigger_form(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path(project_id): Path<Uuid>,
-    Form(form): Form<NewTriggerForm>,
+    Form(form): Form<CreateTriggerForm>,
 ) -> Response {
     let session = match auth::web_session(&state, &headers).await {
         Ok(session) => session,
@@ -2858,7 +2853,7 @@ pub async fn create_inspection_form(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path(project_id): Path<Uuid>,
-    Form(form): Form<NewInspectionForm>,
+    Form(form): Form<CreateInspectionForm>,
 ) -> Response {
     let session = match auth::web_session(&state, &headers).await {
         Ok(session) => session,
@@ -2972,6 +2967,10 @@ pub async fn create_inspection(
         .await?;
     Ok((StatusCode::CREATED, Json(task)))
 }
+
+// ---------------------------------------------------------------------------
+// Issues
+// ---------------------------------------------------------------------------
 
 pub async fn create_issue(
     State(state): State<AppState>,
@@ -3211,7 +3210,7 @@ pub async fn new_issue_form(State(state): State<AppState>, headers: HeaderMap) -
 pub async fn create_issue_form(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Form(form): Form<NewIssueForm>,
+    Form(form): Form<CreateIssueForm>,
 ) -> Response {
     let session = match auth::web_session(&state, &headers).await {
         Ok(session) => session,
@@ -3559,7 +3558,7 @@ pub async fn send_task_operation_form(
         .unwrap_or(false);
     if operation_name == fornax_domain::ARCHE_MERGE_OPERATION {
         if !has_merge_request {
-            return auth::web_forbidden("设计空间修改必须先创建合并请求，才能合并。");
+            return auth::web_forbidden("Arche 仓库的修改必须先创建合并请求，才能合并。");
         }
         return auth::web_forbidden(
             "这个任务有关联的合并请求，请从合并请求页面批准并合并，不能直接推进任务。",
@@ -4619,7 +4618,7 @@ pub async fn workflows_index(State(state): State<AppState>, headers: HeaderMap) 
 pub async fn create_workflow_form(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Form(form): Form<NewWorkflowForm>,
+    Form(form): Form<CreateWorkflowForm>,
 ) -> Response {
     let session = match auth::web_account_session(&state, &headers).await {
         Ok(session) => session,
@@ -4742,6 +4741,10 @@ async fn workflow_form_error(
     *response.status_mut() = StatusCode::UNPROCESSABLE_ENTITY;
     response
 }
+
+// ---------------------------------------------------------------------------
+// Git merge requests
+// ---------------------------------------------------------------------------
 
 #[derive(Debug, serde::Deserialize)]
 pub struct CreateGitMergeRequestRequest {

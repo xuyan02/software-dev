@@ -35,61 +35,79 @@ pub struct WebAccountSession {
     pub context: ConsoleContext,
 }
 
-impl ApiSession {
-    pub fn actor(&self) -> Actor {
-        self.account.actor()
-    }
-
-    pub fn can_contribute(&self) -> bool {
-        can_contribute(&self.account, &self.project)
-    }
-
-    pub fn can_dispose(&self) -> bool {
-        can_dispose(&self.account, &self.project)
-    }
-
-    pub fn can_manage_members(&self) -> bool {
-        can_manage_members(&self.account, &self.project)
-    }
-}
-
-impl WebSession {
-    pub fn actor(&self) -> Actor {
-        self.account.actor()
-    }
-
-    pub fn can_contribute(&self) -> bool {
-        can_contribute(&self.account, &self.project)
-    }
-
-    pub fn can_dispose(&self) -> bool {
-        can_dispose(&self.account, &self.project)
-    }
-
-    pub fn can_manage_members(&self) -> bool {
-        can_manage_members(&self.account, &self.project)
-    }
-}
-
-fn can_contribute(account: &Account, project: &Project) -> bool {
+/// Whether `account` may contribute to `project`: an administrator, or a role that can.
+pub(crate) fn can_contribute(account: &Account, project: &Project) -> bool {
     account.is_admin()
         || project
             .role_of(account.id)
             .is_some_and(ProjectRole::can_contribute)
 }
 
-fn can_dispose(account: &Account, project: &Project) -> bool {
+/// Whether `account` may dispose of work in `project` (close it, reject it, merge it).
+pub(crate) fn can_dispose(account: &Account, project: &Project) -> bool {
     account.is_admin()
         || project
             .role_of(account.id)
             .is_some_and(ProjectRole::can_dispose)
 }
 
-fn can_manage_members(account: &Account, project: &Project) -> bool {
+/// Whether `account` may change the member roles of `project`.
+pub(crate) fn can_manage_members(account: &Account, project: &Project) -> bool {
     account.is_admin()
         || project
             .role_of(account.id)
             .is_some_and(ProjectRole::can_manage_members)
+}
+
+/// The permission questions asked about the account/project pair a session carries.
+///
+/// `ApiSession` and `WebSession` store the same pair and answered these with four identical
+/// methods each, and every method only forwarded to one of three identically shaped free
+/// functions. A new permission meant editing five places, and a change made in one copy could
+/// drift from the other, so the JSON API and the console could disagree about the same
+/// account. The accessors are implemented per type (their storage differs), and every
+/// judgement is one of the three functions above; `routes.rs`'s account/project helpers
+/// (`can_contribute_to_project`, `can_manage_project`, `account_can_manage`) delegate to the
+/// same ones, so a session and a form handler answer a permission question identically.
+pub(crate) trait SessionPermissions {
+    fn account(&self) -> &Account;
+    fn project(&self) -> &Project;
+
+    fn actor(&self) -> Actor {
+        self.account().actor()
+    }
+
+    fn can_contribute(&self) -> bool {
+        can_contribute(self.account(), self.project())
+    }
+
+    fn can_dispose(&self) -> bool {
+        can_dispose(self.account(), self.project())
+    }
+
+    fn can_manage_members(&self) -> bool {
+        can_manage_members(self.account(), self.project())
+    }
+}
+
+impl SessionPermissions for ApiSession {
+    fn account(&self) -> &Account {
+        &self.account
+    }
+
+    fn project(&self) -> &Project {
+        &self.project
+    }
+}
+
+impl SessionPermissions for WebSession {
+    fn account(&self) -> &Account {
+        &self.account
+    }
+
+    fn project(&self) -> &Project {
+        &self.project
+    }
 }
 
 pub fn token_from_headers(headers: &HeaderMap) -> Option<String> {
@@ -246,18 +264,22 @@ fn select_project(projects: &[Project], preferred: Option<&str>) -> Option<Proje
         .cloned()
 }
 
-/// The attributes every console cookie carries.
+/// The attributes every console cookie carries, for a cookie scoped to `path`.
 ///
 /// `HttpOnly` keeps script from reading the token and `SameSite=Lax` keeps it off cross-site
 /// requests; neither keeps it off a plaintext one. `Secure` is what does, and it is opt-in
 /// because the shipped deployments serve the console over HTTP (`127.0.0.1:8080` in the quick
 /// start, `8080:8080` in `deploy/compose`) - see `Config::secure_cookies`.
-fn cookie_attributes(secure: bool) -> &'static str {
+///
+/// Clearing a cookie has to repeat the attributes it was set with, and the setup ticket
+/// narrows the path to `/setup`. Generating the string from the path keeps every writer (and
+/// its clear) on one template instead of repeating the literal.
+fn cookie_attributes(path: &str, secure: bool) -> String {
+    let mut attributes = format!("; Path={path}; HttpOnly; SameSite=Lax");
     if secure {
-        "; Path=/; HttpOnly; SameSite=Lax; Secure"
-    } else {
-        "; Path=/; HttpOnly; SameSite=Lax"
+        attributes.push_str("; Secure");
     }
+    attributes
 }
 
 pub fn session_cookie(token: &str, expires_at: OffsetDateTime, secure: bool) -> String {
@@ -266,45 +288,54 @@ pub fn session_cookie(token: &str, expires_at: OffsetDateTime, secure: bool) -> 
         .max(0);
     format!(
         "{SESSION_COOKIE}={token}{}; Max-Age={max_age}",
-        cookie_attributes(secure)
+        cookie_attributes("/", secure)
     )
 }
 
 /// Clearing has to repeat the attributes the cookie was set with: a browser only removes a
 /// cookie when name, path (and, for a `Secure` cookie, scheme) match.
 pub fn clear_session_cookie(secure: bool) -> String {
-    format!("{SESSION_COOKIE}={}; Max-Age=0", cookie_attributes(secure))
+    format!(
+        "{SESSION_COOKIE}={}; Max-Age=0",
+        cookie_attributes("/", secure)
+    )
 }
 
 pub fn setup_cookie(token: &str, secure: bool) -> String {
-    let path = if secure {
-        "; Path=/setup; HttpOnly; SameSite=Lax; Secure"
-    } else {
-        "; Path=/setup; HttpOnly; SameSite=Lax"
-    };
-    format!("{SETUP_COOKIE}={token}{path}; Max-Age={SETUP_TICKET_TTL_SECONDS}")
+    format!(
+        "{SETUP_COOKIE}={token}{}; Max-Age={SETUP_TICKET_TTL_SECONDS}",
+        cookie_attributes("/setup", secure)
+    )
 }
 
 pub fn clear_setup_cookie(secure: bool) -> String {
-    let path = if secure {
-        "; Path=/setup; HttpOnly; SameSite=Lax; Secure"
-    } else {
-        "; Path=/setup; HttpOnly; SameSite=Lax"
-    };
-    format!("{SETUP_COOKIE}={path}; Max-Age=0")
+    format!(
+        "{SETUP_COOKIE}={}; Max-Age=0",
+        cookie_attributes("/setup", secure)
+    )
 }
 
 pub fn project_cookie(project_id: &str, secure: bool) -> String {
     format!(
         "{PROJECT_COOKIE}={project_id}{}; Max-Age=31536000",
-        cookie_attributes(secure)
+        cookie_attributes("/", secure)
     )
 }
 
 pub fn clear_project_cookie(secure: bool) -> String {
-    format!("{PROJECT_COOKIE}={}; Max-Age=0", cookie_attributes(secure))
+    format!(
+        "{PROJECT_COOKIE}={}; Max-Age=0",
+        cookie_attributes("/", secure)
+    )
 }
 
+/// Open-redirect guard for the `?next=` login parameter: only a same-site absolute path passes.
+///
+/// Anything else becomes `/`, because `next` arrives from the query string and ends up in a
+/// `Location` header. A path must start with a single `/`: `//host` is a protocol-relative URL
+/// to another host, browsers normalise a backslash to `/` (so a path such as `'/\evil.example'`
+/// also leaves the site), and control characters could truncate or split the header. Callers
+/// must run the parameter through here instead of using it directly.
 pub fn safe_next(next: &str) -> String {
     let next = next.trim();
     if next.starts_with('/')

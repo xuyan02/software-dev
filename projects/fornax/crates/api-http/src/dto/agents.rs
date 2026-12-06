@@ -1,9 +1,7 @@
 //! Agent dispatch.
 
+use fornax_domain::AssignAgentToTask;
 use serde::Deserialize;
-// ---------------------------------------------------------------------------
-// Agent dispatch
-// ---------------------------------------------------------------------------
 
 #[derive(Debug, Deserialize)]
 pub struct AssignAgentRequest {
@@ -13,8 +11,8 @@ pub struct AssignAgentRequest {
 }
 
 impl AssignAgentRequest {
-    pub fn into_command(self) -> fornax_domain::AssignAgentToTask {
-        fornax_domain::AssignAgentToTask {
+    pub fn into_command(self) -> AssignAgentToTask {
+        AssignAgentToTask {
             task_id: self.task_id,
             role: self.role,
             agent_definition_id: self.agent_definition_id,

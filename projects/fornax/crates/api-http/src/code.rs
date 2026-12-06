@@ -17,6 +17,13 @@ const MAX_FILE_BYTES: usize = 1024 * 1024;
 const DEFAULT_LINES: u32 = 400;
 const MAX_LINES: u32 = 2000;
 const MAX_TREE_ENTRIES: usize = 5000;
+/// Commits whose exact text path set is kept.
+///
+/// Eviction drops the whole table rather than one entry: the cache exists so the repeated
+/// batches of one review round share a set, and the reviews in flight are few compared with
+/// this bound, so the simple clear costs at most one extra scan after a long-lived process has
+/// served many commits.
+const TEXT_CACHE_LEN: usize = 32;
 
 type TextPathCache = Arc<RwLock<HashMap<(Uuid, String), Arc<BTreeSet<String>>>>>;
 
@@ -70,11 +77,14 @@ pub struct CodeFile {
     pub start_line: u32,
     pub end_line: u32,
     pub total_lines: u32,
+    /// The file continues after `end_line` (`start_line`/`end_line` are the returned range,
+    /// not the whole file).
     pub truncated: bool,
     pub lines: Vec<CodeLine>,
 }
 
 impl CodeAccess {
+    /// Read the hosted bare repositories under `root` (`<root>/<project>.git`).
     pub fn new(root: impl Into<PathBuf>) -> Self {
         Self {
             root: root.into(),
@@ -82,6 +92,7 @@ impl CodeAccess {
         }
     }
 
+    /// Turn a branch, tag or commit name into the commit id it names.
     pub async fn resolve_commit(
         &self,
         project_id: Uuid,
@@ -92,6 +103,10 @@ impl CodeAccess {
         blocking(move || resolve_commit_at(&root, project_id, &reference)).await
     }
 
+    /// List one directory, or the whole subtree below `path` when `recursive`.
+    ///
+    /// `path` is repository-relative and leading/trailing slashes are ignored. A recursive
+    /// listing is cut at `MAX_TREE_ENTRIES` entries and reports `truncated` when it was.
     pub async fn tree(
         &self,
         project_id: Uuid,
@@ -164,7 +179,7 @@ impl CodeAccess {
         };
         let cached = Arc::new(paths.clone());
         let mut cache = self.text_cache.write().expect("lock poisoned");
-        if cache.len() >= 32 {
+        if cache.len() >= TEXT_CACHE_LEN {
             cache.clear();
         }
         cache.insert(key, cached);
@@ -218,6 +233,11 @@ impl CodeAccess {
             .await
     }
 
+    /// One page of a text file, counted in lines.
+    ///
+    /// `offset` is the first line to return and starts at 1 (missing means 1); `limit` is a
+    /// number of lines, defaulting to `DEFAULT_LINES` and clamped to `MAX_LINES`. The result
+    /// reports the returned range and whether lines follow it.
     pub async fn file(
         &self,
         project_id: Uuid,
@@ -389,16 +409,16 @@ fn map_line_at(
     let mut delta = 0i64;
     let mut new_path = path.to_string();
     let mut saw_file = false;
-    for line in patch.lines() {
-        if let Some(value) = line.strip_prefix("+++ b/") {
+    for text in patch.lines() {
+        if let Some(value) = text.strip_prefix("+++ b/") {
             new_path = value.to_string();
             saw_file = true;
             continue;
         }
-        if line.starts_with("+++ /dev/null") {
+        if text.starts_with("+++ /dev/null") {
             return Ok(None);
         }
-        let Some(header) = line.strip_prefix("@@ ") else {
+        let Some(header) = text.strip_prefix("@@ ") else {
             continue;
         };
         let mut parts = header.split_whitespace();
@@ -837,7 +857,7 @@ mod tests {
         let repo = root.join(format!("{project}.git"));
         let work = root.join("work");
         std::fs::create_dir_all(&work).unwrap();
-        let git = |dir: &std::path::Path, args: &[&str]| {
+        let run_git = |dir: &std::path::Path, args: &[&str]| {
             let output = std::process::Command::new("timeout")
                 .current_dir(dir)
                 .args(["20", "git"])
@@ -851,25 +871,25 @@ mod tests {
             );
             String::from_utf8_lossy(&output.stdout).trim().to_string()
         };
-        git(&work, &["init", "-b", "main"]);
-        git(&work, &["config", "user.email", "test@example.com"]);
-        git(&work, &["config", "user.name", "Test"]);
-        git(&work, &["init", "--bare", repo.to_string_lossy().as_ref()]);
+        run_git(&work, &["init", "-b", "main"]);
+        run_git(&work, &["config", "user.email", "test@example.com"]);
+        run_git(&work, &["config", "user.name", "Test"]);
+        run_git(&work, &["init", "--bare", repo.to_string_lossy().as_ref()]);
         std::fs::write(work.join("file.txt"), "a\nb\nc\n").unwrap();
-        git(&work, &["add", "file.txt"]);
-        git(&work, &["commit", "-m", "one"]);
-        git(&work, &["push", repo.to_string_lossy().as_ref(), "main"]);
-        let first = git(&work, &["rev-parse", "HEAD"]);
+        run_git(&work, &["add", "file.txt"]);
+        run_git(&work, &["commit", "-m", "one"]);
+        run_git(&work, &["push", repo.to_string_lossy().as_ref(), "main"]);
+        let first = run_git(&work, &["rev-parse", "HEAD"]);
         std::fs::write(work.join("file.txt"), "a\nx\nb\nc\n").unwrap();
-        git(&work, &["add", "file.txt"]);
-        git(&work, &["commit", "-m", "insert"]);
-        git(&work, &["push", repo.to_string_lossy().as_ref(), "main"]);
-        let second = git(&work, &["rev-parse", "HEAD"]);
+        run_git(&work, &["add", "file.txt"]);
+        run_git(&work, &["commit", "-m", "insert"]);
+        run_git(&work, &["push", repo.to_string_lossy().as_ref(), "main"]);
+        let second = run_git(&work, &["rev-parse", "HEAD"]);
         std::fs::write(work.join("file.txt"), "a\nx\nc\n").unwrap();
-        git(&work, &["add", "file.txt"]);
-        git(&work, &["commit", "-m", "delete"]);
-        git(&work, &["push", repo.to_string_lossy().as_ref(), "main"]);
-        let third = git(&work, &["rev-parse", "HEAD"]);
+        run_git(&work, &["add", "file.txt"]);
+        run_git(&work, &["commit", "-m", "delete"]);
+        run_git(&work, &["push", repo.to_string_lossy().as_ref(), "main"]);
+        let third = run_git(&work, &["rev-parse", "HEAD"]);
 
         let access = CodeAccess::new(&root);
         assert_eq!(
@@ -896,7 +916,7 @@ mod tests {
         let repo = root.join(format!("{project}.git"));
         let work = root.join("work");
         std::fs::create_dir_all(&work).unwrap();
-        let git = |dir: &std::path::Path, args: &[&str]| {
+        let run_git = |dir: &std::path::Path, args: &[&str]| {
             let output = std::process::Command::new("timeout")
                 .current_dir(dir)
                 .args(["20", "git"])
@@ -910,17 +930,17 @@ mod tests {
             );
             String::from_utf8_lossy(&output.stdout).trim().to_string()
         };
-        git(&work, &["init", "-b", "main"]);
-        git(&work, &["config", "user.email", "test@example.com"]);
-        git(&work, &["config", "user.name", "Test"]);
-        git(&work, &["init", "--bare", repo.to_string_lossy().as_ref()]);
+        run_git(&work, &["init", "-b", "main"]);
+        run_git(&work, &["config", "user.email", "test@example.com"]);
+        run_git(&work, &["config", "user.name", "Test"]);
+        run_git(&work, &["init", "--bare", repo.to_string_lossy().as_ref()]);
         std::fs::write(work.join("text.txt"), "a\nb\n").unwrap();
         std::fs::write(work.join("nul.bin"), [0x61, 0x00, 0x62]).unwrap();
         std::fs::write(work.join("legacy.bin"), [0xff, 0xfe, 0xfd]).unwrap();
         std::fs::write(work.join("control.bin"), [0x01, 0x02, 0x03]).unwrap();
-        git(&work, &["add", "."]);
-        git(&work, &["commit", "-m", "files"]);
-        git(&work, &["push", repo.to_string_lossy().as_ref(), "main"]);
+        run_git(&work, &["add", "."]);
+        run_git(&work, &["commit", "-m", "files"]);
+        run_git(&work, &["push", repo.to_string_lossy().as_ref(), "main"]);
 
         let access = CodeAccess::new(&root);
         assert!(

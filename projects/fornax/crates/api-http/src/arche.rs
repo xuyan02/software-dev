@@ -19,12 +19,21 @@ use sha2::{Digest, Sha256};
 
 mod repo;
 
+/// Lines of context kept above and below the element's own range.
 const SOURCE_CONTEXT: u32 = 18;
+/// Most lines one source response may contain.
+///
+/// The window is cut here after the blob is read; `SOURCE_MAX_BYTES` is the independent read
+/// bound (a response never needs more than this many lines, so a blob far larger than that
+/// window is refused before it is read).
 const SOURCE_MAX_LINES: u32 = 600;
 /// Largest blob the source viewer reads. The response is cut to
 /// `SOURCE_MAX_LINES`, so anything much larger than that window is refused
 /// before it is read rather than after (see `read_blob`).
 const SOURCE_MAX_BYTES: u64 = 2 * 1024 * 1024;
+
+/// Characters kept when a commit id is abbreviated for display or a cache key.
+const SHORT_HASH_LEN: usize = 12;
 
 /// Repository collection root plus the source-clone cache.
 #[derive(Clone)]
@@ -70,18 +79,14 @@ impl ArcheAccess {
     pub async fn branches(&self, project: &Project) -> Result<Vec<String>, String> {
         let access = self.clone();
         let project = project.clone();
-        tokio::task::spawn_blocking(move || access.branches_blocking(&project))
-            .await
-            .map_err(|error| error.to_string())?
+        blocking(move || access.branches_blocking(&project)).await
     }
 
     pub async fn overview(&self, project: &Project, branch: &str) -> Result<ArcheOverview, String> {
         let access = self.clone();
         let project = project.clone();
         let branch = branch.to_owned();
-        tokio::task::spawn_blocking(move || access.overview_blocking(&project, &branch))
-            .await
-            .map_err(|error| error.to_string())?
+        blocking(move || access.overview_blocking(&project, &branch)).await
     }
 
     pub async fn element(
@@ -94,9 +99,7 @@ impl ArcheAccess {
         let project = project.clone();
         let hash = hash.to_owned();
         let branch = branch.to_owned();
-        tokio::task::spawn_blocking(move || access.element_blocking(&project, &hash, &branch))
-            .await
-            .map_err(|error| error.to_string())?
+        blocking(move || access.element_blocking(&project, &hash, &branch)).await
     }
 
     pub async fn section(
@@ -111,11 +114,7 @@ impl ArcheAccess {
         let hash = hash.to_owned();
         let branch = branch.to_owned();
         let qname = qname.to_owned();
-        tokio::task::spawn_blocking(move || {
-            access.section_blocking(&project, &hash, &branch, &qname)
-        })
-        .await
-        .map_err(|error| error.to_string())?
+        blocking(move || access.section_blocking(&project, &hash, &branch, &qname)).await
     }
 
     pub async fn source(
@@ -128,29 +127,25 @@ impl ArcheAccess {
         let project = project.clone();
         let hash = hash.to_owned();
         let branch = branch.to_owned();
-        tokio::task::spawn_blocking(move || access.source_blocking(&project, &hash, &branch))
-            .await
-            .map_err(|error| error.to_string())?
+        blocking(move || access.source_blocking(&project, &hash, &branch)).await
     }
 
     pub async fn image(&self, project: &Project, hash: &str) -> Result<(String, Vec<u8>), String> {
         let access = self.clone();
         let project = project.clone();
         let hash = hash.to_owned();
-        tokio::task::spawn_blocking(move || access.image_blocking(&project, &hash))
-            .await
-            .map_err(|error| error.to_string())?
+        blocking(move || access.image_blocking(&project, &hash)).await
     }
 
     fn repo_path(&self, project: &Project) -> Result<PathBuf, String> {
         let name =
-            repo_name(&project.arche_url).ok_or_else(|| "项目还没有分配设计空间".to_string())?;
+            repo_name(&project.arche_url).ok_or_else(|| "项目还没有分配 Arche 仓库".to_string())?;
         let path = self.root.join(&name);
         if !path.is_dir() {
-            return Err(format!("设计空间仓库不存在: {name}"));
+            return Err(format!("Arche 仓库不存在: {name}"));
         }
         if !path.join(".arche").is_dir() {
-            return Err(format!("设计空间仓库不是 Arche 仓库: {name}"));
+            return Err(format!("不是 Arche 仓库: {name}"));
         }
         Ok(path)
     }
@@ -275,7 +270,7 @@ impl ArcheAccess {
         if !has_commit(&dir, commit) {
             return Err(format!(
                 "源码仓库中没有 commit {}；可能还没有推送该提交",
-                short(commit)
+                short_commit(commit)
             ));
         }
         Ok(dir)
@@ -353,14 +348,30 @@ impl ArcheAccess {
     }
 }
 
+/// Run one blocking read off the async executor and keep only the error text.
+///
+/// Every read entry point is the same shape - clone the access, move the arguments into the
+/// blocking task, hand the result back - and only the call target differs. Written out per
+/// entry point, that shape existed about twenty times, so changing it (a timeout, a tracing
+/// span) meant editing all of them, and the `ArcheGateway` implementation below kept its own
+/// copy with a different error mapping. `code.rs` already has this helper.
+async fn blocking<T, F>(work: F) -> Result<T, String>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, String> + Send + 'static,
+{
+    tokio::task::spawn_blocking(work)
+        .await
+        .map_err(|error| error.to_string())?
+}
+
 #[async_trait::async_trait]
 impl ArcheGateway for ArcheAccess {
     async fn branches(&self, project: &Project) -> Result<Vec<String>, ArcheGatewayError> {
         let access = self.clone();
         let project = project.clone();
-        tokio::task::spawn_blocking(move || access.branches_blocking(&project))
+        blocking(move || access.branches_blocking(&project))
             .await
-            .map_err(|error| ArcheGatewayError::Backend(error.to_string()))?
             .map_err(ArcheGatewayError::Backend)
     }
 
@@ -372,9 +383,8 @@ impl ArcheGateway for ArcheAccess {
         let access = self.clone();
         let project = project.clone();
         let branch = branch.to_owned();
-        tokio::task::spawn_blocking(move || access.branch_head_blocking(&project, &branch))
+        blocking(move || access.branch_head_blocking(&project, &branch))
             .await
-            .map_err(|error| ArcheGatewayError::Backend(error.to_string()))?
             .map_err(ArcheGatewayError::Backend)
     }
 
@@ -386,9 +396,8 @@ impl ArcheGateway for ArcheAccess {
         let access = self.clone();
         let project = project.clone();
         let commit = commit.to_owned();
-        tokio::task::spawn_blocking(move || access.content_digest_blocking(&project, &commit))
+        blocking(move || access.content_digest_blocking(&project, &commit))
             .await
-            .map_err(|error| ArcheGatewayError::Backend(error.to_string()))?
             .map_err(ArcheGatewayError::Backend)
     }
 
@@ -402,12 +411,9 @@ impl ArcheGateway for ArcheAccess {
         let project = project.clone();
         let ancestor = ancestor.to_owned();
         let descendant = descendant.to_owned();
-        tokio::task::spawn_blocking(move || {
-            access.is_ancestor_blocking(&project, &ancestor, &descendant)
-        })
-        .await
-        .map_err(|error| ArcheGatewayError::Backend(error.to_string()))?
-        .map_err(ArcheGatewayError::Backend)
+        blocking(move || access.is_ancestor_blocking(&project, &ancestor, &descendant))
+            .await
+            .map_err(ArcheGatewayError::Backend)
     }
 
     async fn diff(
@@ -420,12 +426,9 @@ impl ArcheGateway for ArcheAccess {
         let project = project.clone();
         let from_commit = from_commit.to_owned();
         let to_commit = to_commit.to_owned();
-        tokio::task::spawn_blocking(move || {
-            access.diff_blocking(&project, &from_commit, &to_commit)
-        })
-        .await
-        .map_err(|error| ArcheGatewayError::Backend(error.to_string()))?
-        .map_err(ArcheGatewayError::Backend)
+        blocking(move || access.diff_blocking(&project, &from_commit, &to_commit))
+            .await
+            .map_err(ArcheGatewayError::Backend)
     }
 
     async fn comment_count(
@@ -438,12 +441,9 @@ impl ArcheGateway for ArcheAccess {
         let project = project.clone();
         let branch = branch.to_owned();
         let commit = commit.to_owned();
-        tokio::task::spawn_blocking(move || {
-            access.comment_count_blocking(&project, &branch, &commit)
-        })
-        .await
-        .map_err(|error| ArcheGatewayError::Backend(error.to_string()))?
-        .map_err(ArcheGatewayError::Backend)
+        blocking(move || access.comment_count_blocking(&project, &branch, &commit))
+            .await
+            .map_err(ArcheGatewayError::Backend)
     }
 
     async fn fast_forward(
@@ -458,11 +458,10 @@ impl ArcheGateway for ArcheAccess {
         let target_branch = target_branch.to_owned();
         let expected_target = expected_target.to_owned();
         let source_commit = source_commit.to_owned();
-        let result = tokio::task::spawn_blocking(move || {
+        let result = blocking(move || {
             access.fast_forward_blocking(&project, &target_branch, &expected_target, &source_commit)
         })
-        .await
-        .map_err(|error| ArcheGatewayError::Backend(error.to_string()))?;
+        .await;
         match result {
             Ok(()) => Ok(()),
             Err(message) if message.contains("已经前进") || message.contains("快进") => {
@@ -480,9 +479,8 @@ impl ArcheGateway for ArcheAccess {
         let access = self.clone();
         let project = project.clone();
         let branch = branch.to_owned();
-        tokio::task::spawn_blocking(move || access.delete_branch_blocking(&project, &branch))
+        blocking(move || access.delete_branch_blocking(&project, &branch))
             .await
-            .map_err(|error| ArcheGatewayError::Backend(error.to_string()))?
             .map_err(ArcheGatewayError::Backend)
     }
 }
@@ -570,10 +568,11 @@ fn percent_decode(text: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+/// Cache-key hash of a source repository URL, abbreviated to `SHORT_HASH_LEN`.
 fn short_hash(value: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(value.as_bytes());
-    to_hex_hash(&hasher.finalize())[..12].to_string()
+    to_hex_hash(&hasher.finalize())[..SHORT_HASH_LEN].to_string()
 }
 
 fn to_hex_hash(bytes: &[u8]) -> String {
@@ -731,6 +730,7 @@ fn source_lines(
     })
 }
 
-fn short(value: &str) -> &str {
-    &value[..value.len().min(12)]
+/// A commit id abbreviated to `SHORT_HASH_LEN` characters, for error text.
+fn short_commit(commit: &str) -> &str {
+    &commit[..commit.len().min(SHORT_HASH_LEN)]
 }

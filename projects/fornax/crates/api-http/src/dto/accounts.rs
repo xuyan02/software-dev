@@ -6,9 +6,6 @@ use super::text::*;
 use fornax_app::{CreateAccount, UpdateAccount};
 use fornax_domain::{AccountKind, AccountRole, AccountStatus};
 use serde::Deserialize;
-// ---------------------------------------------------------------------------
-// Accounts
-// ---------------------------------------------------------------------------
 
 #[derive(Debug, Deserialize)]
 pub struct CreateAccountRequest {
@@ -64,7 +61,7 @@ impl UpdateAccountRequest {
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
-pub struct NewAccountForm {
+pub struct CreateAccountForm {
     #[serde(default)]
     pub handle: String,
     #[serde(default)]
@@ -79,7 +76,7 @@ pub struct NewAccountForm {
     pub password: String,
 }
 
-impl NewAccountForm {
+impl CreateAccountForm {
     pub fn into_command(self) -> CreateAccount {
         CreateAccount {
             handle: self.handle.trim().to_string(),
@@ -93,7 +90,7 @@ impl NewAccountForm {
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
-pub struct AccountUpdateForm {
+pub struct UpdateAccountForm {
     #[serde(default)]
     pub display_name: String,
     #[serde(default)]
@@ -106,7 +103,7 @@ pub struct AccountUpdateForm {
     pub new_password: String,
 }
 
-impl AccountUpdateForm {
+impl UpdateAccountForm {
     pub fn into_command(self, id: uuid::Uuid) -> UpdateAccount {
         UpdateAccount {
             id,

@@ -5,9 +5,6 @@ use super::text::*;
 use fornax_app::{CreateWorkflow, RenameWorkflow, SaveWorkflowDraft, WorkflowScope};
 use fornax_domain::{WorkflowBody, WorkflowId, WorkflowVersionRef};
 use serde::Deserialize;
-// ---------------------------------------------------------------------------
-// Workflows
-// ---------------------------------------------------------------------------
 
 #[derive(Debug, Deserialize)]
 pub struct CreateWorkflowRequest {
@@ -53,10 +50,13 @@ pub struct ValidateWorkflowRequest {
     pub body: WorkflowBody,
 }
 
-/// HTML form for creating an account workflow, optionally copied from a
-/// platform version selected as `workflow_id@version`.
+/// HTML form for creating a workflow, optionally copied from a platform
+/// version selected as `workflow_id@version`.
+///
+/// `scope` is `"platform"` for a platform workflow and anything else (including the empty
+/// default) for an account workflow.
 #[derive(Debug, Clone, Deserialize, Default)]
-pub struct NewWorkflowForm {
+pub struct CreateWorkflowForm {
     #[serde(default)]
     pub title: String,
     #[serde(default)]
@@ -65,7 +65,7 @@ pub struct NewWorkflowForm {
     pub copy_from: String,
 }
 
-impl NewWorkflowForm {
+impl CreateWorkflowForm {
     pub fn into_command(self) -> CreateWorkflow {
         CreateWorkflow {
             title: self.title.trim().to_string(),
@@ -87,6 +87,12 @@ pub struct PublishWorkflowForm {
     pub revision: String,
 }
 
+/// Map the form's `scope` value: `"platform"` becomes `Platform`, everything else `Account`.
+///
+/// The tolerant mappings in this module accept a wrong value instead of reporting it: `scope`
+/// here (anything but `"platform"` becomes `Account`) and `parse_version_ref` below (a value
+/// without `@` or with a non-numeric version is treated as "no copy source"). The form's
+/// selects only submit values from these lists, so neither has an error path.
 pub fn parse_workflow_scope(value: Option<&str>) -> WorkflowScope {
     match value {
         Some("platform") => WorkflowScope::Platform,
