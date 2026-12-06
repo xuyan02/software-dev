@@ -18,9 +18,10 @@ pub trait ObjectCodec: Sized {
     /// Write the object and return its object hash.
     ///
     /// Writing does not change the object: the fields a record holds are the fields the
-    /// object has, and a value the format does not store (an empty supporter list entry,
-    /// say) is left out of what is written rather than kept out of the object. That is
-    /// what lets [`Object::symbols`] read a record out of an object it may not change.
+    /// object has, and the name the write answers with is the [`crate::store::object_record_name`]
+    /// of the bytes it wrote. That is what lets [`Object::symbols`] read a record out of an
+    /// object it may not change, and what lets a repository check a record against the name
+    /// it is stored under.
     fn save(&self, output: &mut dyn OutputObject) -> Result<Hash32>;
 }
 
@@ -1579,19 +1580,16 @@ impl ObjectCodec for RequirementStory {
     }
 
     fn save(&self, output: &mut dyn OutputObject) -> Result<Hash32> {
-        // The protagonist is not one of their own supporters, and the record does not name
-        // them as one: filtered here, on the way out, so writing does not have to change the
-        // object (and [`Object::symbols`] does not have to copy it to write a record).
-        let supporters: Vec<SymbolHash> = self
-            .supporters
-            .iter()
-            .copied()
-            .filter(|user| *user != self.protagonist)
-            .collect();
         let version = output.version();
         if version < 4 {
             bail!("RequirementStory v{version} is read-only; save it as v4");
         }
+        // The record and its name are the same fields: `compute_object_hash` hashes
+        // exactly what is written below, so nothing is dropped on the way out. A story
+        // whose supporters name its protagonist is a data error `arche check` reports
+        // ([`crate::requirement_check`], and [`crate::repo::Repository::check`] for the
+        // reference fields); dropping the entry here hid it and stored the object's
+        // name as the hash of bytes that were not its content.
         let object_hash = self.compute_object_hash(version);
         output.symbol(self.qname);
         output.symbol(self.name);
@@ -1600,7 +1598,7 @@ impl ObjectCodec for RequirementStory {
         output.u8(self.frequency);
         output.object(self.narrative);
         write_texts(output, &self.requirement);
-        output.symbols(&supporters);
+        output.symbols(&self.supporters);
         output.symbols(&self.functions);
         output.symbol(self.protagonist);
         output.text(&self.display_name);
@@ -1628,7 +1626,9 @@ impl RequirementStory {
     fn load_v2(&mut self, input: &mut dyn InputObject, store: &dyn Store) -> Result<()> {
         self.load_v1(input, store)?;
         self.protagonist = input.symbol()?;
-        self.supporters.retain(|user| *user != self.protagonist);
+        // The supporters are kept as the record wrote them, protagonist included: the
+        // record is the object, and "the protagonist is also a supporter" is a data
+        // error `arche check` reports rather than one a read may silently rewrite.
         // Old v2 stories stored a trailing flow document.
         match input.remaining() {
             0 => {}
@@ -1645,7 +1645,6 @@ impl RequirementStory {
     fn load_v3(&mut self, input: &mut dyn InputObject, store: &dyn Store) -> Result<()> {
         self.load_v1(input, store)?;
         self.protagonist = input.symbol()?;
-        self.supporters.retain(|user| *user != self.protagonist);
         self.display_name = input.text()?;
         if input.remaining() != 0 {
             bail!(
@@ -1667,7 +1666,6 @@ impl RequirementStory {
         self.supporters = input.symbols()?;
         self.functions = input.symbols()?;
         self.protagonist = input.symbol()?;
-        self.supporters.retain(|user| *user != self.protagonist);
         self.display_name = input.text()?;
         Ok(())
     }
@@ -4190,5 +4188,78 @@ mod tests {
         assert_eq!(system.usage().items().len(), 1);
         assert_eq!(system.usage().items()[0].title(), "用法");
         assert_eq!(system.usage().items()[0].body().items(), ["用法段落。"]);
+    }
+
+    /// The name a story is stored under is the name of the bytes it wrote. A story
+    /// whose supporters named its protagonist used to be written with the protagonist
+    /// filtered out while its name was computed over the unfiltered list, so the record
+    /// did not hash to the name it was stored under: [`Repository::serves_record`]
+    /// refused it, and the "protagonist in supporters" rules in `arche check`
+    /// ([`crate::requirement_check`] and [`Repository::check`]) could never fire on real
+    /// data. The record and the object answer the same fields, so both hold again.
+    #[test]
+    fn a_story_whose_supporters_name_its_protagonist_is_stored_under_its_own_name() {
+        use crate::listing::relative_record;
+        use crate::pack::PackKind;
+        use crate::store::object_record_name;
+
+        let temp = TempDir::new().unwrap();
+        let repo = Repository::init(temp.path()).unwrap();
+        let (alice, _) = repo.create_requirement_user("alice", "Alice").unwrap();
+        let alice = repo.resolve(alice).unwrap();
+        let (story, _) = repo.create_requirement_story("journey").unwrap();
+        let story = repo.resolve(story).unwrap();
+
+        repo.set_refs(&story, "supporters", std::slice::from_ref(&alice))
+            .unwrap();
+        // The same user as the protagonist: a data error, not a write error - the help
+        // says `arche check` reports it, so the write has to keep it.
+        repo.set_refs(&story, "protagonist", std::slice::from_ref(&alice))
+            .unwrap();
+
+        let hash = repo.find_by_qname(&story).unwrap();
+        let record = repo
+            .record_bytes(&relative_record("objects", hash.0))
+            .unwrap()
+            .expect("the story record is stored");
+        assert_eq!(
+            object_record_name(&record).unwrap(),
+            hash,
+            "the record is not stored under the name of its own bytes"
+        );
+        assert!(
+            repo.serves_record(PackKind::Object, hash.0).unwrap(),
+            "the repository does not serve the record it just wrote"
+        );
+
+        let object = repo.read(hash).unwrap();
+        assert_eq!(
+            object.compute_object_hash(),
+            hash.0,
+            "the object's own hash is not the name its record is stored under"
+        );
+        let Object::RequirementStory(read) = object else {
+            panic!("not a requirement story");
+        };
+        assert!(
+            read.supporters().contains(&read.protagonist().get()),
+            "the read dropped the supporter entry the record holds: {:?}",
+            read.supporters()
+        );
+
+        let errors = repo.check().unwrap();
+        assert!(
+            errors
+                .iter()
+                .any(|error| error.contains("protagonist must not be in supporters")),
+            "arche check does not report the record it just read: {errors:?}"
+        );
+        let errors = crate::requirement_check::check(&repo).unwrap();
+        assert!(
+            errors
+                .iter()
+                .any(|error| error.contains("protagonist-in-supporters")),
+            "the requirement check does not report the record: {errors:?}"
+        );
     }
 }

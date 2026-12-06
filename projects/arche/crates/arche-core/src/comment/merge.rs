@@ -7,7 +7,9 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use super::Comment;
+use anyhow::Result;
+
+use super::{Comment, id_after};
 
 /// Merge one incoming snapshot into a local table.
 ///
@@ -21,7 +23,7 @@ pub(super) fn merge_comments(
     local: Vec<Comment>,
     incoming: &[Comment],
     remote_authoritative: bool,
-) -> (Vec<Comment>, bool) {
+) -> Result<(Vec<Comment>, bool)> {
     let mut store = MergeStore::new(local);
     let mut changed = false;
     for remote in incoming.iter().cloned() {
@@ -43,16 +45,16 @@ pub(super) fn merge_comments(
         }
         if let Some(position) = store.find_id(remote.id) {
             if remote_authoritative {
-                let id = store.next_id();
+                let id = store.next_id()?;
                 store.renumber(position, id);
             } else {
-                remote.id = store.next_id();
+                remote.id = store.next_id()?;
             }
         }
         store.push(remote);
         changed = true;
     }
-    (store.into_comments(), changed)
+    Ok((store.into_comments(), changed))
 }
 
 /// Reconcile the two copies of one comment.
@@ -231,8 +233,14 @@ impl MergeStore {
     }
 
     /// Next free ID: the maximum live ID plus one, like [`next_id`].
-    fn next_id(&self) -> u64 {
-        self.live_ids.keys().next_back().copied().unwrap_or(0) + 1
+    ///
+    /// The IDs in a merge are the ones the two tables carry, and a remote table's IDs
+    /// come from the other end ([`next_id`]). A collision on the last id there is
+    /// ([`u64::MAX`]) therefore cannot be renumbered by adding one - that panics in a
+    /// debug build and wraps to zero in a release one - so the answer is
+    /// [`super::id_after`]'s, the same one [`next_id`] gives the store.
+    fn next_id(&self) -> Result<u64> {
+        id_after(self.live_ids.keys().next_back().copied())
     }
 
     /// Give the comment at `position` the ID `id`.
@@ -534,9 +542,9 @@ mod tests {
             }
             if let Some(index) = comments.iter().position(|comment| comment.id == remote.id) {
                 if remote_authoritative {
-                    comments[index].id = next_id(&comments);
+                    comments[index].id = next_id(&comments).unwrap();
                 } else {
-                    remote.id = next_id(&comments);
+                    remote.id = next_id(&comments).unwrap();
                 }
             }
             comments.push(remote);
@@ -673,5 +681,43 @@ mod tests {
                 .iter()
                 .any(|comment| comment.body == "remote-other" && comment.id != 1)
         );
+    }
+
+    /// The ids of an incoming table come from the other end, so a collision on the
+    /// last id there is cannot be renumbered by adding one: that panics in a debug
+    /// build and wraps to zero in a release one, and zero can be an id the table
+    /// already uses. Both directions - the server renumbering the incoming copy and
+    /// the client renumbering around the server's - report the exhausted space, and
+    /// a failed merge publishes nothing.
+    #[test]
+    fn a_collision_on_the_last_id_is_an_error_rather_than_a_panic_or_a_wrapped_id() {
+        let temp = TempDir::new().unwrap();
+        let store = store(&temp);
+        let local = comment(u64::MAX, "local", false);
+        store.save(std::slice::from_ref(&local)).unwrap();
+
+        let remote_other = comment(u64::MAX, "remote-other", false);
+        for remote_authoritative in [true, false] {
+            let error = store
+                .merge(
+                    &encode_comments(std::slice::from_ref(&remote_other)),
+                    remote_authoritative,
+                )
+                .unwrap_err();
+            let error = format!("{error:#}");
+            assert!(
+                error.contains(&u64::MAX.to_string()),
+                "authoritative {remote_authoritative}: the collision did not report the \
+                 exhausted id space: {error}"
+            );
+        }
+
+        let comments = store.load().unwrap();
+        assert_eq!(
+            comments.len(),
+            1,
+            "a failed merge published a table: {comments:?}"
+        );
+        assert_eq!(comments[0].id, u64::MAX);
     }
 }
