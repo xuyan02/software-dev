@@ -10,9 +10,10 @@
 # in both and could not be checked from either. They live here instead, so each
 # script keeps only its own policy (what to report, what to refuse).
 #
-# Sourced, not executed: the callers set `set -eu`, and every function here is
-# written to return the same status they would have read from the command they
-# used to run inline.
+# Sourced, not executed: the callers set `set -eu`. `sshd_effective_dump` is the
+# only function that forwards a status from `sshd` - its exit code says whether
+# sshd answered; the rest are pure filters over stdin or files, so their status
+# only describes the filter, never whether sshd answered.
 
 # Name of the key command, and the line that names it. `sshd` reads the first
 # AuthorizedKeysCommand it obtains per Match block, so a host with two of these
@@ -32,17 +33,32 @@ sshd_named_configs() {
     done
 }
 
-# The AuthorizedKeysCommand sshd would run for the service account, or an empty
-# answer when it has none (`sshd -T` reports the keyword as `none`).
+# The `sshd -T` dump that answers "which AuthorizedKeysCommand would sshd run
+# for this account", and the command line read from it.
+#
+# The dump is returned as this function's output, not kept in a variable here:
+# both callers ask the question in a command substitution (`dump=$(...)`), so a
+# variable assigned inside it dies with that subshell - and `set -u` in the
+# callers turned their read of it into a shell error ("SSHD_EFFECTIVE_DUMP:
+# parameter not set") with sshd's own diagnostic already discarded. What crosses
+# back is the dump on stdout plus `sshd`'s own exit status; each caller decides
+# what to do with it (install-sshd.sh prints it and exits 65, install.sh hides
+# it and reports that it could not check).
 #
 # Returns non-zero when `sshd -T` itself cannot answer - the caller decides
-# whether that is "cannot check" or "not installed". Its output is left in
-# `SSHD_EFFECTIVE_DUMP` so a caller can show it instead of guessing.
+# whether that is "cannot check" or "not installed".
 #
-#   sshd_effective_command <user>
+#   sshd_effective_dump <user>
+sshd_effective_dump() {
+    sshd -T -C "user=$1,host=localhost,addr=127.0.0.1"
+}
+
+# The AuthorizedKeysCommand in the dump on stdin, or an empty answer when sshd
+# has none (`sshd -T` reports the keyword as `none`).
+#
+#   sshd_effective_dump <user> | sshd_effective_command
 sshd_effective_command() {
-    SSHD_EFFECTIVE_DUMP=$(sshd -T -C "user=$1,host=localhost,addr=127.0.0.1" 2>/dev/null) || return 1
-    effective=$(printf '%s\n' "$SSHD_EFFECTIVE_DUMP" | sed -n 's/^[Aa]uthorizedkeyscommand //p' | head -n 1)
+    effective=$(sed -n 's/^[Aa]uthorizedkeyscommand //p' | head -n 1)
     case "$effective" in
         none) effective= ;;
     esac

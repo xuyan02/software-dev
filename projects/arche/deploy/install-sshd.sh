@@ -336,9 +336,9 @@ includes_drop_in_dir() {
     grep -Eq "^[[:space:]]*Include[[:space:]]+([^[:space:]#]+[[:space:]]+)*($config_dir/\\*\\.conf|$drop_in_name/\\*\\.conf)([[:space:]]|\$)" "$main_config" 2>/dev/null
 }
 expected="/usr/local/bin/foundry-arche-authorized-keys %u %t %k $authorized_keys"
-if ! effective=$(sshd_effective_command foundry-arche); then
+if ! sshd_dump=$(sshd_effective_dump foundry-arche 2>&1); then
     echo "cannot check which configuration sshd would use: sshd -T failed:" >&2
-    printf '%s\n' "$SSHD_EFFECTIVE_DUMP" >&2
+    printf '%s\n' "$sshd_dump" >&2
     echo "$config is left in place, but nothing below this script supports that sshd reads it." >&2
     if [ "$created_config_dir" = yes ]; then
         echo "$config_dir did not exist before this run and was created to hold that file." >&2
@@ -354,6 +354,7 @@ if ! effective=$(sshd_effective_command foundry-arche); then
     echo "  sshd -T -C user=foundry-arche,host=localhost,addr=127.0.0.1 | grep '^authorizedkeyscommand'" >&2
     exit 65
 fi
+effective=$(printf '%s\n' "$sshd_dump" | sshd_effective_command)
 if [ "$effective" != "$expected" ]; then
     echo "$config is not the AuthorizedKeysCommand sshd uses for foundry-arche:" >&2
     echo "  the drop-in names: $expected" >&2

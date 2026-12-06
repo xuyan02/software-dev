@@ -13,7 +13,7 @@
 # agent logins get.
 #
 # The script does not modify sshd_config. Install exactly one of the two
-# documented configurations: deploy/sshd_config.example (serves
+# documented configurations: sshd_config.example, next to this script (serves
 # /etc/arche/keys) or the drop-in install-sshd.sh writes (serves a
 # control-plane authorized_keys handed over as the fourth argument). sshd keeps
 # the first AuthorizedKeysCommand it obtains for a Match block, so the second
@@ -25,7 +25,11 @@ set -eu
 # command", "which AuthorizedKeysCommand sshd uses") are the same ones
 # install-sshd.sh refuses to install over, so they live in one file and are
 # answered the same way for both scripts.
-deploy_dir=$(dirname "$0")
+# Resolved to the absolute directory once here: everything this script takes
+# from its own directory (the shared report, the two wrappers, the example it
+# tells the operator to copy) is named through this one value, so moving the
+# script or changing how it is found is a change in one place.
+deploy_dir=$(cd "$(dirname "$0")" && pwd -P)
 . "$deploy_dir/sshd-report.sh"
 
 arche_bin=${1:-}
@@ -96,8 +100,8 @@ fi
 usermod --shell /bin/sh "$service_user"
 
 install -d -m 0755 /usr/local/bin
-install -m 0755 "$(dirname "$0")/foundry-arche-stdio" /usr/local/bin/foundry-arche-stdio
-install -m 0755 "$(dirname "$0")/foundry-arche-authorized-keys" /usr/local/bin/foundry-arche-authorized-keys
+install -m 0755 "$deploy_dir/foundry-arche-stdio" /usr/local/bin/foundry-arche-stdio
+install -m 0755 "$deploy_dir/foundry-arche-authorized-keys" /usr/local/bin/foundry-arche-authorized-keys
 install -m 0755 "$arche_bin" /usr/local/bin/arche
 
 install -d -m 0755 "$config_dir"
@@ -248,7 +252,8 @@ named_count=$(printf '%s\n' "$named_configs" | grep -c . || true)
 # reads - and cannot stay silent when sshd has no AuthorizedKeysCommand at all.
 effective_command=
 effective_checked=no
-if effective_command=$(sshd_effective_command "$service_user"); then
+if effective_dump=$(sshd_effective_dump "$service_user" 2>/dev/null); then
+    effective_command=$(printf '%s\n' "$effective_dump" | sshd_effective_command)
     effective_checked=yes
 fi
 
@@ -257,7 +262,7 @@ Installed Arche SSH service.
 
 1. Exactly one sshd configuration decides where keys come from - install one of:
    - Foundry (the control plane writes the keys):
-       sudo ./install-sshd.sh /home/<operator>/.foundry/arche-sshd/authorized_keys "\$USER"
+       sudo $deploy_dir/install-sshd.sh /home/<operator>/.foundry/arche-sshd/authorized_keys "\$USER"
      That drop-in hands sshd that file as the fourth argument; $config_dir/keys
      is NOT read on such a host.
    - standalone (this host keeps its own key list): add lines such as
@@ -265,10 +270,10 @@ Installed Arche SSH service.
        ssh-ed25519 AAAA... project admin
      to $config_dir/keys (append "admin" after the repository name to make that
      key an admin, which may move a protected branch), then install
-     deploy/sshd_config.example (no fourth argument) as
+     $deploy_dir/sshd_config.example (no fourth argument) as
      /etc/ssh/sshd_config.d/arche.conf and reload sshd; do not run install-sshd.sh.
      That directory does not exist on every host, so the copy creates it with -D:
-       sudo install -D -m 0644 deploy/sshd_config.example /etc/ssh/sshd_config.d/arche.conf
+       sudo install -D -m 0644 $deploy_dir/sshd_config.example /etc/ssh/sshd_config.d/arche.conf
      (plain 'install -m 0644' stops with "cannot create regular file ...: No such
      file or directory" and installs nothing.)
    sshd keeps the first AuthorizedKeysCommand it obtains for
@@ -299,7 +304,7 @@ if [ ! -d /etc/ssh/sshd_config.d ]; then
     echo '/etc/ssh/sshd_config.d does not exist on this host yet, so both installs above have to'
     echo 'create it: install-sshd.sh does that itself (install -d -m 0755), and the standalone'
     echo 'copy does it with -D:'
-    echo '  sudo install -D -m 0644 deploy/sshd_config.example /etc/ssh/sshd_config.d/arche.conf'
+    echo "  sudo install -D -m 0644 $deploy_dir/sshd_config.example /etc/ssh/sshd_config.d/arche.conf"
 fi
 
 if [ -n "$named_configs" ]; then
