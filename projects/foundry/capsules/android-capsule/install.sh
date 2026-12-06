@@ -215,7 +215,7 @@ if [[ "$SKIP_SMOKE" -eq 0 ]]; then
     else
         # The smoke test is the library's own demo, not a second copy of the container
         # specification. `AndroidCapsule::create()` is what a caller runs: the create arguments
-        # (`src/lib.rs`, `build_create_args_owned`), the port publishing and the readiness probe
+        # (`src/lib.rs`, `build_create_args`), the port publishing and the readiness probe
         # (`src/adb.rs`, `wait_for_device`/`wait_for_boot`) are the ones the crate ships. The block
         # that used to live here repeated all of them - `--device /dev/kvm`, `--shm-size`,
         # `--memory`, `--cpus`, `--pids-limit`, `--cap-drop`, `--security-opt`, `-p 127.0.0.1::5555`

@@ -28,8 +28,9 @@ use arche_core::{AlreadyExists, NoSuchRepository, Repository, is_unfinished_init
 
 use crate::answers::{
     CommentsAnswer, INVALID_RECORD_NAME, ListingAnswer, ListingRequest, RecordAnswer, RefListing,
-    answer_room_message, comments_answer, listing_answer, listing_query, listing_too_large_message,
-    query_pairs, query_value, record_answer, ref_listing_answer, too_large_message,
+    answer_room_message, comments_answer, comments_import, listing_answer, listing_query,
+    listing_too_large_message, query_pairs, query_value, record_answer, ref_listing_answer,
+    too_large_message,
 };
 use crate::body::{AnswerBody, Body, HeldBytes, MAX_ANSWER_BODY, text};
 use crate::push::{
@@ -207,7 +208,15 @@ pub(crate) fn answer(repositories: &Repositories, ask: &Ask<'_>) -> Result<Answe
 /// this is only that answer in the words of this transport's [`Answer`]: a table past the bound
 /// is `413`, one the process has no room for is `503`, and both can be sent again.
 fn comment_store_answer(bytes: Vec<u8>, answers: &Arc<HeldBytes>) -> Answer {
-    match comments_answer(bytes, answers) {
+    comment_answer_of(comments_answer(bytes, answers))
+}
+
+/// One [`CommentsAnswer`] in the words of this transport's [`Answer`]: the table is the body,
+/// and the two refusals are answers a request may be sent again for - `413` for one past the
+/// bound a single answer may carry, `503` for one the process has no room for. Both are asked
+/// before a comment store is written ([`crate::answers::comments_import`]).
+fn comment_answer_of(answer: CommentsAnswer) -> Answer {
+    match answer {
         CommentsAnswer::Body(body) => Answer::Body(body),
         CommentsAnswer::TooLarge => Answer::TooLarge(too_large_message()),
         CommentsAnswer::Busy => Answer::Busy(answer_room_message()),
@@ -278,51 +287,17 @@ fn list_repositories(repositories: &Repositories, answers: &Arc<HeldBytes>) -> R
 /// `PUT /<repo>/comments`: merge the request's table into this repository's, and answer
 /// with the merged one.
 ///
-/// The answer is the merged table, so it is bounded like one - but what may be answered is
-/// decided **before** the store is written: `413` and `503` are requests that wrote nothing
-/// and may be sent again (design.md §14.3 puts `503` at exactly that, and a client retries it
-/// unaltered). Writing first made the opposite true: a table that had grown past
-/// [`MAX_ANSWER_BODY`] - and a comment store only ever grows - was merged into the
-/// repository and then answered `413`, so every comment sync of that repository failed
-/// *after* its bytes landed, with no request that could ever succeed.
+/// The rule is [`crate::answers::comments_import`]'s, and it is the one stdio's `COMMENTS
+/// <len>` command takes as well: the answer is the merged table, and what may be answered is
+/// decided before the store is written - so `413` and `503` here are requests that wrote
+/// nothing and may be sent again (design.md §14.3). The sentence of each refusal, and why the
+/// write comes second, are stated with the rule.
 fn comment_import(repo: &Repository, ask: &Ask<'_>) -> Result<Answer> {
-    comment_import_with(repo, ask.body, ask.answers, MAX_ANSWER_BODY)
-}
-
-/// [`comment_import`] under a bound the caller chooses, so a test can fill one.
-///
-/// The bound is asked of `local + incoming`: a merge holds one record per comment either end
-/// has, and one record is written once, so a table larger than the local one and this
-/// request's together is one no merge can produce. The process's room for answers is taken
-/// for that same upper bound before the write, and narrowed to what the merge actually
-/// produced before the answer travels ([`crate::body::HeldBytesCount::give_back`]).
-fn comment_import_with(
-    repo: &Repository,
-    body: &[u8],
-    answers: &Arc<HeldBytes>,
-    bound: usize,
-) -> Result<Answer> {
-    let local = repo.export_comments()?;
-    let most = local.len() + body.len();
-    if most > bound {
-        return Ok(Answer::TooLarge(too_large_message()));
-    }
-    let mut held = answers.watch();
-    if !held.count(most) {
-        return Ok(Answer::Busy(answer_room_message()));
-    }
-    let merged = repo.import_comments(body, false)?;
-    // The estimate above is what the merge may hold, and the answer holds what it did: the
-    // room is narrowed to the bytes that travel, and not kept at the estimate.
-    held.give_back(most.saturating_sub(merged.len()));
-    if merged.len() > bound {
-        // A comment another writer added between the export above and the merge is the one
-        // table the estimate cannot cover. The merge wrote what it made either way, and that
-        // table is the one every later answer refuses; what this request can still do is not
-        // answer with bytes past the bound.
-        return Ok(Answer::TooLarge(too_large_message()));
-    }
-    Ok(Answer::Body(AnswerBody::held(merged, held)))
+    Ok(comment_answer_of(comments_import(
+        repo,
+        ask.body,
+        ask.answers,
+    )?))
 }
 
 /// `POST /repos:name=&source=`: make a repository, or say why it cannot be made.
@@ -747,8 +722,9 @@ fn failure_is_io(error: &anyhow::Error) -> bool {
 /// entry points its callers use, so a change to this rule fails here and nowhere else.
 #[cfg(test)]
 mod tests {
+    use crate::answers::{CommentsAnswer, comments_import_with};
     use crate::body::{HeldBytes, MAX_IN_FLIGHT_ANSWERS};
-    use crate::routes::{Answer, Ask, Repositories, answer, comment_import_with};
+    use crate::routes::{Answer, Ask, Repositories, answer};
     use crate::session::PushSessions;
     use crate::stdio::StdioIdentity;
     use crate::tests::stdio_session;
@@ -990,9 +966,9 @@ mod tests {
         // one answer, so it is `413` - and the store is the one that was here before the
         // request, not one the refusal left behind.
         let room = Arc::new(HeldBytes::new(MAX_IN_FLIGHT_ANSWERS));
-        let refused = comment_import_with(&repo, &incoming, &room, before.len()).unwrap();
+        let refused = comments_import_with(&repo, &incoming, &room, before.len()).unwrap();
         assert!(
-            matches!(&refused, Answer::TooLarge(text) if text.contains("larger than")),
+            matches!(&refused, CommentsAnswer::TooLarge),
             "a comment store past the answer bound was not refused"
         );
         assert_eq!(
