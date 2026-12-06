@@ -2108,3 +2108,167 @@ async fn awarding_a_score_never_outlives_the_project() {
             .is_none()
     );
 }
+
+/// The memory adapter's `insert_check_rejects_a_duplicate_id`: `git_merge_request_checks.id` is
+/// the primary key, so a second check with an id that is already stored is a unique violation
+/// and `map_write_error` answers `Duplicate`. The row another request owns stays where it is -
+/// `checks_at_commit` is the input of the approve/merge gate, and a silent replacement would
+/// change that gate's answer.
+#[tokio::test]
+async fn insert_check_rejects_a_duplicate_id() {
+    let Some(store) = test_store().await else {
+        eprintln!("TEST_DATABASE_URL is unset; skipping Postgres integration test");
+        return;
+    };
+
+    let (_owner, project, request) = project_with_request(&store, "duplicate-check").await;
+    let now = OffsetDateTime::now_utc();
+    let check = GitMergeRequestCheckDAO {
+        id: Uuid::now_v7(),
+        project_id: project.id,
+        merge_request_id: request.id,
+        kind: "test".to_string(),
+        command: "cargo test".to_string(),
+        exit_code: Some(0),
+        summary: "all green".to_string(),
+        log: String::new(),
+        commit: request.head_commit.clone(),
+        created_at: now,
+    };
+    GitMergeRequestRepository::insert_check(&store, &check)
+        .await
+        .unwrap();
+
+    let other = GitMergeRequestDAO {
+        id: Uuid::now_v7(),
+        project_id: project.id,
+        task_id: None,
+        title: "Another review".to_string(),
+        description: String::new(),
+        source_branch: "code/other".to_string(),
+        target_branch: "master".to_string(),
+        base_commit: "base".to_string(),
+        head_commit: "other-head".to_string(),
+        status: GitMergeRequestStatus::Open,
+        created_by: request.created_by,
+        created_at: now,
+        updated_at: now,
+        approved_by: None,
+        approved_at: None,
+        merge_commit: None,
+        merged_by: None,
+        merged_at: None,
+        delivery_url: None,
+    };
+    GitMergeRequestRepository::insert(&store, &other)
+        .await
+        .unwrap();
+    let mut duplicate = check.clone();
+    duplicate.merge_request_id = other.id;
+    duplicate.commit = other.head_commit.clone();
+    duplicate.summary = "overwrite the first check".to_string();
+
+    assert!(matches!(
+        GitMergeRequestRepository::insert_check(&store, &duplicate).await,
+        Err(RepoError::Duplicate(_))
+    ));
+
+    let first = GitMergeRequestRepository::checks_at_commit(
+        &store,
+        project.id,
+        request.id,
+        &request.head_commit,
+    )
+    .await
+    .unwrap();
+    assert_eq!(first.len(), 1, "the refused write must not move the row");
+    assert_eq!(
+        first[0].summary, "all green",
+        "the stored check must keep its summary"
+    );
+    assert!(
+        GitMergeRequestRepository::checks_at_commit(
+            &store,
+            other.project_id,
+            other.id,
+            &other.head_commit
+        )
+        .await
+        .unwrap()
+        .is_empty(),
+        "the refused write must not appear under the other request"
+    );
+}
+
+/// The memory adapter's `save_diff_rejects_a_duplicate_id`: `git_merge_request_diffs.id` is the
+/// primary key, so an id another request already holds is refused with `Duplicate` and the
+/// transaction rolls back - that request keeps its diff, the request being written keeps none.
+#[tokio::test]
+async fn save_diff_rejects_a_duplicate_id() {
+    let Some(store) = test_store().await else {
+        eprintln!("TEST_DATABASE_URL is unset; skipping Postgres integration test");
+        return;
+    };
+
+    let (_owner, project, request) = project_with_request(&store, "duplicate-diff").await;
+    let now = OffsetDateTime::now_utc();
+    let diff = GitMergeRequestDiffDAO {
+        id: Uuid::now_v7(),
+        project_id: project.id,
+        merge_request_id: request.id,
+        base_commit: "base".to_string(),
+        head_commit: request.head_commit.clone(),
+        patch: "the first patch".to_string(),
+        created_at: now,
+    };
+    GitMergeRequestRepository::save_diff(&store, &diff)
+        .await
+        .unwrap();
+
+    let other = GitMergeRequestDAO {
+        id: Uuid::now_v7(),
+        project_id: project.id,
+        task_id: None,
+        title: "Another review".to_string(),
+        description: String::new(),
+        source_branch: "code/other".to_string(),
+        target_branch: "master".to_string(),
+        base_commit: "base".to_string(),
+        head_commit: "other-head".to_string(),
+        status: GitMergeRequestStatus::Open,
+        created_by: request.created_by,
+        created_at: now,
+        updated_at: now,
+        approved_by: None,
+        approved_at: None,
+        merge_commit: None,
+        merged_by: None,
+        merged_at: None,
+        delivery_url: None,
+    };
+    GitMergeRequestRepository::insert(&store, &other)
+        .await
+        .unwrap();
+    let mut duplicate = diff.clone();
+    duplicate.merge_request_id = other.id;
+    duplicate.patch = "the other patch".to_string();
+
+    assert!(matches!(
+        GitMergeRequestRepository::save_diff(&store, &duplicate).await,
+        Err(RepoError::Duplicate(_))
+    ));
+
+    let first = GitMergeRequestRepository::latest_diff(&store, project.id, request.id)
+        .await
+        .unwrap()
+        .expect("the refused write must not take the first request's diff away");
+    assert_eq!(first.id, diff.id);
+    assert_eq!(first.patch, "the first patch");
+    assert!(
+        GitMergeRequestRepository::latest_diff(&store, project.id, other.id)
+            .await
+            .unwrap()
+            .is_none(),
+        "the refused write must not become the other request's diff"
+    );
+}

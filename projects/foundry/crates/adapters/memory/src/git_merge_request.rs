@@ -418,10 +418,23 @@ impl GitMergeRequestRepository for InMemoryStore {
         if !requests.contains_key(&check.merge_request_id) {
             return Err(RepoError::NotFound);
         }
-        self.git_merge_request_checks
+        let mut checks = self
+            .git_merge_request_checks
             .write()
-            .expect("lock poisoned")
-            .insert(check.id, check.clone());
+            .expect("lock poisoned");
+        // `git_merge_request_checks.id` is the primary key in Postgres, so reusing an id is a
+        // unique violation that `map_write_error` reports as `Duplicate`. `HashMap::insert`
+        // overwrote the row instead, silently replacing another request's review evidence while
+        // the caller was told the write succeeded. Checked under the same critical section that
+        // stores the check, in the `projects` -> `git_merge_requests` ->
+        // `git_merge_request_checks` order taken above.
+        if checks.contains_key(&check.id) {
+            return Err(RepoError::Duplicate(format!(
+                "git merge request check {}",
+                check.id
+            )));
+        }
+        checks.insert(check.id, check.clone());
         Ok(())
     }
 
@@ -462,6 +475,19 @@ impl GitMergeRequestRepository for InMemoryStore {
         // One diff per merge request, like the Postgres adapter's delete-and-insert: the
         // stored diff is the current review object, and `latest_diff` is the only reader.
         let mut diffs = self.git_merge_request_diffs.write().expect("lock poisoned");
+        // `git_merge_request_diffs.id` is the primary key in Postgres too, so an id another row
+        // already holds is a unique violation that `map_write_error` reports as `Duplicate`.
+        // Checked before the `retain` below: that call drops this request's previous diff, and a
+        // refusal after it would leave the request without a diff. A row of *this* request is
+        // not a duplicate - Postgres deletes it in the same transaction before the insert.
+        if diffs.get(&diff.id).is_some_and(|stored| {
+            stored.project_id != diff.project_id || stored.merge_request_id != diff.merge_request_id
+        }) {
+            return Err(RepoError::Duplicate(format!(
+                "git merge request diff {}",
+                diff.id
+            )));
+        }
         diffs.retain(|_, existing| {
             existing.project_id != diff.project_id
                 || existing.merge_request_id != diff.merge_request_id
@@ -810,6 +836,115 @@ mod tests {
         assert_eq!(
             after[0].body, "Please fix this",
             "the stored comment must keep its body"
+        );
+    }
+
+    /// `git_merge_request_checks.id` is the primary key in Postgres, so a second check with an
+    /// id that is already stored is a unique violation that `map_write_error` reports as
+    /// `Duplicate`. The memory store used `HashMap::insert` and answered `Ok`, which replaced
+    /// another request's row without a word while `checks_at_commit` - the input of the
+    /// approve/merge gate - silently lost it.
+    #[tokio::test]
+    async fn insert_check_rejects_a_duplicate_id() {
+        let (store, request, _thread) = store_with_thread().await;
+        let check = GitMergeRequestCheckDAO {
+            id: Uuid::now_v7(),
+            project_id: request.project_id,
+            merge_request_id: request.id,
+            kind: "test".to_string(),
+            command: "cargo test".to_string(),
+            exit_code: Some(0),
+            summary: "all green".to_string(),
+            log: String::new(),
+            commit: request.head_commit.clone(),
+            created_at: OffsetDateTime::now_utc(),
+        };
+        GitMergeRequestRepository::insert_check(&*store, &check)
+            .await
+            .unwrap();
+
+        let other = merge_request(request.project_id);
+        GitMergeRequestRepository::insert(&*store, &other)
+            .await
+            .unwrap();
+        let mut duplicate = check.clone();
+        duplicate.merge_request_id = other.id;
+        duplicate.commit = other.head_commit.clone();
+        duplicate.summary = "overwrite the first check".to_string();
+
+        let result = GitMergeRequestRepository::insert_check(&*store, &duplicate).await;
+        assert!(matches!(result, Err(RepoError::Duplicate(_))));
+
+        let first = GitMergeRequestRepository::checks_at_commit(
+            &*store,
+            request.project_id,
+            request.id,
+            &check.commit,
+        )
+        .await
+        .unwrap();
+        assert_eq!(first.len(), 1, "the refused write must not move the row");
+        assert_eq!(
+            first[0].summary, "all green",
+            "the stored check must keep its summary"
+        );
+        assert!(
+            GitMergeRequestRepository::checks_at_commit(
+                &*store,
+                other.project_id,
+                other.id,
+                &duplicate.commit
+            )
+            .await
+            .unwrap()
+            .is_empty(),
+            "the refused write must not appear under the other request"
+        );
+    }
+
+    /// `git_merge_request_diffs.id` is the primary key in Postgres: reusing an id that belongs
+    /// to another request is a unique violation, answered `Duplicate`, and the transaction
+    /// rolls back. The memory store used to `retain` this request's old diff and then overwrite
+    /// the other request's row by id - that request's `latest_diff` was gone with no error.
+    #[tokio::test]
+    async fn save_diff_rejects_a_duplicate_id() {
+        let (store, request, _thread) = store_with_thread().await;
+        let diff = GitMergeRequestDiffDAO {
+            id: Uuid::now_v7(),
+            project_id: request.project_id,
+            merge_request_id: request.id,
+            base_commit: "base".to_string(),
+            head_commit: "head".to_string(),
+            patch: "the first patch".to_string(),
+            created_at: OffsetDateTime::now_utc(),
+        };
+        GitMergeRequestRepository::save_diff(&*store, &diff)
+            .await
+            .unwrap();
+
+        let other = merge_request(request.project_id);
+        GitMergeRequestRepository::insert(&*store, &other)
+            .await
+            .unwrap();
+        let mut duplicate = diff.clone();
+        duplicate.merge_request_id = other.id;
+        duplicate.patch = "the other patch".to_string();
+
+        let result = GitMergeRequestRepository::save_diff(&*store, &duplicate).await;
+        assert!(matches!(result, Err(RepoError::Duplicate(_))));
+
+        let first = GitMergeRequestRepository::latest_diff(&*store, request.project_id, request.id)
+            .await
+            .unwrap()
+            .expect("the refused write must not take the first request's diff away");
+        assert_eq!(first.id, diff.id);
+        assert_eq!(first.patch, "the first patch");
+        assert!(
+            GitMergeRequestRepository::latest_diff(&*store, other.project_id, other.id)
+                .await
+                .unwrap()
+                .is_none(),
+            "the refused write must not become the other request's diff"
         );
     }
 }
