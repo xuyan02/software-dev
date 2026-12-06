@@ -1754,6 +1754,7 @@ fn register_all(registrations: Vec<Arc<dyn Tool>>) -> anyhow::Result<ToolRegistr
 #[cfg(test)]
 mod tests {
     use super::*;
+    use graph_lang::def::FnNodeDef;
     use std::collections::BTreeSet;
 
     /// A shell that never runs anything: the registry test only needs the
@@ -2634,54 +2635,44 @@ mod tests {
         dynamic: Vec<String>,
     }
 
-    /// The tool names a graph or a shared library asks the runtime to call.
+    /// The tool names one script body asks the runtime to call.
     ///
-    /// The graph DSL embeds Lua in `"""..."""` blocks, so this walks the source
-    /// instead of searching for `tool(`: inside a script block it follows Lua's
-    /// lexical rules, so `--` line comments, `--[[ ... ]]` block comments,
-    /// `"..."`/`'...'` strings (escapes included) and `[[...]]` long strings are
-    /// skipped. A commented-out call and the text `tool("...")` inside a string
-    /// are therefore not calls, which is what lets the caller treat every name
-    /// it collects as a real one.
-    fn graph_tool_calls(source: &str) -> GraphToolScan {
+    /// A script body is plain Lua, so this follows Lua's lexical rules instead
+    /// of searching for `tool(`: `--` line comments, `--[[ ... ]]` block
+    /// comments, `"..."`/`'...'` strings (escapes included) and `[[...]]` long
+    /// strings are skipped. A commented-out call and the text `tool("...")`
+    /// inside a string are therefore not calls, which is what lets the caller
+    /// treat every name it collects as a real one.
+    ///
+    /// The walk works on bytes and never slices the source at an arbitrary
+    /// index, so a non-ASCII byte inside a script body (in a comment, say) can
+    /// neither be read as a call nor split a `&str` at a char boundary.
+    fn script_tool_calls(source: &str) -> GraphToolScan {
         let bytes = source.as_bytes();
         let mut scan = GraphToolScan::default();
         let mut index = 0;
         let mut line = 1;
-        // The graph DSL wraps Lua in `"""..."""`; the calls happen inside.
-        let mut in_script = false;
         while index < bytes.len() {
-            if source[index..].starts_with("\"\"\"") {
-                in_script = !in_script;
-                index += 3;
-                continue;
-            }
             let byte = bytes[index];
             if byte == b'\n' {
                 line += 1;
                 index += 1;
                 continue;
             }
-            if in_script {
-                if source[index..].starts_with("--") {
-                    index = if lua_long_bracket(bytes, index + 2).is_some() {
-                        skip_lua_long_bracket(bytes, index + 2, &mut line)
-                    } else {
-                        skip_lua_line(bytes, index)
-                    };
-                    continue;
-                }
-                if byte == b'"' || byte == b'\'' {
-                    index = skip_lua_short_string(bytes, index, &mut line);
-                    continue;
-                }
-                if byte == b'[' && lua_long_bracket(bytes, index).is_some() {
-                    index = skip_lua_long_bracket(bytes, index, &mut line);
-                    continue;
-                }
-            } else if byte == b'#' {
-                // The graph DSL's own comments (`# code_develop:task_developer`).
-                index = skip_lua_line(bytes, index);
+            if bytes[index..].starts_with(b"--") {
+                index = if lua_long_bracket(bytes, index + 2).is_some() {
+                    skip_lua_long_bracket(bytes, index + 2, &mut line)
+                } else {
+                    skip_lua_line(bytes, index)
+                };
+                continue;
+            }
+            if byte == b'"' || byte == b'\'' {
+                index = skip_lua_short_string(bytes, index, &mut line);
+                continue;
+            }
+            if byte == b'[' && lua_long_bracket(bytes, index).is_some() {
+                index = skip_lua_long_bracket(bytes, index, &mut line);
                 continue;
             }
             if byte.is_ascii_alphabetic() || byte == b'_' {
@@ -2691,7 +2682,7 @@ mod tests {
                 {
                     index += 1;
                 }
-                if &source[start..index] == "tool" {
+                if &bytes[start..index] == b"tool" {
                     let call_line = line;
                     match tool_call_argument(bytes, index) {
                         ToolCallArgument::NoCall => {}
@@ -2713,7 +2704,7 @@ mod tests {
         scan
     }
 
-    /// What follows the `tool` identifier in a graph or library source.
+    /// What follows the `tool` identifier in a script body.
     enum ToolCallArgument {
         /// Not a call: the identifier is not followed by `(`.
         NoCall,
@@ -2822,31 +2813,45 @@ mod tests {
         cursor
     }
 
-    /// The `import "..."` paths one graph or library source names. The graph
-    /// loader resolves them relative to the importing file, and so does
-    /// [`graph_reachable_tool_calls`].
-    fn graph_imports(source: &str) -> Vec<String> {
-        let mut imports = Vec::new();
-        let mut in_script = false;
-        for line in source.lines() {
-            if line.matches("\"\"\"").count() % 2 == 1 {
-                in_script = !in_script;
-            }
-            if in_script {
-                continue;
-            }
-            let Some(rest) = line.trim().strip_prefix("import ") else {
+    /// The tool calls and the `import` paths of one graph or library source.
+    ///
+    /// The source is parsed by the same `graph_lang::def::parse_graph` /
+    /// `parse_library` the runtime uses, so only `script """..."""` bodies are
+    /// scanned. A `system """..."""` / `user ... """..."""` block is a prompt
+    /// for the model, not Lua: a `tool("x")` written inside one is not a call,
+    /// and a non-ASCII prompt is never walked as Lua. The imports come from the
+    /// same parse, so a commented-out `# import "..."` is not followed.
+    fn definition_tool_calls(source: &str, path: &Path) -> (Vec<String>, GraphToolScan) {
+        let is_library = path.extension().and_then(|extension| extension.to_str()) == Some("lib");
+        let (imports, node_defs) = if is_library {
+            let library = graph_lang::def::parse_library(source, path.to_path_buf())
+                .unwrap_or_else(|error| panic!("parse {}: {error}", path.display()));
+            (library.imports, library.node_defs)
+        } else {
+            let graph = graph_lang::def::parse_graph(source, path.to_path_buf())
+                .unwrap_or_else(|error| panic!("parse {}: {error}", path.display()));
+            (graph.imports, graph.node_defs)
+        };
+
+        let mut scan = GraphToolScan::default();
+        for node in node_defs {
+            // Only `def fn` bodies are Lua. A `def llm` body holds prompts and
+            // a transform, and a prompt is never executed as a script.
+            let Some(function) = node.as_any().downcast_ref::<FnNodeDef>() else {
                 continue;
             };
-            if let Some(path) = rest
-                .trim()
-                .strip_prefix('"')
-                .and_then(|rest| rest.split('"').next())
-            {
-                imports.push(path.to_string());
+            for script in &function.scripts {
+                let calls = script_tool_calls(&script.source);
+                scan.names.extend(calls.names);
+                scan.dynamic.extend(
+                    calls
+                        .dynamic
+                        .into_iter()
+                        .map(|call| format!("{} script line {call}", path.display())),
+                );
             }
         }
-        imports
+        (imports, scan)
     }
 
     /// Every `tool("...")` call a graph can reach: its own script blocks plus
@@ -2871,21 +2876,17 @@ mod tests {
         }
         let source = std::fs::read_to_string(&path)
             .unwrap_or_else(|error| panic!("read {}: {error}", path.display()));
-        let calls = graph_tool_calls(&source);
+        let (imports, calls) = definition_tool_calls(&source, &path);
         scan.names.extend(calls.names);
-        scan.dynamic.extend(
-            calls
-                .dynamic
-                .into_iter()
-                .map(|call| format!("{}: {call}", path.display())),
-        );
-        for import in graph_imports(&source) {
+        scan.dynamic.extend(calls.dynamic);
+        for import in imports {
             let base = path.parent().unwrap_or_else(|| Path::new("."));
             collect_graph_tool_calls(&base.join(import), visited, scan);
         }
     }
 
-    /// Shared Lua sources under `agents/`: libraries a graph can import.
+    /// Shared graph-library sources (`*.lib`) under `agents/`: the libraries a
+    /// graph can import. A `.lib` is graph DSL, so the same parser reads it.
     fn library_files(dir: &Path, files: &mut Vec<PathBuf>) {
         for entry in
             std::fs::read_dir(dir).unwrap_or_else(|error| panic!("read {}: {error}", dir.display()))
@@ -2893,10 +2894,7 @@ mod tests {
             let path = entry.expect("directory entry").path();
             if path.is_dir() {
                 library_files(&path, files);
-            } else if matches!(
-                path.extension().and_then(|extension| extension.to_str()),
-                Some("lib" | "lua")
-            ) {
+            } else if path.extension().and_then(|extension| extension.to_str()) == Some("lib") {
                 files.push(path);
             }
         }
@@ -2915,27 +2913,55 @@ mod tests {
         }
     }
 
-    /// The graph scan is only as good as its lexer, so it has its own cases: a
-    /// real call is a name; a `--` line comment, a `--[[ ]]` block comment, the
-    /// inside of a `"..."`/`'...'` string and a `#` DSL comment are not; and a
-    /// call whose first argument is not a literal is reported instead of being
-    /// dropped. No podman and no real graph file is involved.
+    /// The graph scan is only as good as its lexer and its notion of "script",
+    /// so it has its own cases: a real call in a `script """..."""` body is a
+    /// name; a `--` line comment, a `--[[ ]]` block comment, the inside of a
+    /// `"..."`/`'...'` string, a `#` DSL comment and a `tool("ghost")` written
+    /// inside an inline `system """..."""` prompt are not; a non-ASCII comment
+    /// inside a script neither panics nor becomes a name; a commented-out
+    /// `# import` is not followed; and a call whose first argument is not a
+    /// literal is reported instead of being dropped. No podman and no real
+    /// graph file is involved.
     #[test]
     fn the_graph_scanner_reads_calls_and_skips_comments_and_strings() {
-        let source = concat!(
-            "# code_develop:reviewer  # tool(\"ghost\", {})\n",
-            "def fn foundry.agent.review {\n",
-            "  script lang.string \"\"\"\n",
-            "  local a = tool(\"shell\", { command = \"true\" })\n",
-            "  -- tool(\"commented_out\", {})\n",
-            "  --[[ tool(\"block_commented_out\", {}) ]]\n",
-            "  local b = \"tool(\\\"in_a_string\\\")\"\n",
-            "  local c = 'tool(\\'single_quoted\\')'\n",
-            "  local d = tool('service_start', {})\n",
-            "  \"\"\"\n",
-            "}\n",
+        let source = r#"
+# code_develop:reviewer  # tool("ghost", {})
+# import "ghost.lib"
+schema foundry.code.task { "type": "object" }
+schema foundry.code.result { "type": "object" }
+capsule shell
+def fn foundry.code.verify {
+  input foundry.code.task
+  output foundry.code.result
+  script foundry.code.task """
+  local a = tool("shell", { command = "true" })
+  -- tool("commented_out", {})
+  -- 中文注释里的 tool("also_commented_out") 不是调用
+  --[[ tool("block_commented_out", {}) ]]
+  local b = "tool(\"in_a_string\")"
+  local c = 'tool(\'single_quoted\')'
+  local d = tool('service_start', {})
+  """
+}
+def llm foundry.code.review {
+  input foundry.code.task
+  output foundry.code.result
+  system """
+  这段提示词里写着 tool("ghost")，它是给模型看的文字，不是调用。
+  """
+}
+node foundry.code.verify verify
+node foundry.code.review review
+entry verify
+exit foundry.code.result
+edge verify -> review
+edge review -> exit
+"#;
+        let (imports, scan) = definition_tool_calls(source, Path::new("agents/example/main.graph"));
+        assert!(
+            imports.is_empty(),
+            "a commented-out `# import` is not an import: {imports:?}"
         );
-        let scan = graph_tool_calls(source);
         assert_eq!(
             scan.names,
             BTreeSet::from(["service_start".to_string(), "shell".to_string()]),
@@ -2943,7 +2969,23 @@ mod tests {
         );
         assert!(scan.dynamic.is_empty(), "{scan:?}");
 
-        let dynamic = graph_tool_calls("script \"\"\"\n  tool(name, {})\n  \"\"\"\n");
+        let dynamic_source = r#"
+schema foundry.code.task { "type": "object" }
+schema foundry.code.result { "type": "object" }
+def fn foundry.code.verify {
+  input foundry.code.task
+  output foundry.code.result
+  script foundry.code.task """
+  tool(name, {})
+  """
+}
+node foundry.code.verify verify
+entry verify
+exit foundry.code.result
+edge verify -> exit
+"#;
+        let (_, dynamic) =
+            definition_tool_calls(dynamic_source, Path::new("agents/example/main.graph"));
         assert!(dynamic.names.is_empty(), "{dynamic:?}");
         assert_eq!(dynamic.dynamic.len(), 1, "{dynamic:?}");
         assert!(dynamic.dynamic[0].contains("tool(name"), "{dynamic:?}");
