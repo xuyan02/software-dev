@@ -654,6 +654,30 @@ impl<W: Write> PackWriter<W> {
     pub fn copy(&mut self, kind: PackKind, hash: Hash32, place: &RecordPlace) -> Result<()> {
         match place {
             RecordPlace::Loose { path, skip } => {
+                // A pack is not a record of a record tree: its file name is not a hash of its
+                // bytes but the name of the record set it holds, so it is judged by decoding
+                // it ([`crate::store::check_record_content`]). That needs the whole file, and
+                // it is the one place this pass reads whole - the check that judges every
+                // other loose record reads the file a piece at a time.
+                if kind == PackKind::Pack {
+                    let bytes =
+                        fs::read(path).with_context(|| format!("read {}", path.display()))?;
+                    crate::store::check_record_content(kind, hash, &bytes)?;
+                    let skip = *skip as u64;
+                    let size = (bytes.len() as u64).checked_sub(skip).with_context(|| {
+                        format!("{} does not hold a record payload", path.display())
+                    })?;
+                    write_record_header(
+                        &mut self.target,
+                        &mut self.entries,
+                        &mut self.position,
+                        kind,
+                        hash,
+                        size,
+                    )?;
+                    self.target.write_all(&bytes[skip as usize..])?;
+                    return Ok(());
+                }
                 // The record is checked against its name a piece at a time, and copied the
                 // same way: a loose record can be as large as the transfer limit, and the
                 // peak this pass may cost is the index of the set and one record at a time
@@ -1170,11 +1194,26 @@ pub fn contains(dir: &Path, kind: PackKind, hash: Hash32) -> Result<bool> {
             return Ok(Some(()));
         }
         // A record inside a pack stored as a record is a record of this repository
-        // ([`records_of`]), so it is answered for as well.
-        Ok(held_entries(index)?
+        // ([`records_of`]), so it is answered for as well. Only a pack that holds a pack has
+        // records below its own index, and that is not the common case: a miss that has no
+        // nested pack to look in answers here without building the expanded listing
+        // (`held_entries`), so asking about a name this repository does not hold - what a
+        // transfer does about every name of a listing it is fetching - stays the binary search
+        // above.
+        for entry in index
+            .entries
             .iter()
-            .any(|entry| entry.kind == kind && entry.hash == hash)
-            .then_some(()))
+            .filter(|entry| entry.kind == PackKind::Pack)
+        {
+            if index
+                .nested_entries(*entry)?
+                .iter()
+                .any(|inner| inner.kind == kind && inner.hash == hash)
+            {
+                return Ok(Some(()));
+            }
+        }
+        Ok(None)
     })?;
     Ok(found.is_some())
 }
@@ -1510,6 +1549,50 @@ mod tests {
         );
     }
 
+    /// A loose file handed to the writer as a pack is judged by decoding it, the way
+    /// [`crate::store::check_record_content`] judges a pack: bytes that are not a pack are an
+    /// error the caller handles, not a panic in the process, and a pack that decodes is
+    /// copied as the record it is.
+    #[test]
+    fn a_loose_pack_is_judged_by_decoding_it() {
+        let dir = TempDir::new().unwrap();
+        let not_a_pack = dir.path().join("not-a-pack.pack");
+        fs::write(&not_a_pack, b"not a pack").unwrap();
+        let mut target = Vec::new();
+        let mut writer = PackWriter::new(&mut target, true, 1).unwrap();
+        let place = RecordPlace::Loose {
+            path: not_a_pack,
+            skip: 0,
+        };
+        let error = writer
+            .copy(PackKind::Pack, Hash32::ZERO, &place)
+            .expect_err("bytes that are not a pack were copied as one");
+        assert!(
+            format!("{error:#}").contains("does not decode"),
+            "{error:#}"
+        );
+
+        let inner = write_pack(
+            &dir,
+            &encode_indexed(&[record(PackKind::Commit, b"commit-one")]),
+        );
+        let bytes = fs::read(&inner).unwrap();
+        let mut target = Vec::new();
+        let mut writer = PackWriter::new(&mut target, true, 1).unwrap();
+        let place = RecordPlace::Loose {
+            path: inner,
+            skip: 0,
+        };
+        writer
+            .copy(PackKind::Pack, Hash32::ZERO, &place)
+            .expect("a loose pack was not copied as the record it is");
+        let written = writer.finish().unwrap();
+        let decoded = decode(written).unwrap();
+        assert_eq!(decoded.len(), 1);
+        assert_eq!(decoded[0].kind, PackKind::Pack);
+        assert_eq!(decoded[0].payload, bytes);
+    }
+
     /// Reading the name of a pack a listing named is not an error when the pack is gone: a
     /// repack or a `gc` collected it between the listing and the read, and its records are in
     /// the pack that replaced it. A file this read could not judge is still an error, and one
@@ -1573,6 +1656,11 @@ mod tests {
             .unwrap()
         );
         assert_eq!(payload, inner[0].payload);
+
+        // A name the outer pack does not hold is a miss, whether or not the pack has a nested
+        // pack to look in: the answer is the index, not the expanded listing.
+        let absent = record(PackKind::Object, b"not in this pack").hash;
+        assert!(!contains(dir.path(), PackKind::Object, absent).unwrap());
     }
 
     /// A file that could not be read this time is not a file nothing can be served from. The

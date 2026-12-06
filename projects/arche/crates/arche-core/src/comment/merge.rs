@@ -504,7 +504,7 @@ mod tests {
         store
             .clear("main", Some("technical/app"), "reviewer")
             .unwrap();
-        let restored = store.restore(added.id, "developer").unwrap();
+        let restored = store.restore("main", added.id, "developer").unwrap();
         assert!(!restored.deleted);
         assert!(restored.updated_at > added.updated_at);
         assert_eq!(restored.updated_by, "developer");

@@ -44,12 +44,14 @@ impl Hash32 {
         out
     }
 
-    /// Parse the text a name is written as: exactly 64 hexadecimal characters.
+    /// Parse the text a name is written as: exactly 64 hexadecimal characters, in either
+    /// case.
     ///
-    /// The character set is checked before any chunk is parsed, so the accepted inputs are
-    /// exactly the texts [`Hash32::to_hex`] produces. In particular a chunk such as `"+1"`,
-    /// which `u8::from_str_radix` would accept, is refused: it would name a digest with a
-    /// spelling that `to_hex()` never returns.
+    /// The character set is checked before any chunk is parsed, so a chunk such as `"+1"`,
+    /// which `u8::from_str_radix` would accept, is refused along with every other text this
+    /// spelling does not allow: `from_hex(s).to_hex() == s` holds for the text [`Hash32::to_hex`]
+    /// writes, and only for it. Upper case is read as the same digest and written back in
+    /// lower case, so a caller that has the text of a name and wants it back asks `to_hex()`.
     pub fn from_hex(text: &str) -> anyhow::Result<Self> {
         if text.len() != 64 || !text.bytes().all(|byte| byte.is_ascii_hexdigit()) {
             anyhow::bail!("hash must be 64 hex characters");
@@ -241,6 +243,10 @@ mod tests {
         assert!(Hash32::from_hex(&"é".repeat(32)).is_err());
         assert!(Hash32::from_hex(&"0".repeat(63)).is_err());
 
+        // Upper case is the one spelling `to_hex()` never writes that is still read: it is
+        // the same digest, and it comes back lower case. That is why the property the
+        // parser keeps is `from_hex(to_hex(h)) == h`, not `from_hex(s).to_hex() == s` for
+        // every accepted `s`.
         let upper = "A".repeat(64);
         assert_eq!(Hash32::from_hex(&upper).unwrap().to_hex(), "a".repeat(64));
     }

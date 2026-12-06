@@ -402,7 +402,7 @@ mod tests {
 
         // A write after that is newer, and the merge keeps it.
         assert_eq!(store.clear("main", None, "developer").unwrap(), 1);
-        let restored = store.restore(1, "developer").unwrap();
+        let restored = store.restore("main", 1, "developer").unwrap();
         assert!(!restored.deleted);
         assert!(
             restored.updated_at > pinned.updated_at,
@@ -446,7 +446,7 @@ mod tests {
         assert_eq!(store.clear("main", None, "developer").unwrap(), 1);
         let tombstone = store.load().unwrap()[0].clone();
         assert!(tombstone.deleted);
-        let restored = store.restore(1, "developer").unwrap();
+        let restored = store.restore("main", 1, "developer").unwrap();
         assert!(!restored.deleted);
         assert!(
             restored.updated_at > tombstone.updated_at,

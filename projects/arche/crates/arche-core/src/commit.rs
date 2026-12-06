@@ -159,8 +159,10 @@ impl Commit {
         })
     }
 
-    /// The name of this commit: the SHA-256 of [`Self::encode`], so it covers every field
-    /// including the order of [`Self::objects`].
+    /// The name of this commit: the SHA-256 of [`Self::encode`], so it covers every field in
+    /// the canonical order the encoding writes them - [`Self::objects`] sorted by qname, one
+    /// record per qname - which is why the order the caller filled `objects` in is not part of
+    /// the name.
     pub fn hash(&self) -> CommitHash {
         CommitHash(Hash32::sha256(&self.encode()))
     }

@@ -5018,8 +5018,8 @@ impl Repository {
     /// Like [`Self::comment_clear`], this judges the comment by the branch it is recorded
     /// under: an id from another branch's table is refused instead of being changed.
     pub fn comment_restore(&self, id: u64, by: &str) -> Result<Comment> {
-        self.a_comment_on_the_current_branch(id)?;
-        self.comments.restore(id, by)
+        let branch = self.current_branch()?;
+        self.comments.restore(&branch, id, by)
     }
 
     /// Resolve a comment of the current branch.
@@ -5028,26 +5028,8 @@ impl Repository {
     /// under: an id from another branch's table is refused instead of being changed, so a
     /// workspace cannot write a conclusion and an `updated_by` into a review it cannot list.
     pub fn comment_resolve(&self, id: u64, conclusion: &str, agent: &str) -> Result<Comment> {
-        self.a_comment_on_the_current_branch(id)?;
-        self.comments.resolve(id, conclusion, agent)
-    }
-
-    /// Refuse a change of a comment the current branch does not hold.
-    ///
-    /// Comment ids are global to the table ([`crate::comment::next_id`]), and the listings
-    /// and `comment_clear` already judge a comment by the branch it is recorded under
-    /// ([`crate::comment::branch_is_visible`]): an id handed to this workspace by another
-    /// branch's review would otherwise let it change a state it cannot even list, and the
-    /// `conclusion`/`updated_by` it wrote would travel to every copy through the merge.
-    fn a_comment_on_the_current_branch(&self, id: u64) -> Result<()> {
         let branch = self.current_branch()?;
-        let Some(recorded) = self.comments.branch_of(id)? else {
-            bail!("comment {id} not found");
-        };
-        if !crate::comment::branch_is_visible(&recorded, &branch) {
-            bail!("comment {id} is not on branch {branch}");
-        }
-        Ok(())
+        self.comments.resolve(&branch, id, conclusion, agent)
     }
 
     /// Export every branch's comments for push.
