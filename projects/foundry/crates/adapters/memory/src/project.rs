@@ -125,7 +125,8 @@ impl ProjectRepository for InMemoryStore {
         // `git_review_threads.merge_request_id references git_merge_requests (id) on delete
         // cascade`, so a thread goes with the request it names even when its own
         // `project_id` points at another project (which `insert_thread` accepts: it checks
-        // that the request exists, not that it is in the thread's project).
+        // that the request and the thread's own project exist, not that the request is in
+        // that project).
         let removed_threads: Vec<Uuid> = {
             let mut threads = self.git_review_threads.write().expect("lock poisoned");
             let removed = threads

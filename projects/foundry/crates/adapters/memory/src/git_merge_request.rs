@@ -243,6 +243,25 @@ impl GitMergeRequestRepository for InMemoryStore {
                 "review comment does not belong to thread".to_string(),
             ));
         }
+        // `git_review_threads.project_id` and `git_review_comments.project_id` are foreign
+        // keys into `projects` (`0072_git_merge_requests.sql`), so Postgres rejects a thread
+        // (or a comment) naming a project that is not there. Checked under the same critical
+        // section that stores the two rows: written without the check, the pair stayed in the
+        // store naming a project no reader ever asks about (`thread`/`threads` filter by
+        // `project_id`) and no cascade ever reached (they start at the project or the
+        // request) - the same "stored, but cannot be read back" rows the code comment writer
+        // no longer produces.
+        //
+        // Lock order: `projects` -> `git_merge_requests` -> `git_review_threads` ->
+        // `git_review_comments`, the order `ProjectRepository::delete` takes its locks in.
+        let projects = self.projects.read().expect("lock poisoned");
+        // The consistency check above makes the two columns the same value; both are listed
+        // anyway so this check reads the way the two foreign keys do.
+        for project_id in [thread.project_id, comment.project_id] {
+            if !projects.contains_key(&project_id) {
+                return Err(RepoError::NotFound);
+            }
+        }
         // `git_review_threads.merge_request_id` is a foreign key in Postgres
         // (`0072_git_merge_requests.sql`), and it cascades: a merge request row that is gone
         // takes its threads with it. Checked here under the same critical section that stores
@@ -388,8 +407,13 @@ impl GitMergeRequestRepository for InMemoryStore {
     }
 
     async fn insert_check(&self, check: &GitMergeRequestCheckDAO) -> Result<(), RepoError> {
-        // `git_merge_request_checks.merge_request_id` is a cascading foreign key in Postgres,
-        // so a check cannot outlive its merge request.
+        // `git_merge_request_checks.merge_request_id` and `.project_id` are cascading foreign
+        // keys in Postgres, so a check can outlive neither row. Lock order as in
+        // `insert_thread`: `projects` -> `git_merge_requests` -> `git_merge_request_checks`.
+        let projects = self.projects.read().expect("lock poisoned");
+        if !projects.contains_key(&check.project_id) {
+            return Err(RepoError::NotFound);
+        }
         let requests = self.git_merge_requests.read().expect("lock poisoned");
         if !requests.contains_key(&check.merge_request_id) {
             return Err(RepoError::NotFound);
@@ -424,7 +448,13 @@ impl GitMergeRequestRepository for InMemoryStore {
     }
 
     async fn save_diff(&self, diff: &GitMergeRequestDiffDAO) -> Result<(), RepoError> {
-        // Same cascading foreign key as the checks: a diff belongs to a merge request row.
+        // Same two cascading foreign keys as the checks: a diff belongs to a merge request
+        // row and to a project row. Lock order as in `insert_thread`: `projects` ->
+        // `git_merge_requests` -> `git_merge_request_diffs`.
+        let projects = self.projects.read().expect("lock poisoned");
+        if !projects.contains_key(&diff.project_id) {
+            return Err(RepoError::NotFound);
+        }
         let requests = self.git_merge_requests.read().expect("lock poisoned");
         if !requests.contains_key(&diff.merge_request_id) {
             return Err(RepoError::NotFound);
@@ -624,6 +654,95 @@ mod tests {
             .unwrap()
             .is_none(),
             "the refused thread is not stored either"
+        );
+    }
+
+    /// `git_review_threads.project_id` and `git_review_comments.project_id` are foreign keys
+    /// into `projects` in Postgres; the pair this test writes names a project that is not
+    /// there, so both rows have to be refused with `NotFound` instead of being stored where no
+    /// query would reach them.
+    #[tokio::test]
+    async fn insert_thread_rejects_a_missing_project() {
+        let (store, request, _first_thread) = store_with_thread().await;
+        let mut thread = draft_thread(&request);
+        thread.project_id = Uuid::now_v7();
+        // `draft_comment` copies the thread's columns, so the consistency check still passes
+        // and the project check is the one that answers.
+        let comment = draft_comment(&thread);
+
+        let result = GitMergeRequestRepository::insert_thread(&*store, &thread, &comment).await;
+        assert!(matches!(result, Err(RepoError::NotFound)));
+        assert_eq!(
+            GitMergeRequestRepository::threads(&*store, request.project_id, request.id)
+                .await
+                .unwrap()
+                .len(),
+            1,
+            "the refused thread must not be stored"
+        );
+        assert_eq!(
+            GitMergeRequestRepository::comments(&*store, request.project_id, request.id)
+                .await
+                .unwrap()
+                .len(),
+            1,
+            "the refused comment must not be stored"
+        );
+    }
+
+    /// The checks and the diff cascade from the request and from the project, so a check or a
+    /// diff naming a project that is not there has to be `NotFound` in both backends - the
+    /// memory store used to accept the write and hide the row behind a `project_id` no reader
+    /// asks for.
+    #[tokio::test]
+    async fn check_and_diff_writes_reject_a_missing_project() {
+        let (store, request, _thread) = store_with_thread().await;
+        let missing_project = Uuid::now_v7();
+        let check = GitMergeRequestCheckDAO {
+            id: Uuid::now_v7(),
+            project_id: missing_project,
+            merge_request_id: request.id,
+            kind: "test".to_string(),
+            command: "cargo test".to_string(),
+            exit_code: Some(0),
+            summary: String::new(),
+            log: String::new(),
+            commit: request.head_commit.clone(),
+            created_at: OffsetDateTime::now_utc(),
+        };
+        assert!(matches!(
+            GitMergeRequestRepository::insert_check(&*store, &check).await,
+            Err(RepoError::NotFound)
+        ));
+        let diff = GitMergeRequestDiffDAO {
+            id: Uuid::now_v7(),
+            project_id: missing_project,
+            merge_request_id: request.id,
+            base_commit: "base".to_string(),
+            head_commit: "head".to_string(),
+            patch: String::new(),
+            created_at: OffsetDateTime::now_utc(),
+        };
+        assert!(matches!(
+            GitMergeRequestRepository::save_diff(&*store, &diff).await,
+            Err(RepoError::NotFound)
+        ));
+        assert!(
+            GitMergeRequestRepository::checks_at_commit(
+                &*store,
+                request.project_id,
+                request.id,
+                &check.commit,
+            )
+            .await
+            .unwrap()
+            .is_empty()
+        );
+        assert!(
+            GitMergeRequestRepository::latest_diff(&*store, request.project_id, request.id)
+                .await
+                .unwrap()
+                .is_none()
         );
     }
 

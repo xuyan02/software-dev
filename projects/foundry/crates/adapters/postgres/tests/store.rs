@@ -1292,6 +1292,169 @@ async fn deleting_a_project_removes_the_requests_and_threads_of_its_tasks() {
     );
 }
 
+/// A project, its owner and an open merge request with no task, for the review-write tests
+/// below.
+async fn project_with_request(
+    store: &PostgresStore,
+    prefix: &str,
+) -> (Account, Project, GitMergeRequestDAO) {
+    let owner = account(prefix);
+    AccountRepository::insert(store, &owner, &[]).await.unwrap();
+    let project = Project::new(
+        format!("{prefix} {}", suffix()),
+        None,
+        "git@example.com:test/repo.git",
+        owner.id,
+    )
+    .unwrap();
+    ProjectRepository::insert(store, &project).await.unwrap();
+    let now = OffsetDateTime::now_utc();
+    let request = GitMergeRequestDAO {
+        id: Uuid::now_v7(),
+        project_id: project.id,
+        task_id: None,
+        title: "Review the change".to_string(),
+        description: String::new(),
+        source_branch: "code/task".to_string(),
+        target_branch: "master".to_string(),
+        base_commit: "base".to_string(),
+        head_commit: "head".to_string(),
+        status: GitMergeRequestStatus::Open,
+        created_by: owner.id,
+        created_at: now,
+        updated_at: now,
+        approved_by: None,
+        approved_at: None,
+        merge_commit: None,
+        merged_by: None,
+        merged_at: None,
+        delivery_url: None,
+    };
+    GitMergeRequestRepository::insert(store, &request)
+        .await
+        .unwrap();
+    (owner, project, request)
+}
+
+/// The memory adapter's `insert_thread_rejects_a_missing_project`: `git_review_threads` and
+/// `git_review_comments` both name `projects` through `project_id`, so a thread (and its
+/// comment) for an existing request but a project that is not there is a foreign-key
+/// violation here and `NotFound` in memory - stored in neither.
+#[tokio::test]
+async fn insert_thread_rejects_a_missing_project() {
+    let Some(store) = test_store().await else {
+        eprintln!("TEST_DATABASE_URL is unset; skipping Postgres integration test");
+        return;
+    };
+
+    let (owner, project, request) = project_with_request(&store, "review-thread-project").await;
+    let now = OffsetDateTime::now_utc();
+    let thread = GitReviewThreadDAO {
+        id: Uuid::now_v7(),
+        project_id: Uuid::now_v7(),
+        merge_request_id: request.id,
+        anchor_commit: request.head_commit.clone(),
+        anchor: GitReviewAnchor::General,
+        status: GitReviewThreadStatus::Open,
+        author_kind: owner.kind.as_str().to_string(),
+        author_id: owner.id,
+        blocking: false,
+        created_at: now,
+        resolved_by: None,
+        resolved_at: None,
+        resolution: None,
+    };
+    let comment: GitReviewCommentDAO = GitReviewCommentDAO {
+        id: Uuid::now_v7(),
+        project_id: thread.project_id,
+        merge_request_id: request.id,
+        thread_id: thread.id,
+        author_kind: owner.kind.as_str().to_string(),
+        author_id: owner.id,
+        body: "no project to hang off".to_string(),
+        created_at: now,
+    };
+
+    assert!(matches!(
+        GitMergeRequestRepository::insert_thread(&store, &thread, &comment).await,
+        Err(RepoError::NotFound)
+    ));
+    assert!(
+        GitMergeRequestRepository::threads(&store, project.id, request.id)
+            .await
+            .unwrap()
+            .is_empty(),
+        "the refused thread must not be stored"
+    );
+    assert!(
+        GitMergeRequestRepository::comments(&store, project.id, request.id)
+            .await
+            .unwrap()
+            .is_empty(),
+        "the refused comment must not be stored"
+    );
+}
+
+/// The memory adapter's `check_and_diff_writes_reject_a_missing_project`: the checks and the
+/// diff cascade from the request and from the project, so a check or a diff naming a project
+/// that is not there is `NotFound` in both backends.
+#[tokio::test]
+async fn check_and_diff_writes_reject_a_missing_project() {
+    let Some(store) = test_store().await else {
+        eprintln!("TEST_DATABASE_URL is unset; skipping Postgres integration test");
+        return;
+    };
+
+    let (_owner, project, request) = project_with_request(&store, "review-check-project").await;
+    let now = OffsetDateTime::now_utc();
+    let check = GitMergeRequestCheckDAO {
+        id: Uuid::now_v7(),
+        project_id: Uuid::now_v7(),
+        merge_request_id: request.id,
+        kind: "test".to_string(),
+        command: "cargo test".to_string(),
+        exit_code: Some(0),
+        summary: String::new(),
+        log: String::new(),
+        commit: request.head_commit.clone(),
+        created_at: now,
+    };
+    assert!(matches!(
+        GitMergeRequestRepository::insert_check(&store, &check).await,
+        Err(RepoError::NotFound)
+    ));
+    let diff = GitMergeRequestDiffDAO {
+        id: Uuid::now_v7(),
+        project_id: Uuid::now_v7(),
+        merge_request_id: request.id,
+        base_commit: "base".to_string(),
+        head_commit: "head".to_string(),
+        patch: String::new(),
+        created_at: now,
+    };
+    assert!(matches!(
+        GitMergeRequestRepository::save_diff(&store, &diff).await,
+        Err(RepoError::NotFound)
+    ));
+    assert!(
+        GitMergeRequestRepository::checks_at_commit(
+            &store,
+            project.id,
+            request.id,
+            &request.head_commit,
+        )
+        .await
+        .unwrap()
+        .is_empty()
+    );
+    assert!(
+        GitMergeRequestRepository::latest_diff(&store, project.id, request.id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
 /// The memory adapter's `duplicate_issue_id_is_a_duplicate` and
 /// `duplicate_task_id_is_a_duplicate`: both ids are primary keys, so the second insert is a
 /// unique violation that the adapter reports as `Duplicate` in either backend.
