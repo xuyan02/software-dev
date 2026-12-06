@@ -418,45 +418,45 @@ pub struct InteractionRoot {
     qname: SymbolHash,
     name: SymbolHash,
     parent: SymbolHash, // Root qname
-    system: ObjectHash,
-    flow: ObjectHash,
+    system: ObjectHash, // InteractionSystemRoot
+    flow: ObjectHash,   // InteractionFlowRoot
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct InteractionSystemRoot {
     qname: SymbolHash,
     name: SymbolHash,
-    parent: SymbolHash,
-    systems: Vec<ObjectHash>,
+    parent: SymbolHash,       // InteractionRoot qname
+    systems: Vec<ObjectHash>, // InteractionSystem
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct InteractionFlowRoot {
     qname: SymbolHash,
     name: SymbolHash,
-    parent: SymbolHash,
-    directories: Vec<ObjectHash>,
-    flows: Vec<ObjectHash>,
+    parent: SymbolHash,           // InteractionRoot qname
+    directories: Vec<ObjectHash>, // InteractionFlowDirectory
+    flows: Vec<ObjectHash>,       // InteractionFlow
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct InteractionFlowDirectory {
     qname: SymbolHash,
     name: SymbolHash,
-    parent: SymbolHash,
-    directories: Vec<ObjectHash>,
-    flows: Vec<ObjectHash>,
+    parent: SymbolHash, // InteractionFlowRoot or InteractionFlowDirectory qname
+    directories: Vec<ObjectHash>, // InteractionFlowDirectory
+    flows: Vec<ObjectHash>, // InteractionFlow
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct InteractionSystem {
     qname: SymbolHash,
     name: SymbolHash,
-    parent: SymbolHash,
-    requirement_system: SymbolHash,
+    parent: SymbolHash,             // InteractionSystemRoot qname
+    requirement_system: SymbolHash, // RequirementSystem qname
     medium: u8,
-    top_level: Vec<ObjectHash>,
-    entry: SymbolHash,
+    top_level: Vec<ObjectHash>, // InteractionElement
+    entry: SymbolHash,          // InteractionElement qname
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -645,11 +645,11 @@ pub struct CommandParameter {
 pub struct InteractionElementCommon {
     qname: SymbolHash,
     name: SymbolHash,
-    parent: SymbolHash,
+    parent: SymbolHash, // InteractionSystem or InteractionElement qname
     display_name: String,
     position: String,
     notes: Vec<String>,
-    children: Vec<ObjectHash>,
+    children: Vec<ObjectHash>, // InteractionElement
     ui_mockups: TopicList,
 }
 
@@ -870,52 +870,139 @@ impl Default for InteractionElementData {
 }
 
 impl InteractionElementData {
+    /// Whether this element's field `name` is filled.
+    ///
+    /// `arche check` reads this answer for the fields the interaction documentation makes
+    /// required ([`crate::repo::interaction_element_required`]), so it is exhaustive over the
+    /// data every kind has: a field the structure holds is answered for, and a name no kind
+    /// holds is `false`. A field that is there but empty - a blank string, an empty list, an
+    /// absent optional value - is not filled, while a number or a flag is filled whenever the
+    /// record holds it (a `min` of 0 is a value).
+    ///
+    /// The alternative - answering `false` for every name the table does not mention - merged
+    /// "this field has no value" with "this kind has no such field", and the difference is not
+    /// cosmetic: a required field the table forgot ([`InteractionTooltipData::anchor`] was one)
+    /// was reported missing for every element that had filled it in.
     pub fn has_field(&self, name: &str) -> bool {
         let text = |value: &str| !value.trim().is_empty();
+        let given = |value: &Option<String>| value.as_deref().is_some_and(text);
         match (self, name) {
             (Self::Button(v), "text") => text(&v.text),
             (Self::Link(v), "text") => text(&v.text),
             (Self::Text(v), "content") => text(&v.content),
+            (Self::Image(_) | Self::Avatar(_), _) => false,
             (Self::Badge(v), "text") => text(&v.text),
+            (Self::Progress(v), "label") => given(&v.label),
             (Self::Progress(v), "value_description") => text(&v.value_description),
             (Self::Chart(v), "chart_type") => text(&v.chart_type),
             (Self::Chart(v), "data_description") => text(&v.data_description),
+            (Self::Chart(v), "axes_description") => given(&v.axes_description),
+            (Self::Divider(v), "orientation") => given(&v.orientation),
             (Self::TextInput(v), "label") => text(&v.label),
+            (Self::TextInput(v), "placeholder") => given(&v.placeholder),
+            (Self::TextInput(v), "required") => v.required.is_some(),
+            (Self::TextInput(v), "default") => given(&v.default),
+            (Self::TextInput(v), "validation") => given(&v.validation),
             (Self::NumberInput(v), "label") => text(&v.label),
+            (Self::NumberInput(v), "placeholder") => given(&v.placeholder),
+            (Self::NumberInput(v), "required") => v.required.is_some(),
+            (Self::NumberInput(v), "default") => given(&v.default),
+            (Self::NumberInput(v), "min") => v.min.is_some(),
+            (Self::NumberInput(v), "max") => v.max.is_some(),
+            (Self::NumberInput(v), "step") => v.step.is_some(),
+            (Self::NumberInput(v), "validation") => given(&v.validation),
             (Self::PasswordInput(v), "label") => text(&v.label),
+            (Self::PasswordInput(v), "placeholder") => given(&v.placeholder),
+            (Self::PasswordInput(v), "required") => v.required.is_some(),
+            (Self::PasswordInput(v), "validation") => given(&v.validation),
             (Self::Textarea(v), "label") => text(&v.label),
+            (Self::Textarea(v), "placeholder") => given(&v.placeholder),
+            (Self::Textarea(v), "required") => v.required.is_some(),
+            (Self::Textarea(v), "default") => given(&v.default),
+            (Self::Textarea(v), "rows") => v.rows.is_some(),
+            (Self::Textarea(v), "validation") => given(&v.validation),
             (Self::Select(v), "label") => text(&v.label),
             (Self::Select(v), "options_description") => text(&v.options_description),
+            (Self::Select(v), "multiple") => v.multiple.is_some(),
+            (Self::Select(v), "required") => v.required.is_some(),
+            (Self::Select(v), "default") => given(&v.default),
+            (Self::Select(v), "placeholder") => given(&v.placeholder),
             (Self::Combobox(v), "label") => text(&v.label),
             (Self::Combobox(v), "options_description") => text(&v.options_description),
+            (Self::Combobox(v), "multiple") => v.multiple.is_some(),
+            (Self::Combobox(v), "required") => v.required.is_some(),
+            (Self::Combobox(v), "default") => given(&v.default),
+            (Self::Combobox(v), "placeholder") => given(&v.placeholder),
             (Self::Checkbox(v), "label") => text(&v.label),
+            (Self::Checkbox(v), "default") => v.default.is_some(),
+            (Self::Checkbox(v), "required") => v.required.is_some(),
             (Self::RadioGroup(v), "label") => text(&v.label),
             (Self::RadioGroup(v), "options_description") => text(&v.options_description),
+            (Self::RadioGroup(v), "required") => v.required.is_some(),
+            (Self::RadioGroup(v), "default") => given(&v.default),
             (Self::Switch(v), "label") => text(&v.label),
+            (Self::Switch(v), "default") => v.default.is_some(),
             (Self::DatePicker(v), "label") => text(&v.label),
+            (Self::DatePicker(v), "placeholder") => given(&v.placeholder),
             (Self::DatePicker(v), "format") => text(&v.format),
+            (Self::DatePicker(v), "required") => v.required.is_some(),
+            (Self::DatePicker(v), "validation") => given(&v.validation),
             (Self::DateRangePicker(v), "label") => text(&v.label),
             (Self::DateRangePicker(v), "format") => text(&v.format),
+            (Self::DateRangePicker(v), "required") => v.required.is_some(),
+            (Self::DateRangePicker(v), "validation") => given(&v.validation),
             (Self::TimePicker(v), "label") => text(&v.label),
+            (Self::TimePicker(v), "placeholder") => given(&v.placeholder),
             (Self::TimePicker(v), "format") => text(&v.format),
+            (Self::TimePicker(v), "required") => v.required.is_some(),
+            (Self::TimePicker(v), "validation") => given(&v.validation),
             (Self::Slider(v), "label") => text(&v.label),
+            // `min` and `max` are numbers, not optional ones: zero is a bound a slider can
+            // have, so a record that holds the field has it filled.
             (Self::Slider(_), "min" | "max") => true,
+            (Self::Slider(v), "step") => v.step.is_some(),
+            (Self::Slider(v), "default") => v.default.is_some(),
             (Self::FileUpload(v), "label") => text(&v.label),
+            (Self::FileUpload(v), "accept") => !v.accept.is_empty(),
+            (Self::FileUpload(v), "max_size") => v.max_size.is_some(),
+            (Self::FileUpload(v), "multiple") => v.multiple.is_some(),
+            (Self::FileUpload(v), "required") => v.required.is_some(),
             (Self::RichTextEditor(v), "label") => text(&v.label),
+            (Self::RichTextEditor(v), "placeholder") => given(&v.placeholder),
+            (Self::RichTextEditor(v), "required") => v.required.is_some(),
+            (Self::RichTextEditor(v), "toolbar") => !v.toolbar.is_empty(),
+            (Self::RichTextEditor(v), "validation") => given(&v.validation),
             (Self::CodeEditor(v), "label") => text(&v.label),
+            (Self::CodeEditor(v), "language") => given(&v.language),
+            (Self::CodeEditor(v), "required") => v.required.is_some(),
+            (Self::CodeEditor(v), "validation") => given(&v.validation),
             (Self::Table(v), "columns") => !v.columns.is_empty(),
             (Self::Table(v), "data_description") => text(&v.data_description),
+            (Self::Table(v), "selection") => given(&v.selection),
             (Self::List(v), "data_description") => text(&v.data_description),
             (Self::List(v), "item_description") => text(&v.item_description),
+            (Self::List(v), "selection") => given(&v.selection),
             (Self::Tree(v), "data_description") => text(&v.data_description),
             (Self::Tree(v), "node_description") => text(&v.node_description),
+            (Self::Tree(v), "selection") => given(&v.selection),
             // A pagination without a page size is not a filled field: `--page-size`
             // is required by the interaction documentation, and `arche check` reads
             // this answer. Returning true unconditionally made a pagination of 0
             // items per page pass as complete - and `show` hides the zero, so nothing
             // said the field had never been set.
             (Self::Pagination(v), "page_size") => v.page_size != 0,
+            (Self::Page(_) | Self::Panel(_) | Self::Menu(_) | Self::Notification(_), _) => false,
+            // A dialog always holds its modal flag: "not modal" is the value the field has,
+            // not a field that was never set.
+            (Self::Dialog(_), "modal") => true,
+            // A tooltip's anchor is the element it explains: an empty one is not filled, and
+            // it is a field every filled tooltip has (a required field the old table forgot,
+            // so `arche check` reported it missing for every tooltip that had it).
+            (Self::Tooltip(v), "anchor") => text(&v.anchor),
+            (Self::Command(v), "parameters") => !v.parameters.is_empty(),
+            (Self::Command(v), "subcommands") => !v.subcommands.is_empty(),
             (Self::Mode(v), "prompt_text") => text(&v.prompt_text),
+            (Self::Mode(v), "commands") => !v.commands.is_empty(),
             _ => false,
         }
     }
@@ -939,9 +1026,9 @@ impl InteractionElement {
 pub struct InteractionFlow {
     qname: SymbolHash,
     name: SymbolHash,
-    parent: SymbolHash,
-    function: SymbolHash,
-    elements: Vec<ObjectHash>,
+    parent: SymbolHash,   // InteractionFlowRoot or InteractionFlowDirectory qname
+    function: SymbolHash, // RequirementFunction qname
+    elements: Vec<ObjectHash>, // InteractionElement
     description: String,
 }
 
@@ -1029,7 +1116,7 @@ pub struct DocumentParagraphList {
     qname: SymbolHash,
     name: SymbolHash,
     parent: SymbolHash,     // owner object qname
-    items: Vec<ObjectHash>, // DocumentText | DocumentList | DocumentTopic | DocumentCode | DocumentMermaid | DocumentHtml
+    items: Vec<ObjectHash>, // DocumentText | DocumentTopic | DocumentCode | DocumentHtml | DocumentImage (an older record can hold a DocumentList)
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -1109,9 +1196,12 @@ pub struct RequirementStory {
     frequency: u8,
     narrative: ObjectHash, // DocumentParagraphList: the detailed story narrative
     requirement: Vec<String>, // each item names the user need it satisfies
-    supporters: Vec<SymbolHash>, // Vec<RequirementUser qname>: users other than the protagonist
+    // Vec<RequirementUser qname>: the users helping the protagonist. The protagonist
+    // should not be among them; a story that names them there is a data error
+    // `arche check` reports, and it is stored as written so the check can see it.
+    supporters: Vec<SymbolHash>,
     functions: Vec<SymbolHash>, // Vec<RequirementFunction qname>: every function used
-    protagonist: SymbolHash, // RequirementUser qname: whose need the story serves
+    protagonist: SymbolHash,    // RequirementUser qname: whose need the story serves
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -2172,5 +2262,65 @@ fn topic_refs(f: &mut impl FnMut(&mut ObjectHash), topics: &mut TopicList) {
         if let Some(image) = &mut topic.image {
             f(image);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A field the structure holds is a field the table answers about: a required field the
+    /// table forgot was reported missing for every element that had filled it in, and a
+    /// tooltip's `anchor` was exactly that (it is required by `help/interaction-tooltip.md`).
+    #[test]
+    fn every_field_a_kind_holds_is_a_field_the_table_answers_about() {
+        let tooltip = InteractionElementData::Tooltip(InteractionTooltipData {
+            anchor: "interaction/system/sys/page/button".to_owned(),
+        });
+        assert!(
+            tooltip.has_field("anchor"),
+            "a filled anchor was not filled"
+        );
+        assert!(
+            !InteractionElementData::Tooltip(InteractionTooltipData::default()).has_field("anchor")
+        );
+        assert!(
+            !tooltip.has_field("text"),
+            "a name this kind does not have was answered as a field"
+        );
+
+        // Fields the table used to leave out, one of each shape.
+        let upload = InteractionElementData::FileUpload(InteractionFileUploadData {
+            accept: vec!["image/png".to_owned()],
+            ..Default::default()
+        });
+        assert!(upload.has_field("accept"));
+        assert!(!upload.has_field("max_size"), "an absent option was filled");
+
+        let divider = InteractionElementData::Divider(InteractionDividerData {
+            orientation: Some("horizontal".to_owned()),
+        });
+        assert!(divider.has_field("orientation"));
+
+        let command = InteractionElementData::Command(InteractionCommandData {
+            parameters: Vec::new(),
+            subcommands: vec!["open".to_owned()],
+        });
+        assert!(!command.has_field("parameters"));
+        assert!(command.has_field("subcommands"));
+
+        // The two fields whose value is not a string keep the answers they had.
+        assert!(
+            InteractionElementData::Slider(InteractionSliderData::default()).has_field("min"),
+            "a numeric bound of zero was not filled"
+        );
+        assert!(
+            !InteractionElementData::Pagination(InteractionPaginationData::default())
+                .has_field("page_size")
+        );
+        assert!(
+            InteractionElementData::Pagination(InteractionPaginationData { page_size: 20 })
+                .has_field("page_size")
+        );
     }
 }

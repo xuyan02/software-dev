@@ -11,6 +11,8 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use anyhow::{Context, Result};
+
 mod codec;
 mod merge;
 mod store;
@@ -67,12 +69,52 @@ pub struct CommentFilter {
     pub cleared: bool,
 }
 
-pub(super) fn comment_on_branch(comment: &Comment, branch: &str) -> bool {
-    comment.branch.is_empty() || comment.branch == branch
+/// Whether a comment recorded against `recorded` is visible on `branch`.
+///
+/// The rule of [`comment_on_branch`], for a caller that holds the branch a comment was
+/// recorded under rather than the comment itself.
+pub(crate) fn branch_is_visible(recorded: &str, branch: &str) -> bool {
+    // A record written before v4 has no `branch` field and is read with an empty one
+    // ([`codec::decode_comments`]): "empty" therefore means "older than the branch marker",
+    // and such a comment counts for every branch - which is why this is a rule of the
+    // filter and not a missing comparison. It is the condition `list_filtered` and `clear`
+    // filter by.
+    recorded.is_empty() || recorded == branch
 }
 
-pub(super) fn next_id(comments: &[Comment]) -> u64 {
-    comments.iter().map(|comment| comment.id).max().unwrap_or(0) + 1
+pub(super) fn comment_on_branch(comment: &Comment, branch: &str) -> bool {
+    branch_is_visible(&comment.branch, branch)
+}
+
+/// The id a new comment gets: one past the largest id in the table.
+///
+/// An id is not a number this process counted up to: it is read out of a table that
+/// another end wrote ([`codec::decode_comments_at`] reads it verbatim, and
+/// [`merge::merge_comments`] keeps the remote id), so the largest one can be
+/// [`u64::MAX`]. Adding one to that is not a new id - in a debug build it panics, in a
+/// release build it wraps to zero and hands the next comment an id the table already
+/// uses - so the one past the largest is asked for with [`id_after`], which reports
+/// the exhausted space instead. `MergeStore::next_id` is the same
+/// question asked of a merge in progress, and answers it the same way.
+pub(super) fn next_id(comments: &[Comment]) -> Result<u64> {
+    id_after(comments.iter().map(|comment| comment.id).max())
+}
+
+/// One past `largest`, the largest id a table or a merge holds.
+///
+/// The single answer both id allocators use ([`next_id`] and
+/// `MergeStore::next_id`): `None` is an empty table, whose first id is
+/// one, and `Some(u64::MAX)` is a table no new id can follow. The error is the read
+/// answer rather than a panic or a wrapped id, because the largest id arrived in a
+/// table written by another end and puts no bound on what this workspace may write
+/// here.
+pub(super) fn id_after(largest: Option<u64>) -> Result<u64> {
+    match largest {
+        None => Ok(1),
+        Some(largest) => largest.checked_add(1).with_context(|| {
+            format!("comment id {largest} is the last id there is; no new comment fits after it")
+        }),
+    }
 }
 
 pub(super) fn now() -> i64 {
@@ -123,5 +165,28 @@ pub(super) mod fixtures {
         let tmp = temp.path().join("tmp");
         fs::create_dir_all(&tmp).unwrap();
         CommentStore::new(temp.path(), tmp)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The id after the largest one there is, is not an id: adding one panics in a
+    /// debug build and wraps to zero in a release one, and zero is an id a table can
+    /// already hold. Both allocators ask [`id_after`], so the boundary is answered
+    /// here once.
+    #[test]
+    fn the_id_after_the_largest_possible_id_is_an_error() {
+        assert_eq!(id_after(None).unwrap(), 1);
+        assert_eq!(id_after(Some(0)).unwrap(), 1);
+        assert_eq!(id_after(Some(u64::MAX - 1)).unwrap(), u64::MAX);
+
+        let error = id_after(Some(u64::MAX)).unwrap_err();
+        let error = format!("{error:#}");
+        assert!(
+            error.contains(&u64::MAX.to_string()),
+            "the error does not name the last id: {error}"
+        );
     }
 }

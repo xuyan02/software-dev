@@ -36,7 +36,7 @@ first-time-setup、decision-traceability。qname 中不要使用中文。
 
 修改（只传要改的字段，参数同创建）：
 
-  arche update requirement/story/<name> \
+  arche update <qname> \
     --display-name <故事名称> \
     --frequency <always|often|sometimes|rarely> \
     --protagonist requirement/user/<protagonist> \
@@ -52,7 +52,7 @@ first-time-setup、decision-traceability。qname 中不要使用中文。
 JSON 创建和更新：
 
   arche create requirement-story --name <name> --json story.json
-  arche update requirement/story/<name> --json story.json
+  arche update <qname> --json story.json
 
   {
     "display_name": "首次初始化",
@@ -314,8 +314,12 @@ requirement  字符串列表
         needs 通常由多个故事共同覆盖；本故事只写自己承担的部分。找不到对应条目
         时补故事或补条目。
 
-完整示例：整个需求空间的搭建脚本见 `arche help examples` 的「建立需求设计」，本页不再
-维护一份副本。故事建好之后，narrative 与 requirement 用 `arche update --json` 一次写入：
+写入 narrative 与 requirement：
+
+  `arche help examples` 的「建立需求设计」只覆盖最小搭建脚本（一个用户、一个系统、
+  一个模块、一个功能、一个故事），不包含本页的 narrative 示例；本页的 narrative
+  是写法示范，不是可照抄的完整脚本。故事建好之后，narrative 与 requirement 用
+  `arche update --json` 一次写入：
 
   {
     "fields": {
@@ -341,7 +345,7 @@ requirement  字符串列表
 
 检查：
 
-  arche show requirement/story/<name>
+  arche show <qname>
   arche check
 
   `arche check` 会验证 protagonist 和 supporters 都是 RequirementUser、

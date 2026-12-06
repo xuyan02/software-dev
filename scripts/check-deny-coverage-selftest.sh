@@ -9,17 +9,37 @@
 # reversed edge passes.
 #
 # One fixture per shape it covers, each independent, so a failure names the shape that broke
-# instead of a link in a chain. The five fixtures pin five of the shapes the reader follows:
+# instead of a link in a chain. The twelve fixtures pin twelve of the shapes the reader follows:
 # `plain` writes the edge as `dep.workspace = true`, `target` writes it inside
 # `[target.'cfg(unix)'.dependencies]`, `table` writes it as `[dependencies.dep]`, `rename` writes
-# it as `dep_alias = { package = "dep", path = "../dep" }`, and `rename-inherited` writes
-# `dep_alias.workspace = true` while the root renames `dep_alias` to `dep` under
-# `[workspace.dependencies]`. This repository writes `plain` and `rename-inherited` today;
-# `target`, `table` and a member's own `rename` are among the shapes the reader supports but no
-# member manifest uses. Two shapes it does write today have no fixture here: `[dev-dependencies]`
-# (twelve members declare it), and the root's `sqlx` inline table whose `features` array spans
-# lines. A shape on the reader's list without a fixture is not pinned: a reader change for such a
-# shape needs its own case here, or the change can lose that shape silently.
+# it as `dep_alias = { package = "dep", path = "../dep" }`, `multiline-inline` writes the same
+# rename with the inline table spanning lines (the array value opens the row and the `package`
+# pair arrives on its closing line), `dotted-rename` writes it as `dep_alias.package = "dep"` /
+# `dep_alias.path = "../dep"`, `dotted-rename-split` writes those two lines with another
+# dependency between them and the alias' other field after it (`filler = "1"`, a name no member
+# uses - TOML allows it, and Cargo still reads one dependency named `dep_alias`). A reader that
+# printed a dotted alias at the next dependency line read the edge once the `package` field
+# arrived, but also read the alias itself as a dependency of its own - and an alias is a local
+# name, which a member may just as well be called. This fixture pins that the fields of one alias
+# are joined for as long as the table lasts. The three `rename-quoted-*` fixtures write the same
+# rename with the `package` key quoted (`"package" = "dep"`) in an inline table, in a table body
+# and as a dotted field, `rename-inherited` writes `dep_alias.workspace = true` while the root
+# renames `dep_alias` to `dep` under `[workspace.dependencies]`, and `rename-inherited-dotted`
+# writes the same inherited edge with a root rename written as dotted keys. This repository writes
+# `plain` and `rename-inherited` today; `target`, `table`, a member's own `rename` (all spellings)
+# and the dotted root rename are among the shapes the reader supports but no member manifest uses.
+# Two shapes it does write today have no fixture here: `[dev-dependencies]` (twelve members
+# declare it), and the root's `sqlx` inline table
+# whose `features` array spans lines (`multiline-inline` pins the same row-continuation reading
+# for a rename). A shape on the reader's list without a fixture is not pinned: a reader change
+# for such a shape needs its own case here, or the change can lose that shape silently.
+#
+# The multiline fixture keeps its newline inside the array on purpose: Cargo rejects a newline
+# between two pairs of an inline table (`newlines are unsupported in inline tables`), so that
+# spelling is red before any gate reads it and is not a hole this reader has to close. What Cargo
+# does accept - and what the root manifest writes for `sqlx` - is an array value spanning lines,
+# and the rename pair may then stand on the closing line, after the array. That is the shape this
+# fixture pins, and the one a reader that printed the row at its first line would lose.
 #
 # Each fixture is a four-member workspace whose `app` depends on `dep` and cannot reach `other`
 # or `spare`. Every shape is run three times against the same fixture, with only the layer list
@@ -78,6 +98,8 @@ members = [
 [workspace.dependencies]
 dep = { path = "dep" }
 dep_alias = { package = "dep", path = "dep" }
+dep_alias_dotted.package = "dep"
+dep_alias_dotted.path = "dep"
 EOF
   cat >"$dir/dep/Cargo.toml" <<'EOF'
 [package]
@@ -101,7 +123,14 @@ EOF
       target) printf "[target.'cfg(unix)'.dependencies]\ndep.workspace = true\n" ;;
       table) printf '[dependencies.dep]\nworkspace = true\n' ;;
       rename) printf '[dependencies]\ndep_alias = { package = "dep", path = "../dep" }\n' ;;
+      multiline-inline) printf '[dependencies]\ndep_alias = { features = [\n], package = "dep", path = "../dep" }\n' ;;
+      dotted-rename) printf '[dependencies]\ndep_alias.package = "dep"\ndep_alias.path = "../dep"\n' ;;
+      dotted-rename-split) printf '[dependencies]\ndep_alias.path = "../dep"\nfiller = "1"\ndep_alias.package = "dep"\n' ;;
+      rename-quoted-inline) printf '[dependencies]\ndep_alias = { "package" = "dep", path = "../dep" }\n' ;;
+      rename-quoted-table) printf '[dependencies.dep_alias]\n"package" = "dep"\npath = "../dep"\n' ;;
+      rename-quoted-dotted) printf '[dependencies]\ndep_alias."package" = "dep"\ndep_alias.path = "../dep"\n' ;;
       rename-inherited) printf '[dependencies]\ndep_alias.workspace = true\n' ;;
+      rename-inherited-dotted) printf '[dependencies]\ndep_alias_dotted.workspace = true\n' ;;
       *)
         echo "FAIL: unknown shape: $shape" >&2
         return 1
@@ -159,7 +188,9 @@ check_case() {
 }
 
 status=0
-for shape in plain target table rename rename-inherited; do
+for shape in plain target table rename multiline-inline dotted-rename \
+  dotted-rename-split rename-quoted-inline rename-quoted-table rename-quoted-dotted \
+  rename-inherited rename-inherited-dotted; do
   fixture "$tmp/$shape" "$shape"
   check_case "$tmp/$shape" in-step 0 "" \
     "$shape: the edge is read and the layer is in step" || status=1
@@ -174,4 +205,4 @@ if (( status != 0 )); then
   exit 1
 fi
 
-echo "scripts/check-deny-coverage.sh: plain, target-table, table-form and both rename shapes are read; a missing entry fails"
+echo "scripts/check-deny-coverage.sh: plain, target-table, table-form and every rename spelling (single-line, multi-line, dotted, split dotted, quoted keys, inherited) are read; a missing entry fails"

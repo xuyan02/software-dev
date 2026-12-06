@@ -11,6 +11,13 @@ use arche_core::{CommentFilter, Repository, SymbolHash};
 use arche_server::{ServerOptions, serve_with_listener};
 use tempfile::TempDir;
 
+/// The whole transfer chain over HTTP, end to end: a real `arche_client` clones a repository
+/// the server serves, pushes a commit and a comment to it, and a second workspace clones
+/// what landed - then resolves the comment and pushes that, and a third clone reads the
+/// resolution back. It is the only test that runs clone, push and fetch over the transport
+/// `arche serve` actually speaks, so a protocol change that breaks them together fails here
+/// rather than in a hand-written request no client makes; the single-route tests below pin
+/// one rule each.
 #[test]
 fn clones_pushes_and_fetches_over_http() {
     let root = TempDir::new().unwrap();
@@ -72,7 +79,7 @@ fn clones_pushes_and_fetches_over_http() {
 
 /// A push publishes a branch and says so here: `refs/remotes/origin/<branch>` is what
 /// the next push sends as the branch's `expected`, and the remote compares it strictly.
-/// One Foundry workspace pushes once per stage with no fetch in between, so a workspace
+/// One Fornax workspace pushes once per stage with no fetch in between, so a workspace
 /// that kept the pre-push value was answered with a 409 against its own previous push -
 /// and a retry after a push that landed its branch but failed on the comments could
 /// never succeed.
@@ -287,7 +294,7 @@ fn a_branch_listing_names_the_symbols_that_moved_into_a_pack() {
 
 /// A clone that is not told a branch is built around the remote's `main`, and not around the
 /// first name the remote's ref listing gives: `code/<task-id>` sorts before `main`, and a
-/// repository shaped that way - `main` plus one branch per task - is exactly what a Foundry
+/// repository shaped that way - `main` plus one branch per task - is exactly what a Fornax
 /// project repository is. A clone that landed on a task's branch would report it in `arche
 /// status`, and the `arche push` that follows pushes the branch a workspace is on, so a
 /// commit meant for `main` would move that task's branch instead.

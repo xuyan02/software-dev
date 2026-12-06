@@ -7,7 +7,8 @@ interaction-tree
     公共字段 --name / --parent / --position / --note / --display-name 与公共写法见 `arche help interaction`。
     --data-description    树的数据范围，必填
     --node-description    每个节点显示什么，必填
-    --selection           none、single 或 multiple；省略时记录里是 `null`（没有消费者把 null 当 none），不可选中时要显式写 --selection none
+    --selection           none、single 或 multiple；省略时记录里是 `null`，不是 none；
+                          要表达不可选中必须写 `--selection none`
 
   宿主：
     page、panel 或 dialog。

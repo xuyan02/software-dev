@@ -122,7 +122,7 @@ is_member() {
 # is a quoted key (the `target.*` tables) and a dependency written as a table of its own. The rest
 # is what a manifest in this repository writes today: the root's
 # `image_lib = { package = "image", ... }` is a rename that
-# `projects/foundry/crates/agent-runtime` inherits with `image_lib.workspace = true`, so the
+# `projects/fornax/crates/agent-runtime` inherits with `image_lib.workspace = true`, so the
 # root's renames are read and applied to inherited names - the alias is not the package Cargo
 # resolves; and the root's `sqlx` is an inline table whose `features` array spans lines, the one
 # shape in this repository where a dependency's value spans lines, so a reader that does not
@@ -147,6 +147,28 @@ is_member() {
 #                                      closes) still marks `alias` as inherited - a quoted
 #                                      "workspace = true" element of the array does not
 #   [dependencies.alias] + package = "name"     the same rename, written as a table
+#   alias = { ..., features = [        the same rename with the row spanning lines: the row
+#       "x",                           stays open to its closing `}`, so a `package = "name"`
+#   ], package = "name" }              pair after the array still renames it (Cargo accepts
+#                                      newlines inside the array, not between two pairs of the
+#                                      inline table - see the boundary note below)
+#   alias.package = "name"             the same rename written as dotted keys. Cargo reads
+#   alias.path = "../name"             `alias.<field>` lines as one dependency named `alias`:
+#                                      the edge goes to the package named by `package`, and a
+#                                      dependency whose fields are written this way without a
+#                                      `package` line keeps the alias as its name
+#   alias.package = "name"             the same rename with another dependency between two of
+#   filler = "1"                       its fields - TOML allows it, Cargo still reads one
+#   alias.path = "../name"             dependency named `alias` - so the fields of an alias are
+#                                      joined for as long as the table lasts, not until the next
+#                                      `key = ...` line
+#   alias.workspace = true             the dotted spelling of an inherited dependency: the
+#                                      alias is resolved through the root's rename like the
+#                                      `name.workspace = true` line
+#   alias."package" = "name"           a quoted key names the same key: `package`, `"package"`
+#   alias = { "package" = "name" }     and `'package'` rename the alias in a dotted field, in an
+#   [dependencies.alias] + "package = "name"   inline table and in a table body alike, and the
+#                                      same holds for `workspace`, `"workspace" = true`
 #
 # A `name.workspace = true` line inherits the root's `[workspace.dependencies]` entry, and a
 # rename written there is invisible in the member's own manifest: the member names the alias,
@@ -155,21 +177,32 @@ is_member() {
 # itself (`path = ...`, a version, `package = ...`) names its own target: the root's alias of the
 # same spelling is a different dependency, and Cargo resolves the member's own line.
 #
-# The list is also the boundary: a legal shape that is not on it is still lost silently, so
+# The list above is what the reader reads; it is not a claim that Cargo has no other spelling for
+# a dependency entry. A shape Cargo accepts that is not on it is still lost silently, so
 # `scripts/check-all.sh`'s "a hole in a shape it reads fails here instead of leaving the lists
-# green" holds for the enumerated shapes only. `scripts/check-deny-coverage-selftest.sh` pins one
-# fixture per shape it covers - plain, target-scoped, table-form, a rename written in the member's
-# own manifest, and a rename inherited from `[workspace.dependencies]` - and, on every one of
-# them, that a layer omitting a member it cannot reach fails. A shape on this list without a
-# fixture is unpinned, so changing the reader for it needs a fixture and its deny cases in that
-# self-test (and, when the shape renames a package, a `[workspace.dependencies]` entry in the
-# fixture's root manifest for the inherited form).
+# green" holds for the enumerated shapes only. A newline between two pairs of an inline table is
+# not one of them at that: Cargo rejects it (`newlines are unsupported in inline tables`), so a
+# manifest written that way fails to load before any gate reads it - the row-continuation reading
+# above exists for the array shape, which Cargo does accept.
+#
+# `scripts/check-deny-coverage-selftest.sh` pins one fixture per shape it covers - plain,
+# target-scoped, table-form, a rename written in the member's own manifest (an inline table on one
+# line, an inline table spanning lines, dotted keys, dotted keys with another dependency between
+# them, and the quoted-key spellings), and a rename inherited from `[workspace.dependencies]` -
+# and, on every one of them, that a layer omitting a member it cannot reach fails. A shape on this
+# list without a fixture is unpinned, so changing the reader for it needs a fixture and its deny
+# cases in that self-test (and, when the shape renames a package, a `[workspace.dependencies]`
+# entry in the fixture's root manifest for the inherited form). The rename spellings are held to
+# the same answer `cargo metadata` reports for the same manifests; a reader that loses one prints
+# the alias and the closure drops the edge, which the self-test's `reachable` case then catches.
 #
 # So the header is split on `.` outside quotes (the target scopes are quoted keys that may
 # themselves contain dots), each segment is stripped of spaces and quotes, and a segment named
 # `dependencies` / `dev-dependencies` / `build-dependencies` starts a dependency table. If it is
 # the last segment, the table holds the `key = ...` lines; otherwise the next segment names the
-# dependency. `package = "..."` names the real package behind a local alias.
+# dependency. A quoted key is unquoted before it is compared, so `"alias" = ...`,
+# `alias."package" = "..."` and `[dependencies."alias"]` name the same things their bare
+# spellings do. `package = "..."` names the real package behind a local alias.
 #
 # The awk variable `mode` selects what it prints: unset prints the dependency names a manifest
 # declares, with a `<TAB>1` after each name the member inherits from the root, and
@@ -314,10 +347,78 @@ dep_reader_awk="$(cat <<'AWK'
       row_open = 0
       row_inherit = 0
     }
-    # The dependency name a `key = ...` / `key.workspace = ...` line declares, or "". The text
-    # after the key is left in `key_rest` for `inherits_workspace`.
+    # Dotted keys (`alias.package = "name"`, `alias.path = ...`, `alias.workspace = true`) are
+    # fields of one dependency named `alias`, not dependencies of their own, so they are recorded
+    # per alias and printed once, when the table they belong to ends. Printing each line as a
+    # dependency would read `alias.path` as an edge to `alias` and lose the package an
+    # `alias.package` line names - the alias is usually not a member, so the edge would disappear
+    # without a word. The print waits for the end of the table rather than for the next
+    # `key = ...` line because TOML allows another dependency between two fields of one alias
+    # (`alias.package = "dep"`, `filler = "1"`, `alias.path = "..."` in one table, which Cargo
+    # reads as one dependency named `alias`): flushing at the next line would print the alias
+    # without its package. `dot_pkg[alias]` is the package the `package` field named,
+    # `dot_inherit[alias]` the `workspace = true` field, `dot_workspace[alias]` whether the alias
+    # was read inside the root's `[workspace.dependencies]`.
+    function flush_dots(   i, k) {
+      for (i = 1; i <= dot_count; i++) {
+        k = dot_order[i]
+        if (mode == "renames") {
+          # Only a rename is printed in this mode: the alias is the name the member writes.
+          if (dot_workspace[k] && dot_pkg[k] != "" && dot_pkg[k] != k) print k "\t" dot_pkg[k]
+        } else {
+          print_name((dot_pkg[k] != "" ? dot_pkg[k] : k), dot_inherit[k])
+        }
+        delete dot_pkg[k]
+        delete dot_inherit[k]
+        delete dot_workspace[k]
+        delete dot_seen[k]
+      }
+      dot_count = 0
+    }
+    # Records `alias` as a dotted dependency of the current table, first seen or not. The order
+    # the aliases were first written in is kept so the reader's output stays diffable from one
+    # run to the next; the caller only reads the names, so the order carries no meaning.
+    function note_dot(key) {
+      if (key in dot_seen) return
+      dot_seen[key] = 1
+      dot_order[++dot_count] = key
+    }
+    # The field a dotted key sets (`core.package = ...` -> `package`), or "" for a plain
+    # `key = ...` line. Whitespace around the dot is legal TOML, so it is allowed here too, and
+    # the field may be written bare, double-quoted or literal - the three spellings Cargo reads
+    # as the same key (`core."package" = "name"` renames `core` exactly like `core.package`).
+    function dotted_subkey(rest,   s, raw) {
+      s = rest
+      if (s !~ /^[[:space:]]*\./) return ""
+      sub(/^[[:space:]]*\.[[:space:]]*/, "", s)
+      if (match(s, /^[A-Za-z0-9_-]+/)) return substr(s, 1, RLENGTH)
+      if (match(s, /^"[^"]*"/)) raw = substr(s, 1, RLENGTH)
+      else if (match(s, /^'[^']*'/)) raw = substr(s, 1, RLENGTH)
+      else return ""
+      return unquote(raw)
+    }
+    # The value of a dotted `alias.package = "..."` field, or "". It starts at the alias' own
+    # `.package` key - bare or quoted - so a package name elsewhere on the line (a `features`
+    # element) is not read as the rename.
+    function dotted_package_value(rest,   s, quote, i, c, out) {
+      s = rest
+      sub(/^[[:space:]]*\.[[:space:]]*["']?package["']?[[:space:]]*=[[:space:]]*/, "", s)
+      quote = substr(s, 1, 1)
+      if (quote != "\"" && quote != sq) return ""
+      out = ""
+      for (i = 2; i <= length(s); i++) {
+        c = substr(s, i, 1)
+        if (c == quote) return out
+        out = out c
+      }
+      return ""
+    }
+    # The dependency name a `key = ...` / `key.workspace = ...` / `key.<field> = ...` line
+    # declares, or "". The text after the key is left in `key_rest` (for `inherits_workspace`
+    # and the dotted fields) and the dotted field, if any, in `key_sub`.
     function deps_key(line,   s, c, quote, i, key, closed) {
       key_rest = ""
+      key_sub = ""
       s = line
       sub(/^[[:space:]]+/, "", s)
       c = substr(s, 1, 1)
@@ -343,6 +444,7 @@ dep_reader_awk="$(cat <<'AWK'
       }
       if (s !~ /^[[:space:]]*(\.|=)/) return ""
       key_rest = s
+      key_sub = dotted_subkey(s)
       return key
     }
     # Whether the declaration leaves the target to the root: `name.workspace = true`, or
@@ -355,7 +457,7 @@ dep_reader_awk="$(cat <<'AWK'
     # not a member - the edge is dropped and the layer lists stay green. Whether that happened
     # would depend on the spacing inside the array, which is why both paths share the scan.
     function inherits_workspace(rest) {
-      if (rest ~ /^[[:space:]]*\.[[:space:]]*workspace[[:space:]]*=[[:space:]]*true/) return 1
+      if (rest ~ /^[[:space:]]*\.[[:space:]]*["']?workspace["']?[[:space:]]*=[[:space:]]*true/) return 1
       if (rest ~ /=[[:space:]]*\{/ && inherits_in_value(rest)) return 1
       return 0
     }
@@ -385,8 +487,12 @@ dep_reader_awk="$(cat <<'AWK'
         }
         if (c == " " || c == "\t") continue
         rest = substr(line, i)
-        if ((prev == "" || prev == "{" || prev == ",") &&
-            rest ~ /^workspace[[:space:]]*=[[:space:]]*true([[:space:],}]|$)/) return 1
+        # A quote right before the key is the closing quote of a quoted key (`{ "workspace" =
+        # true }`, `path = "x", "workspace" = true`): the pair still sets `workspace`, and only a
+        # key position gets here - a quoted *value* is skipped whole, so the `rest` after one has
+        # to start with the key itself to be read as this table's pair.
+        if ((prev == "" || prev == "{" || prev == "," || prev == "\"" || prev == sq) &&
+            rest ~ /^["']?workspace["']?[[:space:]]*=[[:space:]]*true([[:space:],}]|$)/) return 1
         prev = c
       }
       return 0
@@ -394,12 +500,14 @@ dep_reader_awk="$(cat <<'AWK'
     # The value of a `package = "..."` rename on the line, or "". Only a `package` that
     # stands as a key renames a dependency: a dependency whose own name ends in `package`
     # (`my-package = "1"`, a version string rather than an internal one) is not a rename,
-    # and reading it as one would drop the edge that line declares.
+    # and reading it as one would drop the edge that line declares. The key may be written bare,
+    # double-quoted or literal (`"package" = "name"`), the three spellings Cargo reads as the
+    # same key.
     function package_name(line,   pat, s, rest, quote, i, c, out) {
       # The leading space stands for the start of the line, so every key is then preceded by
       # whitespace, `{` or `,` and a `package` inside a longer name no longer matches.
       s = " " line
-      pat = "[{,[:space:]]package[[:space:]]*=[[:space:]]*[\"" sq "]"
+      pat = "[{,[:space:]](\"package\"|" sq "package" sq "|package)[[:space:]]*=[[:space:]]*[\"" sq "]"
       if (!match(s, pat)) return ""
       rest = substr(s, RSTART + RLENGTH - 1)
       quote = substr(rest, 1, 1)
@@ -412,11 +520,13 @@ dep_reader_awk="$(cat <<'AWK'
       return ""
     }
     /^[[:space:]]*\[/ {
-      # Both deferrals are resolved before the table they belong to is left: `flush_row` still
+      # Every deferral is resolved before the table it belongs to is left: `flush_row` still
       # needs `in_workspace` of that table, and the `pending` assigned below would overwrite the
-      # one the previous header deferred.
+      # one the previous header deferred. The dotted entries belong to the table that ends here,
+      # which is why they are printed now rather than at the next dependency line.
       flush_row()
       flush_pending()
+      flush_dots()
       in_deps = 0
       in_workspace = 0
       header = uncomment($0)
@@ -461,6 +571,22 @@ dep_reader_awk="$(cat <<'AWK'
       }
       key = deps_key(line)
       if (key == "") next
+      # A dotted key is one field of the dependency named by the first segment, so it is recorded
+      # in that alias' entry instead of printed: the edge is the package the `package` field
+      # names, the alias otherwise. A dotted `workspace = true` field marks the alias as inherited
+      # exactly like the `name.workspace = true` spelling. The entry is not printed here, and not
+      # even at the next dependency line: its other fields may follow that line (see `flush_dots`).
+      if (key_sub != "") {
+        note_dot(key)
+        dot_workspace[key] = in_workspace
+        if (key_sub == "package") {
+          pkg = dotted_package_value(key_rest)
+          if (pkg != "") dot_pkg[key] = pkg
+        } else if (key_sub == "workspace" && inherits_workspace(key_rest)) {
+          dot_inherit[key] = 1
+        }
+        next
+      }
       # A dependency may itself be named `package`; only a `package = ...` key renames one.
       pkg = (key == "package" ? "" : package_name(line))
       row_key = key
@@ -474,16 +600,17 @@ dep_reader_awk="$(cat <<'AWK'
       row_inherit = 0
       next
     }
-    pending != "" && /^[[:space:]]*package[[:space:]]*=/ {
+    pending != "" && /^[[:space:]]*["']?package["']?[[:space:]]*=/ {
       pkg = package_name(uncomment($0))
       if (pkg != "") pending = pkg
     }
-    pending != "" && /^[[:space:]]*workspace[[:space:]]*=[[:space:]]*true/ {
+    pending != "" && /^[[:space:]]*["']?workspace["']?[[:space:]]*=[[:space:]]*true/ {
       pending_inherit = 1
     }
     END {
       flush_row()
       flush_pending()
+      flush_dots()
     }
 AWK
 )"

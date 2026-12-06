@@ -3,6 +3,13 @@
 //! A store is read from whatever release wrote it last, so the layout here is a range of
 //! versions rather than one, and a record read from another release is bounded before its
 //! timestamps become a merge judgement ([`MAX_CLOCK_SKEW`]).
+//!
+//! That bound applies to the stamps that came from another end, and not to the ones this
+//! workspace wrote: the local table is read as it was recorded
+//! ([`decode_comments_as_recorded`]), so a change this store makes to its own table is
+//! strictly newer than the state it replaces, even when that state's stamp is above the
+//! local ceiling. Clamping the local read too would pin every later change at the ceiling
+//! and make a `restore` tie with the tombstone it is written to override.
 
 use anyhow::{Result, bail};
 
@@ -57,6 +64,8 @@ pub(super) fn encode_comments(comments: &[Comment]) -> Vec<u8> {
     writer.finish()
 }
 
+/// The table a repository was sent, read with the stamps bounded as a claim about a time
+/// ([`decode_comments_at`] at this machine's clock).
 pub(super) fn decode_comments(bytes: &[u8]) -> Result<Vec<Comment>> {
     decode_comments_at(bytes, now())
 }
@@ -65,6 +74,29 @@ pub(super) fn decode_comments(bytes: &[u8]) -> Result<Vec<Comment>> {
 /// two different moments and see that what it gets back is the same comment
 /// ([`Comment::sanitized`]).
 pub(super) fn decode_comments_at(bytes: &[u8], read_at: i64) -> Result<Vec<Comment>> {
+    Ok(read_comments(bytes)?
+        .into_iter()
+        .map(|comment| comment.sanitized(read_at))
+        .collect())
+}
+
+/// The table as it was recorded, with no stamp bounded.
+///
+/// This is the read of a repository's own `.arche/comments` ([`super::CommentStore`]): the
+/// stamps in it were either written here (the store's next stamp, from this machine's
+/// clock) or clamped before they were stored, and a read that clamped them again would move
+/// them backwards. The read-modify-write of a change would then compute the next stamp from a
+/// value it cannot exceed - `clear` and `restore` in the same second write the same number
+/// above the local ceiling - and the tombstone the write means to override would tie with it
+/// in the merge (where a tie keeps the tombstone), so `restore`
+/// would be lost with no error. What is bounded is what arrives from another end
+/// ([`decode_comments`]).
+pub(super) fn decode_comments_as_recorded(bytes: &[u8]) -> Result<Vec<Comment>> {
+    read_comments(bytes)
+}
+
+/// The records of the table, in the order the bytes hold them, with nothing rewritten.
+fn read_comments(bytes: &[u8]) -> Result<Vec<Comment>> {
     let mut reader = Reader::new(bytes);
     if reader.bytes(4)? != COMMENT_MAGIC {
         bail!("invalid comment store magic");
@@ -76,11 +108,15 @@ pub(super) fn decode_comments_at(bytes: &[u8], read_at: i64) -> Result<Vec<Comme
              {OLDEST_COMMENT_VERSION} to {COMMENT_VERSION})"
         );
     }
-    // Smallest possible encoded comment: the fixed-size fields alone (id,
-    // resolved, both timestamps, deleted). The comment store file is local, but
-    // a damaged file must still fail the read instead of reserving memory for a
-    // count the remaining bytes cannot hold.
-    let count = reader.bounded_count(26)?;
+    // A count is never a capacity: the records of a store come from whichever
+    // release wrote it last - and a store is also what another end sends
+    // (`CommentStore::merge`) - so a damaged or hostile table has to fail the read
+    // instead of reserving memory for records the remaining bytes cannot hold. The
+    // bound is the smallest record *this version* can encode
+    // ([`smallest_record`]): every text field writes its four-byte length even
+    // when empty, so the fixed fields alone would understate a record's size and
+    // let a count through that the bytes cannot satisfy.
+    let count = reader.bounded_count(smallest_record(version))?;
     let mut comments = Vec::with_capacity(count);
     for _ in 0..count {
         let id = reader.u64()?;
@@ -133,10 +169,33 @@ pub(super) fn decode_comments_at(bytes: &[u8], read_at: i64) -> Result<Vec<Comme
         });
     }
     reader.finish()?;
-    Ok(comments
-        .into_iter()
-        .map(|comment| comment.sanitized(read_at))
-        .collect())
+    Ok(comments)
+}
+
+/// The smallest record `version` can encode: every field the version has, with every
+/// text empty.
+///
+/// [`Writer::text`] writes its four-byte length even for an empty string, so the
+/// fixed-size fields alone are smaller than any record of the version. A count read
+/// from the table is bounded by this length ([`Reader::bounded_count`]); the numbers
+/// it gives (45 for v3, 49 for v4, 50 for v5 and 54 for v6) are pinned by a test.
+fn smallest_record(version: u8) -> usize {
+    // id, then the five text fields every version has (target, body, conclusion,
+    // resolved_by, created_by), the resolved flag and both timestamps.
+    let mut length = 8 + 5 * 4 + 1 + 8 + 8;
+    if version >= 4 {
+        // branch
+        length += 4;
+    }
+    if version >= 5 {
+        // deleted
+        length += 1;
+    }
+    if version >= 6 {
+        // updated_by
+        length += 4;
+    }
+    length
 }
 
 /// A timestamp a comment claims, read as a claim about a time.
@@ -155,6 +214,12 @@ impl Comment {
     /// The record with the timestamp a merge reads bounded by what could have
     /// happened ([`sane_stamp`]).
     ///
+    /// This is applied to the stamps that arrive from another end ([`decode_comments`]); a
+    /// workspace's own table is read as it was recorded ([`decode_comments_as_recorded`]),
+    /// so a change made here is newer than the state it replaces even when that state's
+    /// stamp is above the local ceiling. Bounding the local read as well would pin the next
+    /// write at the same number, and a `restore` would tie with the tombstone it overrides.
+    ///
     /// `updated_at` is the merge's judgement - which copy of a comment was written
     /// last - so it is the field that has to be bounded: a copy stamped `i64::MAX`
     /// would otherwise win every merge for ever. It is floored at the creation, because
@@ -169,7 +234,7 @@ impl Comment {
     /// the epoch, the same floor every stamp has.
     ///
     /// `created_at` is *not* bounded by the read clock, because it is part of the
-    /// record's [`CommentIdentity`] - what makes two copies of one comment the same
+    /// record's `CommentIdentity` - what makes two copies of one comment the same
     /// comment - and an identity has to be decided by the bytes: clamping it to
     /// `read_at + MAX_CLOCK_SKEW` gives each read of the same bytes a different value,
     /// so a copy whose author's clock is ahead no longer pairs with the copy next to
@@ -315,6 +380,12 @@ mod tests {
     /// ever: a copy stamped `i64::MAX` - a buggy clock, an old binary, a hand-made
     /// payload - is read at the local clock plus [`MAX_CLOCK_SKEW`], so a later
     /// write here can still be the newer one.
+    ///
+    /// The observation point is `clear` + `restore`. `resolved` is one-way
+    /// ([`crate::comment::merge::reconcile`] keeps a resolution either side wrote), so it
+    /// stays true even when the local write lost the stamp comparison - which is exactly the
+    /// regression this test is for. `deleted` follows the newer write, so a restore that lost
+    /// shows up as a cleared comment.
     #[test]
     fn an_impossible_stamp_cannot_win_every_merge() {
         let temp = TempDir::new().unwrap();
@@ -330,16 +401,67 @@ mod tests {
         assert!(pinned.updated_at <= now() + MAX_CLOCK_SKEW);
 
         // A write after that is newer, and the merge keeps it.
-        let resolved = store.resolve(1, "已修复", "developer").unwrap();
-        assert!(resolved.updated_at > pinned.updated_at);
-        let mut remote_older = comment(1, "shared", false);
-        remote_older.updated_at = pinned.updated_at;
+        assert_eq!(store.clear("main", None, "developer").unwrap(), 1);
+        let restored = store.restore("main", 1, "developer").unwrap();
+        assert!(!restored.deleted);
+        assert!(
+            restored.updated_at > pinned.updated_at,
+            "the restore is not newer than the stamp it overrides: {:?}",
+            restored.updated_at
+        );
+
+        // The tombstone travels back with the stamp it had; the restore is the newer write.
+        let mut tombstone = comment(1, "shared", true);
+        tombstone.deleted = true;
+        tombstone.updated_at = pinned.updated_at;
+        store.merge(&encode_comments(&[tombstone]), true).unwrap();
+        assert!(
+            !store.load().unwrap()[0].deleted,
+            "a newer local restore lost to the tombstone it overrides"
+        );
+    }
+
+    /// A stamp above the local ceiling must not make every later local change as new as the
+    /// state it replaces. The bound exists for the stamps that arrive from another end; the
+    /// table this workspace wrote is read as it was recorded, so `clear` and `restore` write
+    /// strictly increasing stamps and the restore wins the merge it is meant to win.
+    #[test]
+    fn a_restore_above_the_read_clock_is_newer_than_the_tombstone_it_overrides() {
+        let temp = TempDir::new().unwrap();
+        let store = store(&temp);
+        let ceiling = now() + MAX_CLOCK_SKEW;
+        let mut ahead = comment(1, "shared", false);
+        // A stamp this workspace already holds above its own clock: a clock that was moved
+        // back after the comment was written, or a copy merged in before the clock moved.
+        ahead.created_at = now();
+        ahead.updated_at = ceiling + 100;
+        store.save(std::slice::from_ref(&ahead)).unwrap();
+        let stored = store.load().unwrap();
+        assert_eq!(
+            stored[0].updated_at,
+            ceiling + 100,
+            "the local read rewrote the stamp it is about to build on"
+        );
+
+        assert_eq!(store.clear("main", None, "developer").unwrap(), 1);
+        let tombstone = store.load().unwrap()[0].clone();
+        assert!(tombstone.deleted);
+        let restored = store.restore("main", 1, "developer").unwrap();
+        assert!(!restored.deleted);
+        assert!(
+            restored.updated_at > tombstone.updated_at,
+            "the restore is not strictly newer than the tombstone: {:?} vs {:?}",
+            restored.updated_at,
+            tombstone.updated_at
+        );
+
+        // The tombstone comes back in a fetched store, at the stamp the other end holds.
         store
-            .merge(&encode_comments(&[remote_older]), true)
+            .merge(&encode_comments(std::slice::from_ref(&tombstone)), true)
             .unwrap();
         assert!(
-            store.load().unwrap()[0].resolved,
-            "a newer local write lost to a stamp written before it"
+            !store.load().unwrap()[0].deleted,
+            "the restore was dropped by the merge it was written to win"
         );
     }
 
@@ -419,10 +541,76 @@ mod tests {
         elsewhere.conclusion = "已修复".to_owned();
         elsewhere.resolved_by = "agent".to_owned();
         elsewhere.updated_at = read_later[0].updated_at + 1;
-        let (merged, _) = merge_comments(read_later, std::slice::from_ref(&elsewhere), true);
+        let (merged, _) =
+            merge_comments(read_later, std::slice::from_ref(&elsewhere), true).unwrap();
         assert!(
             merged[0].resolved,
             "a state written later lost to a stamp pinned at the ceiling: {merged:?}"
         );
+    }
+
+    /// The count gate is only as strong as the record length it is given: the fixed
+    /// fields alone (26 bytes) fit no version's smallest record, because every text
+    /// field writes its four-byte length even when it is empty. The numbers below are
+    /// the gate's whole meaning, so they are written out rather than derived in the
+    /// test from the implementation.
+    #[test]
+    fn the_smallest_record_of_each_version_bounds_the_count() {
+        assert_eq!(
+            [45, 49, 50, 54],
+            [
+                smallest_record(3),
+                smallest_record(4),
+                smallest_record(5),
+                smallest_record(6),
+            ]
+        );
+    }
+
+    /// A count that the remaining bytes cannot hold fails the read before it is used
+    /// as a capacity: a damaged file, a hand-built payload and another end's table
+    /// are all inputs this reader has to reject instead of reserving memory for
+    /// records that cannot exist. Three records are claimed where the bytes can hold
+    /// two - a count the old 26-byte bound let through, so this test failed on the
+    /// implementation this gate replaced (it read the first two records and only then
+    /// reported `unexpected end of record`).
+    #[test]
+    fn a_count_beyond_the_records_the_remaining_bytes_hold_fails_the_read() {
+        for version in OLDEST_COMMENT_VERSION..=COMMENT_VERSION {
+            let smallest = smallest_record(version);
+            let mut writer = Writer::new();
+            writer.raw(COMMENT_MAGIC);
+            writer.u8(version);
+            writer.u32(3);
+            let room_for_two = vec![0u8; smallest * 2];
+            writer.raw(&room_for_two);
+
+            let err = decode_comments_at(&writer.finish(), 1000).unwrap_err();
+            let err = format!("{err:#}");
+            assert!(
+                err.contains("exceeds") && err.contains("bytes that are left"),
+                "v{version} reserved memory for a count its bytes cannot hold: {err}"
+            );
+        }
+    }
+
+    /// The gate is a bound, not a ban: a table whose count is what its bytes hold is
+    /// still read, including one whose records are as small as the bound.
+    #[test]
+    fn a_count_the_remaining_bytes_can_hold_is_still_read() {
+        for version in OLDEST_COMMENT_VERSION..=COMMENT_VERSION {
+            let mut writer = Writer::new();
+            writer.raw(COMMENT_MAGIC);
+            writer.u8(version);
+            writer.u32(1);
+            let smallest = vec![0u8; smallest_record(version)];
+            writer.raw(&smallest);
+
+            let comments = decode_comments_at(&writer.finish(), 1000).unwrap_or_else(|err| {
+                panic!("a minimal v{version} record failed to read: {err:#}")
+            });
+            assert_eq!(comments.len(), 1, "v{version}");
+            assert_eq!(comments[0].id, 0, "v{version}");
+        }
     }
 }

@@ -1,3 +1,38 @@
+//! Arche's storage and engine library: the record format, the stores that hold it, the
+//! domain objects it stores, and the directory lifecycle that fills a repository.
+//!
+//! A repository is a directory of records - objects, symbols and commits - plus the tables
+//! and refs that name them. Every read and write of those records lives in this crate; the
+//! CLI and the server are the composition roots around it and add no format of their own.
+//!
+//! The public modules are laid out by what they own:
+//!
+//! - `codec`, `data` and `object::io`: the record format - the byte-level reader and writer
+//!   (`codec`), the typed traits a store hands to a codec (`data`), and the object records
+//!   themselves (`object::io`, with its version and legacy read paths);
+//! - `hash` and `commit`: the newtypes that name records, and the commit record that ties a
+//!   snapshot of the object tables to its parent;
+//! - `store` and `pack`: the two places records are kept - loose files and packs - and what
+//!   moves a record set between them;
+//! - `snapshot`, `listing`, `refs`, `protocol`, `ancestry` and `records`: the tables, refs
+//!   and walks that name and account for records;
+//! - `object`, `object::property` and `requirement_check`: the domain objects, their
+//!   properties, and the checks their ids and references pass;
+//! - `symbol` and `source`: the symbol records (`SymbolStore`), and the source paths and
+//!   spans the objects carry;
+//! - `comment`: the review comment records and the stores that write and reconcile them;
+//! - `util`: the locks, leases and atomic writes everything else is built on;
+//! - `frequency`, `function_type` and `priority`: the level tables shared by the objects
+//!   that carry them.
+//!
+//! `lifecycle` is an internal module too: the crate root re-exports the little of it that is
+//! public ([`CloneLease`], [`is_unfinished_initialisation`],
+//! [`take_back_a_build_nobody_is_using`]), and `arche_core::lifecycle` itself is not part of
+//! the public surface. `levels`, `maintenance`, `race` and the `*_tests` modules are
+//! internals of this crate as well. `object::repo` keeps a private `source_git` submodule -
+//! the read-only Git checkout a repository can follow, kept there because it writes objects
+//! through the store - which is internal for the same reason.
+
 pub mod ancestry;
 pub mod codec;
 pub mod comment;
@@ -21,8 +56,6 @@ pub(crate) mod race;
 pub mod records;
 pub mod refs;
 pub mod requirement_check;
-
-pub use object::{construct, io, property, repo};
 pub mod snapshot;
 pub mod source;
 pub mod store;
@@ -49,6 +82,7 @@ pub use object::{
     RequirementSystem, RequirementUser, Root, TechnicalDirectory, TechnicalFile, TechnicalModule,
     TechnicalRoot, TechnicalSystem,
 };
+pub use object::{construct, io, property, repo};
 pub use priority::{
     PRIORITY_LEVELS, parse_priority, priority_display, priority_label, priority_slug,
 };

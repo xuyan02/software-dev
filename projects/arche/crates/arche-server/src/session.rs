@@ -13,6 +13,7 @@ use arche_core::protocol::valid_record_path;
 use arche_core::repo::PUSH_SESSION_PREFIX;
 use arche_core::util::Lease;
 
+use crate::SpawnThread;
 use crate::body::MAX_BUNDLE_BODY;
 
 /// One push session: the staging area a client uploads records into before it
@@ -336,7 +337,7 @@ pub(crate) const PUSH_SESSION_REAP_INTERVAL: Duration = Duration::from_secs(60);
 ///
 /// The process's own stake in this is [`MAX_PUSH_SESSIONS`] times this number, which is why
 /// the two are stated together: 256 uploads of 128 MiB each is 32 GiB of `.arche` - the disk
-/// Foundry shares with its control plane - and not an unbounded amount of it.
+/// Fornax shares with its control plane - and not an unbounded amount of it.
 ///
 /// The bound is kept by [`PushSession::stage`], which is where a record becomes bytes in the
 /// area, and a session that reaches it is given up: an upload that cannot be published can
@@ -417,6 +418,15 @@ impl std::fmt::Display for InvalidSessionName {
 impl std::error::Error for InvalidSessionName {}
 
 impl SessionKey {
+    /// The key of a session name a request carried, or the name this server never answered.
+    ///
+    /// The name is the server's ([`PushSessions::open`]) and a request only carries it back,
+    /// so what is refused here is a name that was never one of this server's: empty, longer
+    /// than [`MAX_SESSION_NAME`], or holding a control character, all of them
+    /// [`InvalidSessionName`]. That is the request's own answer - `400`, a name it must not
+    /// send again - and not the server failing to stage a record, which is `500`: the
+    /// registry is only asked whether it holds this name, and a name no session of this
+    /// server can have is judged here, where it would become a lookup key.
     pub(crate) fn new(repo: &Repository, name: &str) -> Result<Self> {
         if name.is_empty() || name.len() > MAX_SESSION_NAME || name.chars().any(char::is_control) {
             return Err(InvalidSessionName(name.to_owned()).into());
@@ -467,9 +477,21 @@ impl Default for PushSessions {
 
 impl PushSessions {
     /// A registry that gives a session up once it has been idle for `idle`.
+    ///
+    /// The reaper is started here, and a thread that cannot be made does not fail this: the
+    /// sessions that go idle are given up on the next request path instead ([`Self::open`],
+    /// [`Self::stage`] and [`Self::take`] all run [`Self::expire`]), so the registry is
+    /// whole without its timer. Panicking instead ended the process - `thread::spawn` is
+    /// `Builder::new().spawn(..).expect(..)` - over a cleanup timer nobody waits for.
     pub(crate) fn with_idle(idle: Duration) -> Self {
+        Self::with_idle_and_spawn(idle, &mut crate::spawn_thread)
+    }
+
+    /// [`Self::with_idle`] with the way a thread is started named, so a test can drive the
+    /// registry a reaper that could not start leaves behind.
+    pub(crate) fn with_idle_and_spawn(idle: Duration, spawn: &mut SpawnThread) -> Self {
         let sessions: SharedSessions = Arc::new(Mutex::new(HashMap::new()));
-        Self::spawn_reaper(Arc::downgrade(&sessions), idle);
+        Self::spawn_reaper(Arc::downgrade(&sessions), idle, spawn);
         Self { sessions, idle }
     }
 
@@ -477,29 +499,42 @@ impl PushSessions {
     ///
     /// The reaper holds a [`Weak`] reference and ends with the registry: a server
     /// that is dropped - or a test that made one - leaves nothing running.
+    ///
+    /// A thread that cannot be started is logged and returns: the timer is an optimisation
+    /// of [`Self::expire`], which the request paths run anyway.
     pub(crate) fn spawn_reaper(
         sessions: Weak<Mutex<HashMap<SessionKey, Arc<PushSession>>>>,
         idle: Duration,
+        spawn: &mut SpawnThread,
     ) {
         let interval = (idle / 10).clamp(Duration::from_millis(1), PUSH_SESSION_REAP_INTERVAL);
-        thread::spawn(move || {
-            loop {
-                thread::sleep(interval);
-                // Upgrading lasts for one pass: once every owner is gone the map
-                // is dropped and this returns `None` on the next turn.
-                let Some(sessions) = sessions.upgrade() else {
-                    return;
-                };
-                let expired = {
-                    let mut sessions = sessions_guard(&sessions);
-                    Self::expire(&mut sessions, idle)
-                };
-                // The areas of those sessions are removed here, with the registry's lock
-                // released: one abandoned upload must not hold up every push of the process
-                // while its records are deleted.
-                drop(expired);
-            }
-        });
+        let spawned = spawn(
+            Box::new(move || {
+                loop {
+                    thread::sleep(interval);
+                    // Upgrading lasts for one pass: once every owner is gone the map
+                    // is dropped and this returns `None` on the next turn.
+                    let Some(sessions) = sessions.upgrade() else {
+                        return;
+                    };
+                    let expired = {
+                        let mut sessions = sessions_guard(&sessions);
+                        Self::expire(&mut sessions, idle)
+                    };
+                    // The areas of those sessions are removed here, with the registry's lock
+                    // released: one abandoned upload must not hold up every push of the process
+                    // while its records are deleted.
+                    drop(expired);
+                }
+            }),
+            "arche-push-session-reaper",
+        );
+        if let Err(error) = spawned {
+            eprintln!(
+                "arche-server: no thread for the push-session reaper ({error}); an idle \
+                 session is given up on the next request instead"
+            );
+        }
     }
 
     /// Open a session for one upload and answer the name it is addressed by.
@@ -615,13 +650,6 @@ impl PushSessions {
         drop(removed);
     }
 
-    /// Open a session and register it under the name it gave its own area.
-    ///
-    /// The caller holds the registry's lock.
-    ///
-    /// A full table is [`TooManySessions`] and not a plain message, so the transport can
-    /// answer it as the state it is - "busy, try again" - instead of blaming the request
-    /// that happened to arrive while the table was full.
     /// Take the session `name` out, so the caller can publish what it staged.
     ///
     /// Taking it out is what gives the area up: a publish has already moved every record,
@@ -680,6 +708,14 @@ impl PushSessions {
             .collect()
     }
 
+    /// The registry's map, under the one lock every push request of the process shares.
+    ///
+    /// The lock is [`sessions_guard`], so a request thread that panicked while holding it
+    /// leaves a map this one still uses: the map holds no invariant a panic would break, and
+    /// a session is only a staging area plus a lease. What the caller does under the lock is
+    /// the map's work - looking a session up, taking it out, checking that the table is not
+    /// full - and never the disk's: the areas are leased, written and removed outside it
+    /// ([`Self::open`], [`Self::expire`]).
     pub(crate) fn lock(&self) -> MutexGuard<'_, HashMap<SessionKey, Arc<PushSession>>> {
         sessions_guard(&self.sessions)
     }
@@ -877,8 +913,6 @@ mod tests {
             "the area of the given-up session was kept"
         );
     }
-    use crate::session::PushSessions;
-    use arche_core::Repository;
 
     /// A session a client stopped addressing has to be given up by the server on
     /// its own: the client that abandoned it never makes another request, so an
@@ -907,6 +941,7 @@ mod tests {
         assert!(!lease.exists(), "the abandoned lease was kept");
         assert!(sessions.lock().is_empty(), "the session was kept");
     }
+
     /// The area a live session stages into is not reaped: the deadline is about
     /// being unaddressed, not about existing. A record write is what addresses a session
     /// ([`PushSessions::stage`]), so it is the request that keeps the area - and it is also
@@ -930,6 +965,7 @@ mod tests {
         }
         assert_eq!(sessions.lock().len(), 1);
     }
+
     /// Two uploads never share a staging area, and the server is what keeps them apart: every
     /// session is opened by [`PushSessions::open`], its area is named and leased there, and a
     /// request can only address a name it was answered. A name a client sent would make the two
@@ -969,5 +1005,48 @@ mod tests {
             "a name this server never answered was taken as a session"
         );
         assert_eq!(sessions.lock().len(), 2);
+    }
+
+    /// A registry whose reaper could not start is still a registry: the timer is an
+    /// optimisation of the expiry the request paths run themselves, and `thread::spawn`
+    /// panics when it cannot start a thread - which used to make the server fail to start
+    /// (`serve_with_listener` returned an error) over a cleanup timer nobody waits for.
+    /// The session is given up by the next request path here, and its area - a whole
+    /// abandoned upload - is removed.
+    #[test]
+    fn a_registry_without_a_reaper_gives_an_idle_session_up_on_the_request_path() {
+        let temp = TempDir::new().unwrap();
+        let repo = Repository::init(temp.path()).unwrap();
+        // A process with no thread to spare: the reaper is asked for and not given one.
+        let mut no_thread = |_: Box<dyn FnOnce() + Send>, _: &str| {
+            Err(std::io::Error::other("no thread could be started"))
+        };
+        let sessions = PushSessions::with_idle_and_spawn(Duration::from_millis(1), &mut no_thread);
+        let area = sessions.open(&repo).unwrap();
+        sessions
+            .stage(&repo, &area, "symbols/aa/bb/cc", b"symbol")
+            .unwrap();
+        let path = repo.incoming_path(&area).unwrap();
+        let key = SessionKey::new(&repo, &area).unwrap();
+        // The deadline passes by hand: the session is taken to have been addressed a while
+        // ago, and the next `open` is the request path that has to give it up.
+        sessions
+            .lock()
+            .get(&key)
+            .unwrap()
+            .state
+            .lock()
+            .unwrap()
+            .touched = Instant::now() - Duration::from_secs(1);
+        let second = sessions.open(&repo).unwrap();
+        assert!(
+            !sessions.lock().contains_key(&key),
+            "an idle session was kept by a registry whose reaper could not start"
+        );
+        assert!(
+            !path.exists(),
+            "the area of an idle session was kept by a registry whose reaper could not start"
+        );
+        drop(second);
     }
 }

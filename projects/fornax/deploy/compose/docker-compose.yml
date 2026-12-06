@@ -1,0 +1,111 @@
+services:
+  # What this deployment is responsible for: the API, the console, the workflow
+  # editor and the control plane, plus Postgres. Agents and capsules run *inside*
+  # the control-plane container through rootless podman (`services/agentd` starts a
+  # capsule per agent), so the container needs `/dev/fuse`, unprivileged user
+  # namespaces and a seccomp profile that allows `unshare` from the host, and the
+  # two capsule images and the `linux-capsule` network have to exist in the podman
+  # storage the container uses.
+  #
+  # The image carries the podman toolchain (`uidmap`, `slirp4netns`,
+  # `fuse-overlayfs`) and the subordinate id range; `capsule-setup` below produces
+  # the images and the network once. Both steps are required: an image without the
+  # toolchain fails with "cannot create user namespace", and a missing capsule
+  # image or network makes `create_shell` fail for every agent.
+  #
+  # `capsule-setup` assembles its build contexts under a temporary directory, so the
+  # repository is mounted read-only. `FORNAX_SHELL_IMAGE` / `FORNAX_DESKTOP_IMAGE`
+  # name other tags if you changed the defaults.
+  capsule-setup:
+    build:
+      context: ../../../..
+      dockerfile: projects/fornax/deploy/docker/Dockerfile
+    entrypoint: ["/usr/local/bin/fornax-capsule-setup"]
+    environment:
+      FORNAX_SHELL_IMAGE: ${FORNAX_SHELL_IMAGE:-localhost/fornax-shell:1}
+      FORNAX_DESKTOP_IMAGE: ${FORNAX_DESKTOP_IMAGE:-localhost/linux-capsule:1}
+      FORNAX_CAPSULE_REBUILD: ${FORNAX_CAPSULE_REBUILD:-0}
+    volumes:
+      - fornax-home:/home/fornax
+      - ../../../..:/src:ro
+    devices:
+      - /dev/fuse
+    security_opt:
+      - seccomp=unconfined
+      - apparmor=unconfined
+    restart: "no"
+
+  control-plane:
+    build:
+      context: ../../../..
+      dockerfile: projects/fornax/deploy/docker/Dockerfile
+    ports:
+      - "8080:8080"
+    environment:
+      FORNAX_ADDR: 0.0.0.0:8080
+      DATABASE_URL: postgres://fornax:${POSTGRES_PASSWORD:-fornax}@postgres:5432/fornax
+      # Required until the first administrator exists; it gates /setup and is
+      # NOT an administrator password. Ignored once accounts exist.
+      FORNAX_BOOTSTRAP_PASSWORD: ${FORNAX_BOOTSTRAP_PASSWORD:?set FORNAX_BOOTSTRAP_PASSWORD for first-run setup}
+      # The agentd processes this container starts read this: it names the image
+      # `create_shell` uses. `capsule-setup` above builds whatever tag it says, so leaving
+      # it out here built `ghcr.io/...` and looked for the default
+      # `localhost/fornax-shell:1` - the capsule then failed with "image ... is missing".
+      FORNAX_SHELL_IMAGE: ${FORNAX_SHELL_IMAGE:-localhost/fornax-shell:1}
+      RUST_LOG: fornax=info,tower_http=info
+    # Agent capsules need the images and network `capsule-setup` produces; the
+    # service is idempotent, so a rebuild only re-checks both.
+    depends_on:
+      postgres:
+        condition: service_healthy
+      capsule-setup:
+        condition: service_completed_successfully
+    # `~/.fornax` holds the only copy of each project's Arche repository,
+    # the agent workspaces and the master key that decrypts agent credentials.
+    # Without this volume a rebuild of the container (image update, `down` then
+    # `up`) throws them away while Postgres keeps the rows pointing at them.
+    volumes:
+      - fornax-home:/home/fornax
+    # Rootless podman inside the container creates user namespaces, mounts
+    # fuse-overlayfs and runs the capsules' own network: without the FUSE device
+    # and a seccomp profile that permits the syscalls `podman run` needs, every
+    # capsule fails at start.
+    devices:
+      - /dev/fuse
+    security_opt:
+      - seccomp=unconfined
+      - apparmor=unconfined
+    restart: unless-stopped
+
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: fornax
+      # One place decides the password: it is set here and the control plane above builds
+      # its `DATABASE_URL` from the same variable. The default is the local development
+      # one; a deployment sets `POSTGRES_PASSWORD` instead of editing this file (and no
+      # longer has to keep two literals in sync).
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-fornax}
+      POSTGRES_DB: fornax
+    # Published on the loopback interface only. `docs/conventions.md` runs this service on
+    # its own (`up -d postgres`) so host-side tools can reach it, which is why the port is
+    # here at all - but this is the only container in the file that publishes an internal
+    # datastore, and that datastore holds the control plane's whole state: accounts and
+    # sessions, projects, tasks and issues, the encrypted agent credentials and the audit
+    # events. On `"5432:5432"` it was reachable from every interface of the host, with the
+    # default password; on `127.0.0.1` the documented workflow still works and nothing
+    # outside the host can connect.
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - fornax-pg:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U fornax -d fornax"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+    restart: unless-stopped
+
+volumes:
+  fornax-pg:
+  fornax-home:

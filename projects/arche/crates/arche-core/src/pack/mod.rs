@@ -62,7 +62,12 @@ pub struct PackRecord {
 fn encode_record(bytes: &mut Vec<u8>, record: &PackRecord) {
     bytes.push(record.kind.tag());
     bytes.extend_from_slice(record.hash.as_bytes());
-    bytes.extend_from_slice(&(record.payload.len() as u32).to_le_bytes());
+    // The payload length has to fit the 32-bit prefix the format writes: a record larger than
+    // that would be written with a length naming fewer bytes than follow it, which no reader
+    // can decode, so it fails where the frame is built rather than at the other end.
+    let size =
+        u32::try_from(record.payload.len()).expect("a pack record is smaller than 2^32 bytes");
+    bytes.extend_from_slice(&size.to_le_bytes());
     bytes.extend_from_slice(&record.payload);
 }
 
@@ -71,7 +76,7 @@ pub fn encode(records: &[PackRecord]) -> Vec<u8> {
     let mut bytes = Vec::new();
     bytes.extend_from_slice(PACK_MAGIC);
     bytes.push(PACK_VERSION);
-    bytes.extend_from_slice(&(records.len() as u32).to_le_bytes());
+    bytes.extend_from_slice(&crate::codec::record_count(records.len()).to_le_bytes());
     for record in records {
         encode_record(&mut bytes, record);
     }
@@ -481,17 +486,23 @@ pub enum Occupant {
     Earns,
     /// The file holds another record set, which earns another name.
     AnotherSet,
-    /// The file is there, and its records earn no name this build can read: nothing can be
-    /// served from it.
+    /// The file is there, and its records earn no name this build can read: it was read, and
+    /// what it holds is not a pack of this build (a magic, a version or an index bound that
+    /// failed, or a record section that ends short). Nothing can be served from it.
     Unreadable,
+    /// The file is there, and it could not be read this time: a permission, the process out
+    /// of file handles, or a file that kept changing while it was read. Nothing is known
+    /// about the records under it, so a publication must not take its name - a transient
+    /// failure would otherwise overwrite a pack that may be the only copy of its records.
+    Unknown,
 }
 
 /// What stands on `path`, against the record set `name` stands for.
 ///
 /// This is the one judgement of "this file earns this name": [`stored_name`] is the read it
-/// is made of, and the four answers are what every caller has to tell apart - a name to
-/// take, a set already here, a set to move to its own name, and a file nothing can be
-/// served from.
+/// is made of, and the answers are what every caller has to tell apart - a name to take, a
+/// set already here, a set to move to its own name, a file nothing can be served from, and a
+/// file this read could not judge.
 pub fn occupant(path: &Path, name: Hash32) -> Occupant {
     match load_stable_index(path) {
         Ok(None) => Occupant::Free,
@@ -504,8 +515,16 @@ pub fn occupant(path: &Path, name: Hash32) -> Occupant {
             }
         }
         // A file that is there and whose index cannot be read - another build's format, a
-        // writer killed halfway - holds no name this repository can answer for.
-        Err(_) => Occupant::Unreadable,
+        // writer killed halfway - holds no name this repository can answer for. A file this
+        // read could not open or read is not the same thing: it may hold any record set at
+        // all, so nothing may be concluded about the name it stands on.
+        Err(error) => {
+            if crate::pack::index::the_read_failed(&error) {
+                Occupant::Unknown
+            } else {
+                Occupant::Unreadable
+            }
+        }
     }
 }
 
@@ -570,6 +589,12 @@ pub fn records_of(path: &Path) -> Result<Option<Vec<RecordAt>>> {
 /// held for the whole of it is the index of the set - one entry per record - and one record
 /// at a time as it is copied. The peak a rewrite costs is therefore the name of the record
 /// set and its index, not the bytes it holds.
+///
+/// The loose records held whole are a symbol ([`PackKind::Symbol`]), whose name is the hash of
+/// its text, and a pack ([`PackKind::Pack`]), whose name is the name of the record set it holds
+/// rather than the hash of its bytes, so it is judged by decoding it - and decoding needs the
+/// file whole. Every other record - loose or packed - is read and hashed a piece at a time, so
+/// a single large record does not become a copy of itself here.
 pub struct PackWriter<W: Write> {
     target: W,
     indexed: bool,
@@ -610,22 +635,6 @@ impl<W: Write> PackWriter<W> {
         })
     }
 
-    /// Write the record `kind`/`hash`, whose payload `payload` holds.
-    fn record(&mut self, kind: PackKind, hash: Hash32, payload: &[u8]) -> Result<()> {
-        write_record_header(
-            &mut self.target,
-            &mut self.entries,
-            &mut self.position,
-            kind,
-            hash,
-            payload.len() as u64,
-        )?;
-        self.target
-            .write_all(payload)
-            .context("write the pack record")?;
-        Ok(())
-    }
-
     /// Write the record `kind`/`hash`, read from `place`.
     ///
     /// What the place names is checked as it is copied, and the check is what a pack is
@@ -647,18 +656,67 @@ impl<W: Write> PackWriter<W> {
     pub fn copy(&mut self, kind: PackKind, hash: Hash32, place: &RecordPlace) -> Result<()> {
         match place {
             RecordPlace::Loose { path, skip } => {
-                let bytes = fs::read(path).with_context(|| format!("read {}", path.display()))?;
-                crate::store::check_record_content(kind, hash, &bytes).with_context(|| {
-                    format!(
+                // A pack is not a record of a record tree: its file name is not a hash of its
+                // bytes but the name of the record set it holds, so it is judged by decoding
+                // it ([`crate::store::check_record_content`]). That needs the whole file, and
+                // it is the one place this pass reads whole - the check that judges every
+                // other loose record reads the file a piece at a time.
+                if kind == PackKind::Pack {
+                    let bytes =
+                        fs::read(path).with_context(|| format!("read {}", path.display()))?;
+                    crate::store::check_record_content(kind, hash, &bytes)?;
+                    let skip = *skip as u64;
+                    let size = (bytes.len() as u64).checked_sub(skip).with_context(|| {
+                        format!("{} does not hold a record payload", path.display())
+                    })?;
+                    write_record_header(
+                        &mut self.target,
+                        &mut self.entries,
+                        &mut self.position,
+                        kind,
+                        hash,
+                        size,
+                    )?;
+                    self.target.write_all(&bytes[skip as usize..])?;
+                    return Ok(());
+                }
+                // The record is checked against its name a piece at a time, and copied the
+                // same way: a loose record can be as large as the transfer limit, and the
+                // peak this pass may cost is the index of the set and one record at a time
+                // (`PackWriter`). Only a symbol is held whole, because its name is the hash
+                // of its text. Both reads are of the one handle, because the record can be
+                // unlinked by a repack while it is copied.
+                let mut file =
+                    File::open(path).with_context(|| format!("read {}", path.display()))?;
+                if !crate::store::the_open_loose_record_serves(&mut file, path, kind, hash)? {
+                    bail!(
                         "{} is not the record {} stands for, so it is not published into a pack",
                         path.display(),
                         hash.to_hex()
-                    )
-                })?;
-                let payload = bytes.get(*skip..).with_context(|| {
+                    );
+                }
+                let length = file
+                    .metadata()
+                    .with_context(|| format!("read {}", path.display()))?
+                    .len();
+                let skip = *skip as u64;
+                let size = length.checked_sub(skip).with_context(|| {
                     format!("{} does not hold a record payload", path.display())
                 })?;
-                self.record(kind, hash, payload)
+                write_record_header(
+                    &mut self.target,
+                    &mut self.entries,
+                    &mut self.position,
+                    kind,
+                    hash,
+                    size,
+                )?;
+                file.seek(SeekFrom::Start(skip))?;
+                let copied = std::io::copy(&mut file.take(size), &mut self.target)?;
+                if copied != size {
+                    bail!("unexpected end of loose record");
+                }
+                Ok(())
             }
             RecordPlace::Packed { path, offset } => {
                 // Split the writer's fields: the record is copied from a file this pass
@@ -915,6 +973,20 @@ fn decode_index_footer(bytes: &[u8]) -> Result<(usize, usize)> {
     Ok((offset, count))
 }
 
+/// Read the records of a pack: the v1 transport format and the v2 indexed format both.
+///
+/// A v2 pack is its record section followed by a tail index ([`encode_indexed`]), and only
+/// the record section is decoded here; the index is checked for bounds and then skipped, so
+/// the records are read in the order the file holds them, each with the payload its own
+/// header gives. The header's record count has to be one the record section can hold
+/// (`count <= record_bytes / 37`), the records have to tile the section exactly - bytes left
+/// over before the index, or the end of a v1 file, are `pack has trailing bytes before its
+/// index` - and a magic or version this build does not know is an error.
+///
+/// The answer is the whole payload of every record in memory: this is the reader for a
+/// caller that wants the records themselves, while [`records_of`] and [`find_into`] list and
+/// move them without a copy. Records whose payload is a pack are returned as they are; it is
+/// [`records_of`] that reads inside one.
 pub fn decode(bytes: &[u8]) -> Result<Vec<PackRecord>> {
     if bytes.len() < 9 {
         bail!("pack is too short");
@@ -969,7 +1041,8 @@ mod index;
 pub use bundle::{PushBundle, RefCommand, decode_bundle, encode_bundle};
 pub(crate) use index::invalidate_pack;
 use index::{
-    ask_the_packs_of, load_stable_index, pack_index, pack_region, pack_set, record_region,
+    PackIndex, ask_the_packs_of, load_stable_index, pack_index, pack_region, pack_set,
+    record_region,
 };
 
 /// How much of one record is read at a time.
@@ -1044,6 +1117,27 @@ pub fn stored_name(path: &Path) -> Result<Hash32> {
     ))
 }
 
+/// The name the record set in `path` earns, or `None` when the read learned nothing about it.
+///
+/// `None` is [`stored_name`]'s `Ok(None)` - the path stopped naming a file - and also the
+/// state that answers the same question for a caller walking a listing: the file kept changing
+/// while it was read. A repack, a `gc` and a `name_pack` all replace or rename packs while a
+/// transfer lists them, and the records of such a pack are in the pack that replaced it, so a
+/// caller iterating a listing skips it ([`records_of`] answers `None` for the same reason).
+///
+/// What is still an error is a file that is there and cannot be read, or that is not a pack
+/// this build reads: nothing else in the listing holds those records.
+pub fn stored_name_if_there(path: &Path) -> Result<Option<Hash32>> {
+    match load_stable_index(path) {
+        Ok(Some((_, index))) => Ok(Some(set_name(
+            index.entries.iter().map(|entry| (entry.kind, entry.hash)),
+        ))),
+        Ok(None) => Ok(None),
+        Err(error) if error.downcast_ref::<index::KeptChanging>().is_some() => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
 /// The hashes of every record of `kind` the packs of `dir` hold.
 ///
 /// Records move into packs: a repack collects the loose files and removes them,
@@ -1053,18 +1147,41 @@ pub fn stored_name(path: &Path) -> Result<Hash32> {
 /// The packs themselves are read once for the state the record set is in, and not once
 /// per lookup: a listing that asks about every record of a repository does not walk the
 /// pack directory once per record.
+///
+/// A pack stored as a record contributes the records inside it, the same way [`records_of`]
+/// lists them: the listing of a record set is the set a reader can serve, not the files it
+/// is kept in.
 pub fn hashes(dir: &Path, kind: PackKind) -> Result<Vec<Hash32>> {
     let mut hashes = Vec::new();
     for index in pack_set(dir)?.iter() {
         hashes.extend(
-            index
-                .entries
-                .iter()
+            held_entries(index)?
+                .into_iter()
                 .filter(|record| record.kind == kind)
                 .map(|record| record.hash),
         );
     }
     Ok(hashes)
+}
+
+/// Every record a pack holds, by name: its own entries, with each record of kind
+/// [`PackKind::Pack`] replaced by the records inside it ([`records_of`]'s expansion, for a
+/// reader).
+///
+/// A pack that holds a pack is a record set this repository stores and checks
+/// ([`check_records`]), so the records inside it are records this repository holds: a lookup
+/// that stopped at the outer index answered "no such record" about a record the repository
+/// demonstrably serves.
+fn held_entries(index: &PackIndex) -> Result<Vec<IndexEntry>> {
+    let mut entries = Vec::with_capacity(index.entries.len());
+    for entry in &index.entries {
+        if entry.kind == PackKind::Pack {
+            entries.extend(index.nested_entries(*entry)?);
+        } else {
+            entries.push(*entry);
+        }
+    }
+    Ok(entries)
 }
 
 /// Whether the packs of `dir` hold the record `kind`/`hash`.
@@ -1075,11 +1192,45 @@ pub fn hashes(dir: &Path, kind: PackKind) -> Result<Vec<Hash32>> {
 /// every name of a listing, and it is why nothing else may store a pack without that check.
 pub fn contains(dir: &Path, kind: PackKind, hash: Hash32) -> Result<bool> {
     let found = ask_the_packs_of(dir, |index| {
-        Ok(index.find(kind, hash).is_some().then_some(()))
+        if index.find(kind, hash).is_some() {
+            return Ok(Some(()));
+        }
+        // A record inside a pack stored as a record is a record of this repository
+        // ([`records_of`]), so it is answered for as well. Only a pack that holds a pack has
+        // records below its own index, and that is not the common case: a miss that has no
+        // nested pack to look in answers here without building the expanded listing
+        // (`held_entries`), so asking about a name this repository does not hold - what a
+        // transfer does about every name of a listing it is fetching - stays the binary search
+        // above.
+        for entry in index
+            .entries
+            .iter()
+            .filter(|entry| entry.kind == PackKind::Pack)
+        {
+            if index
+                .nested_entries(*entry)?
+                .iter()
+                .any(|inner| inner.kind == kind && inner.hash == hash)
+            {
+                return Ok(Some(()));
+            }
+        }
+        Ok(None)
     })?;
     Ok(found.is_some())
 }
 
+/// The whole payload of the record `kind`/`hash`, from the first pack of `dir` that holds it.
+///
+/// The answer is `None` when no pack of `dir` holds that name - a name no pack holds any more
+/// is not an error ([`find_into`] answers `false` for the same state). The payload is taken
+/// into a `Vec` of its own, which is what a caller that wants the record asks for; a caller
+/// answering with the record a piece at a time asks [`find_into`] instead, and one that wants
+/// the record's place rather than its bytes asks [`records_of`].
+///
+/// A record that is a pack stored inside another pack is not what this answers for: what a
+/// caller looks up by name is a record of the repository, and the records inside such a pack
+/// are answered for in its place (`held_entries`).
 pub fn find(dir: &Path, kind: PackKind, hash: Hash32) -> Result<Option<Vec<u8>>> {
     let mut payload = Vec::new();
     let found = find_into(dir, kind, hash, &mut |piece| {
@@ -1095,7 +1246,7 @@ pub fn find(dir: &Path, kind: PackKind, hash: Hash32) -> Result<Option<Vec<u8>>>
 /// This is [`find`] for a caller that is answering with the record: what it holds of the
 /// record at one time is one piece, not the whole payload, and a caller that has decided the
 /// record is not one it will carry answers `false` to a piece - no room for it, or larger
-/// than one answer may be - and the read stops there ([`PackIndex::read_payload_into`]).
+/// than one answer may be - and the read stops there (see `PackIndex::read_payload_into`).
 /// The record is the first pack that names it, in the order of the set, and a name no pack
 /// holds any more answers `false` like [`find`] answers `None`.
 pub fn find_into(
@@ -1105,11 +1256,27 @@ pub fn find_into(
     into: &mut dyn FnMut(&[u8]) -> Result<bool>,
 ) -> Result<bool> {
     for index in pack_set(dir)?.iter() {
-        let Some(record) = index.find(kind, hash) else {
-            continue;
-        };
-        index.read_payload_into(record, into)?;
-        return Ok(true);
+        if let Some(record) = index.find(kind, hash) {
+            index.read_payload_into(record, into)?;
+            return Ok(true);
+        }
+        // The records of a pack stored inside this one are records of this file, at the
+        // offsets they have here ([`records_of`]), so a name held that way is answered for
+        // as well.
+        for entry in index
+            .entries
+            .iter()
+            .filter(|entry| entry.kind == PackKind::Pack)
+        {
+            if let Some(record) = index
+                .nested_entries(*entry)?
+                .into_iter()
+                .find(|inner| inner.kind == kind && inner.hash == hash)
+            {
+                index.read_payload_into(record, into)?;
+                return Ok(true);
+            }
+        }
     }
     Ok(false)
 }
@@ -1358,6 +1525,196 @@ mod tests {
                 });
             assert_eq!(held.payload, record.payload);
         }
+    }
+
+    /// A loose record is copied into a pack one piece at a time, and it is checked against
+    /// its name first: bytes on a name that are not the record there - what a writer killed
+    /// halfway leaves - are refused instead of being published under that name.
+    #[test]
+    fn a_loose_record_that_is_not_its_name_is_not_published_into_a_pack() {
+        let dir = TempDir::new().unwrap();
+        let object = record(PackKind::Object, b"the object");
+        let loose = dir.path().join("loose");
+        fs::create_dir_all(&loose).unwrap();
+        let path = loose.join(object.hash.to_hex());
+        fs::write(&path, b"another object").unwrap();
+
+        let mut target = Vec::new();
+        let mut writer = PackWriter::new(&mut target, true, 1).unwrap();
+        let place = RecordPlace::Loose { path, skip: 0 };
+        let error = writer
+            .copy(PackKind::Object, object.hash, &place)
+            .expect_err("a loose file that is not its name was published");
+        assert!(
+            format!("{error:#}").contains("is not the record"),
+            "{error:#}"
+        );
+    }
+
+    /// A loose file handed to the writer as a pack is judged by decoding it, the way
+    /// [`crate::store::check_record_content`] judges a pack: bytes that are not a pack are an
+    /// error the caller handles, not a panic in the process, and a pack that decodes is
+    /// copied as the record it is.
+    #[test]
+    fn a_loose_pack_is_judged_by_decoding_it() {
+        let dir = TempDir::new().unwrap();
+        let not_a_pack = dir.path().join("not-a-pack.pack");
+        fs::write(&not_a_pack, b"not a pack").unwrap();
+        let mut target = Vec::new();
+        let mut writer = PackWriter::new(&mut target, true, 1).unwrap();
+        let place = RecordPlace::Loose {
+            path: not_a_pack,
+            skip: 0,
+        };
+        let error = writer
+            .copy(PackKind::Pack, Hash32::ZERO, &place)
+            .expect_err("bytes that are not a pack were copied as one");
+        assert!(
+            format!("{error:#}").contains("does not decode"),
+            "{error:#}"
+        );
+
+        let inner = write_pack(
+            &dir,
+            &encode_indexed(&[record(PackKind::Commit, b"commit-one")]),
+        );
+        let bytes = fs::read(&inner).unwrap();
+        let mut target = Vec::new();
+        let mut writer = PackWriter::new(&mut target, true, 1).unwrap();
+        let place = RecordPlace::Loose {
+            path: inner,
+            skip: 0,
+        };
+        writer
+            .copy(PackKind::Pack, Hash32::ZERO, &place)
+            .expect("a loose pack was not copied as the record it is");
+        let written = writer.finish().unwrap();
+        let decoded = decode(written).unwrap();
+        assert_eq!(decoded.len(), 1);
+        assert_eq!(decoded[0].kind, PackKind::Pack);
+        assert_eq!(decoded[0].payload, bytes);
+    }
+
+    /// Reading the name of a pack a listing named is not an error when the pack is gone: a
+    /// repack or a `gc` collected it between the listing and the read, and its records are in
+    /// the pack that replaced it. A file this read could not judge is still an error, and one
+    /// that was read is a name.
+    #[test]
+    fn the_name_of_a_pack_that_is_gone_is_no_answer_and_not_an_error() {
+        let dir = TempDir::new().unwrap();
+        let records = vec![record(PackKind::Commit, b"commit-one")];
+        let path = write_pack(&dir, &encode_indexed(&records));
+        assert_eq!(
+            stored_name_if_there(&path).unwrap(),
+            Some(record_set_name(&records))
+        );
+
+        // Gone between the listing that named it and this read.
+        fs::remove_file(&path).unwrap();
+        assert_eq!(stored_name_if_there(&path).unwrap(), None);
+
+        // A file this read cannot judge is not "gone": nothing else holds its records.
+        fs::create_dir(&path).unwrap();
+        assert!(stored_name_if_there(&path).is_err());
+    }
+
+    /// A record inside a pack stored as a record is a record of this repository: the answer
+    /// "this repository holds that name", the listing of a kind, and the read of its bytes all
+    /// answer for it, the way `records_of` lists it.
+    #[test]
+    fn a_record_inside_a_stored_pack_is_held_like_the_listing_lists_it() {
+        let dir = TempDir::new().unwrap();
+        let inner = vec![
+            record(PackKind::Object, b"nested-object"),
+            record(PackKind::Symbol, b"nested-symbol"),
+        ];
+        let outer = vec![PackRecord {
+            kind: PackKind::Pack,
+            hash: record_set_name(&inner),
+            payload: encode_indexed(&inner),
+        }];
+        write_pack(&dir, &encode_indexed(&outer));
+
+        assert!(
+            contains(dir.path(), PackKind::Object, inner[0].hash).unwrap(),
+            "the repository says it does not hold a record its pack holds"
+        );
+        assert!(
+            hashes(dir.path(), PackKind::Symbol)
+                .unwrap()
+                .contains(&inner[1].hash),
+            "the listing of the symbols leaves out a record the pack holds"
+        );
+        assert_eq!(
+            find(dir.path(), PackKind::Object, inner[0].hash).unwrap(),
+            Some(inner[0].payload.clone())
+        );
+        let mut payload = Vec::new();
+        assert!(
+            find_into(dir.path(), PackKind::Object, inner[0].hash, &mut |piece| {
+                payload.extend_from_slice(piece);
+                Ok(true)
+            })
+            .unwrap()
+        );
+        assert_eq!(payload, inner[0].payload);
+
+        // A name the outer pack does not hold is a miss, whether or not the pack has a nested
+        // pack to look in: the answer is the index, not the expanded listing.
+        let absent = record(PackKind::Object, b"not in this pack").hash;
+        assert!(!contains(dir.path(), PackKind::Object, absent).unwrap());
+    }
+
+    /// A file that could not be read this time is not a file nothing can be served from. The
+    /// difference is what stops a permission failure or a file a concurrent pass keeps
+    /// changing from authorising a publication to overwrite a pack that may be the only copy
+    /// of its records.
+    #[test]
+    fn a_pack_name_whose_file_cannot_be_read_is_unknown() {
+        let dir = TempDir::new().unwrap();
+        let name = record_set_name(&[record(PackKind::Commit, b"commit-one")]);
+        let packs = dir.path().join("packs");
+        fs::create_dir_all(&packs).unwrap();
+        let path = packs.join(format!("{}.pack", name.to_hex()));
+
+        // A directory on the name: the file was found, and reading it fails the way a file
+        // this process may not read fails - nothing was learned about its records.
+        fs::create_dir(&path).unwrap();
+        assert_eq!(occupant(&path, name), Occupant::Unknown);
+
+        // Bytes that were read and are not a pack this build reads: those *are* known to
+        // hold no name this repository can answer for.
+        fs::remove_dir(&path).unwrap();
+        fs::write(&path, b"not a pack").unwrap();
+        assert_eq!(occupant(&path, name), Occupant::Unreadable);
+    }
+
+    /// The reader of one record is the one place where code this crate does not own runs
+    /// while a pack is held. A caller that panics there must not make the pack unreadable for
+    /// the rest of the process: the lock is taken back the way `crate::listing` takes its own.
+    #[test]
+    fn a_panic_inside_a_reader_does_not_make_the_pack_unreadable() {
+        let dir = TempDir::new().unwrap();
+        let records = vec![record(PackKind::Object, b"payload of the record")];
+        let path = write_pack(&dir, &encode_indexed(&records));
+        let index = pack_index(&path).unwrap().expect("the pack is there");
+        let entry = index.entries[0];
+
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = index.read_payload_into(entry, &mut |_| -> Result<bool> {
+                panic!("the reader failed")
+            });
+        }));
+        assert!(panicked.is_err(), "the reader did not run");
+
+        let mut payload = Vec::new();
+        index
+            .read_payload_into(entry, &mut |piece| {
+                payload.extend_from_slice(piece);
+                Ok(true)
+            })
+            .expect("the pack is unreadable after a reader panicked");
+        assert_eq!(payload, records[0].payload);
     }
 
     /// What a pack is published with is the records it names - the name a reader answers with,

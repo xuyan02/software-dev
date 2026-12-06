@@ -1,7 +1,7 @@
 # Versioned cargo configuration for the whole workspace.
 #
 # `cargo xtask <command>` is the workspace's task runner
-# (`projects/foundry/xtask`). Without this alias cargo looks for a
+# (`projects/fornax/xtask`). Without this alias cargo looks for a
 # `cargo-xtask` binary on PATH and stops with `error: no such command: xtask`,
 # so the task runner is reachable in a clean checkout (the container build had
 # to COPY this file for the same reason). `xtask check` runs

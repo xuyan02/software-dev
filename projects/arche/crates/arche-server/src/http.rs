@@ -15,13 +15,14 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use arche_core::protocol::BRANCH_NOT_FOUND;
 
+use crate::SpawnThread;
 use crate::body::{
     AnswerBody, Body, HeldBytes, HeldBytesCount, MAX_IN_FLIGHT_ANSWERS, MAX_IN_FLIGHT_BODIES,
     RequestBody,
 };
 use crate::options::ServerOptions;
 use crate::routes::{Answer, Ask, Repositories, answer};
-use crate::session::PushSessions;
+use crate::session::{PUSH_SESSION_IDLE, PushSessions};
 
 /// Most a request's header block may occupy.
 ///
@@ -47,6 +48,21 @@ pub fn serve(options: &ServerOptions) -> Result<()> {
 /// Serve on an already-bound listener, so tests and embedders can choose the
 /// address before starting the loop.
 pub fn serve_with_listener(options: &ServerOptions, listener: TcpListener) -> Result<()> {
+    serve_with(options, listener, crate::spawn_thread)
+}
+
+/// [`serve_with_listener`] with the way a thread is started named, so the answer to "the
+/// process has no thread to spare" can be driven by a test.
+///
+/// Both threads this loop asks for go through `spawn`: the push-session reaper the registry
+/// starts, and one per connection. `thread::spawn` panics when it cannot start one, and a
+/// panic here would end the loop - and every repository under the root - at the moment the
+/// process was out of threads, which is the moment one connection is the only thing that
+/// should fail ([`crate::spawn_thread`]).
+fn serve_with<S>(options: &ServerOptions, listener: TcpListener, mut spawn: S) -> Result<()>
+where
+    S: FnMut(Box<dyn FnOnce() + Send>, &str) -> std::io::Result<()> + 'static,
+{
     fs::create_dir_all(&options.root)?;
     options.validate()?;
     // The branch rule is served here, so it is said here: a set that took effect only by
@@ -59,7 +75,10 @@ pub fn serve_with_listener(options: &ServerOptions, listener: TcpListener) -> Re
     );
     // One registry for the whole root: a push session spans requests, and the
     // threads below are only the concurrency of the transport.
-    let sessions = Arc::new(PushSessions::default());
+    let sessions = Arc::new(PushSessions::with_idle_and_spawn(
+        PUSH_SESSION_IDLE,
+        &mut spawn,
+    ));
     // The connections this server is serving, and the most it may serve at once: the
     // number of threads - and of the buffers they hold - is decided here, not by whoever
     // connects.
@@ -106,15 +125,58 @@ pub fn serve_with_listener(options: &ServerOptions, listener: TcpListener) -> Re
         // under the deadline of the request it belongs to ([`Deadline`]), which is the one
         // place that decides how long an operation may wait - a connection-wide default
         // would be a second bound, and the one that says nothing about the request.
-        let context = Arc::clone(&context);
-        thread::spawn(move || {
-            // The guard of the connection is this thread: the count goes back down when
-            // the thread ends, whether the request succeeded or not.
-            let _connection = connection;
-            if let Err(error) = handle(stream, &context) {
-                eprintln!("{error:#}");
-            }
-        });
+        //
+        // A thread that cannot be started is one refused connection, not the end of the
+        // loop: ending it would stop serving every repository under the root because the
+        // process had no thread left at the moment this peer connected - the same rule the
+        // `accept` failure above keeps.
+        serve_connection(
+            stream,
+            connection,
+            Arc::clone(&context),
+            Deadline::new(options.io_timeout, options.request_timeout),
+            &mut spawn,
+        );
+    }
+}
+
+/// Serve `stream` on a thread of its own, or answer the peer "busy" when no thread can be
+/// made.
+///
+/// The refusal is the transport's own ([`refuse_connection`]) and the slot the connection
+/// counted is given back with it: what could not be served was this connection, and a client
+/// that is told to try again finds the server ready rather than one connection slot short.
+fn serve_connection(
+    stream: TcpStream,
+    connection: ConnectionGuard,
+    context: Arc<ServeContext>,
+    deadline: Deadline,
+    spawn: &mut SpawnThread,
+) {
+    // The peer has to be told why, and the stream that travels into the thread is not here
+    // after the start failed: this handle is the one the refusal is written with. It is a
+    // second descriptor on the same socket, so the answer reaches the peer even though the
+    // thread's copy went with the work that was never run.
+    let refusal = stream.try_clone();
+    let work: Box<dyn FnOnce() + Send> = Box::new(move || {
+        // The guard of the connection is this thread: the count goes back down when the
+        // thread ends, whether the request succeeded or not.
+        let _connection = connection;
+        if let Err(error) = handle(stream, &context) {
+            eprintln!("{error:#}");
+        }
+    });
+    let Err(error) = spawn(work, "arche-connection") else {
+        return;
+    };
+    eprintln!("arche-server: could not start a thread for a connection: {error}");
+    match refusal {
+        Ok(refusal) => refuse_connection(refusal, deadline),
+        // Nothing to write the refusal with: the connection is dropped and its slot goes
+        // back when this returns, which is all this path can still do.
+        Err(error) => {
+            eprintln!("arche-server: the refused connection could not be answered: {error}")
+        }
     }
 }
 
@@ -220,6 +282,12 @@ impl ServeContext {
     /// differs, so the time a refused request takes says how much of the token the peer has
     /// guessed. This is the one place a token is compared - `admin` and
     /// `permitted` both ask it - so the property holds for both credentials.
+    ///
+    /// The scheme is compared as the bytes `Bearer ` and no other spelling is accepted:
+    /// RFC 7235 makes the scheme case-insensitive, but this server states one credential in
+    /// one spelling, and a client that sends `bearer <token>` is refused (a case-insensitive
+    /// compare is a second rule to keep right, and the token itself is still compared
+    /// byte for byte).
     fn bears(presented: Option<&str>, token: &str) -> bool {
         let Some(presented) = presented else {
             return false;
@@ -257,6 +325,18 @@ impl ServeContext {
     }
 }
 
+/// Serve one connection: one request, and the answer to it.
+///
+/// The order is the rule, and this is the one place it is kept: the head first, then the
+/// identity the head carries - `401` before this process holds a body the peer declared, because
+/// a peer that may not ask must not make it allocate - then the body, counted against
+/// [`MAX_IN_FLIGHT_BODIES`] as it arrives (`503` when the process has no room for it, `400` when
+/// it cannot be framed), then the route, then the answer. A request that never became one - an
+/// ended connection, a malformed head, a declared body past its kind's limit, a peer that
+/// stopped sending - is `400`; a route's error is this server failing to do what the request
+/// asked for, which is `500`; a route's answer is the status [`frame`] gives it (`403`, `404`,
+/// `409`, `413`, `503`, …). Head, body and answer share one [`Deadline`], counted from the first
+/// byte of the request, so no part of one request outlives the turn it was given.
 pub(crate) fn handle(mut stream: TcpStream, context: &ServeContext) -> Result<()> {
     // The head, the body and the answer to one request are one piece of work, and the
     // time it may take is counted from here: the timeouts on the connection bound one
@@ -445,7 +525,7 @@ impl Deadline {
                 Ok(count) => return Ok(count),
                 // A wait interrupted by a signal is neither the peer's answer nor the
                 // deadline: the read did not happen, the request is still readable, and
-                // `read_to_end` would have retried it. Foundry runs this server inside
+                // `read_to_end` would have retried it. Fornax runs this server inside
                 // its control plane, which takes signals for its children, so not
                 // retrying would drop a sound request on an unrelated timer.
                 Err(error) if error.kind() == ErrorKind::Interrupted => continue,
@@ -688,6 +768,11 @@ pub(crate) fn read_request_head(stream: &mut TcpStream, deadline: Deadline) -> R
     })
 }
 
+/// Where the header block of a request ends.
+///
+/// The end is the first `\r\n\r\n` and nothing else: a bare `\n\n` is a line a client sent
+/// and not the end of the head, so a request framed that way is read on (and bounded by
+/// [`MAX_REQUEST_HEADERS`]) instead of being routed on a truncated head.
 pub(crate) fn find_header_end(buffer: &[u8]) -> Option<usize> {
     buffer.windows(4).position(|window| window == b"\r\n\r\n")
 }
@@ -735,10 +820,13 @@ fn write_under(stream: &mut TcpStream, deadline: &Deadline, bytes: &[u8]) -> Res
 /// entry points its callers use, so a change to this rule fails here and nowhere else.
 #[cfg(test)]
 mod tests {
-    use crate::http::{Deadline, ServeContext, write_response};
+    use crate::http::{Deadline, ServeContext, serve_with, write_response};
+    use crate::options::ServerOptions;
+    use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream};
     use std::thread;
     use std::time::{Duration, Instant};
+    use tempfile::TempDir;
 
     /// An answer is bounded by the time of the request it answers, like the request itself:
     /// a peer that reads a byte inside every write window never trips the per-write timeout,
@@ -823,5 +911,74 @@ mod tests {
             !ServeContext::bears(None, TOKEN),
             "a request with no credential was accepted"
         );
+    }
+
+    /// One connection the process has no thread for is one refused connection, not the end
+    /// of the server. `thread::spawn` panics when it cannot start a thread, and that panic
+    /// happened on the accept loop's own thread - so a peer that connected at the moment the
+    /// process was out of threads stopped every repository under the root, exactly when one
+    /// connection was the only thing that should have failed. The reaper's thread is asked
+    /// for before the loop runs, so it fails first here: a timer that cannot start must not
+    /// stop the server either.
+    #[test]
+    fn a_connection_the_process_cannot_thread_is_refused_and_the_loop_serves_the_next() {
+        let root = TempDir::new().unwrap();
+        // One connection slot: the refusal has to give its slot back, or the next peer would
+        // be refused for a limit this one filled.
+        let options = ServerOptions::new(root.path())
+            .protected(Vec::new())
+            .max_connections(1);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let mut asked = 0;
+        thread::spawn(move || {
+            let _ = serve_with(&options, listener, move |work, name| {
+                // The reaper, then the first connection: a process with no thread to spare.
+                asked += 1;
+                if asked <= 2 {
+                    Err(std::io::Error::other("no thread could be started"))
+                } else {
+                    crate::spawn_thread(work, name)
+                }
+            });
+        });
+
+        // The peer whose thread could not be made is told the server is busy, and the answer
+        // is the transport's own: it never became a request.
+        let (status, body) = answer_of(TcpStream::connect(address).unwrap());
+        assert!(
+            status.starts_with("HTTP/1.1 503"),
+            "a connection the process could not thread was not refused: {status:?}"
+        );
+        assert!(
+            body.contains("too many connections"),
+            "the refusal does not say the server is busy: {body:?}"
+        );
+
+        // The loop is still accepting, and the refused connection's slot is back: the next
+        // peer is served.
+        let mut served = TcpStream::connect(address).unwrap();
+        served
+            .write_all(b"GET /repos HTTP/1.1\r\nHost: test\r\n\r\n")
+            .unwrap();
+        let (status, _) = answer_of(served);
+        assert!(
+            status.starts_with("HTTP/1.1 200"),
+            "one connection the process could not thread stopped the server: {status:?}"
+        );
+    }
+
+    /// The status line and the body of one answer, read to the end: the server answers a
+    /// connection with `Connection: close`, so the end of the stream is the end of the answer.
+    fn answer_of(mut stream: TcpStream) -> (String, String) {
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let mut answer = Vec::new();
+        stream.read_to_end(&mut answer).unwrap();
+        let text = String::from_utf8_lossy(&answer).into_owned();
+        let (head, body) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+        let status = head.lines().next().unwrap_or_default().to_owned();
+        (status, body.to_owned())
     }
 }

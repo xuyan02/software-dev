@@ -1,6 +1,6 @@
 # Arche
 
-Arche is the versioned design repository for Foundry: architecture, requirements,
+Arche is the versioned design repository for Fornax: architecture, requirements,
 concepts, history, and engineering artifacts in one content-addressed store.
 
 The v2 design is in [`docs/design.md`](docs/design.md).
@@ -56,10 +56,10 @@ Implemented (the detailed status and remaining work are recorded in
   `commit [--author]`, `reset`, `show --format text|json|md
   [--recursive] [--with-qname]`, `ls`, `log`.
 
-Foundry integration:
+Fornax integration:
 
 - new projects are provisioned as Arche repositories;
-- the Foundry console reads Arche repositories;
+- the Fornax console reads Arche repositories;
 - `arche-client`/`arche-server` provide the push/fetch transport over local,
   HTTP, and SSH remotes.
 
@@ -79,7 +79,7 @@ The detailed implementation status and remaining work are recorded in
 - `arche-client` (`arche_client`): push, fetch, pull and clone over local,
   HTTP and SSH transports;
 - `arche-server` (`arche_server`): HTTP and stdio server library used by
-  Foundry and by `arche serve`;
+  Fornax and by `arche serve`;
 - `arche`: command-line interface.
 
 ## Build

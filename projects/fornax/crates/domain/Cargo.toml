@@ -1,0 +1,20 @@
+[package]
+name = "fornax-domain"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+uuid.workspace = true
+time.workspace = true
+thiserror.workspace = true
+async-trait.workspace = true
+sqlx.workspace = true
+mlua.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true

@@ -1,0 +1,25 @@
+# triage:classifier
+#
+# Runs only in the `triage` stage. The `waiting` stage belongs to
+# `triage:waiter`, which polls without an LLM.
+
+import "../agent.lib"
+
+def llm fornax.agent.triage.classifier {
+  input lang.string
+  output fornax.agent.result
+  llm fornax.agent.result
+  system "../prompts/context.md"
+  system "../prompts/triage_classifier.md"
+  user lang.string """
+  {{input}}
+  """
+  transform {
+    message: llm.message
+  }
+}
+
+node fornax.agent.triage.classifier agent
+entry agent
+exit fornax.agent.result
+edge agent -> exit

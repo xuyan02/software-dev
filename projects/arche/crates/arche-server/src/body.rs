@@ -34,7 +34,7 @@ pub(crate) fn text(body: &[u8]) -> Result<&str> {
 /// What one request body carries, which decides how much it may declare.
 ///
 /// A body is read into memory before it is routed, and its length is the client's
-/// statement: without a cap one request could ask the server - and Foundry, which
+/// statement: without a cap one request could ask the server - and Fornax, which
 /// embeds it - to hold as much as it likes. The cap is per kind, because the kinds
 /// differ by orders of magnitude and one number for all of them lets the smallest
 /// thing a client sends claim what the largest is allowed: a push carries a
@@ -42,8 +42,8 @@ pub(crate) fn text(body: &[u8]) -> Result<&str> {
 /// ref update carries a few hundred bytes per branch.
 ///
 /// These bound one request. What the process holds at once is bounded as well, and not
-/// by their product with [`MAX_CONNECTIONS`] - that would be `128 × 128 MiB ≈ 16 GiB`
-/// for bundles alone: see [`MAX_IN_FLIGHT_BODIES`].
+/// by their product with [`crate::options::MAX_CONNECTIONS`] - that would be
+/// `128 × 128 MiB ≈ 16 GiB` for bundles alone: see [`MAX_IN_FLIGHT_BODIES`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Body {
     /// One push: a whole bundle of records, or the ref lines of a push whose records
@@ -149,11 +149,11 @@ pub(crate) const MAX_COMMENTS_BODY: usize = 64 * 1024 * 1024;
 
 /// How much request body this process holds at once.
 ///
-/// [`MAX_CONNECTIONS`] bounds how many peers are served at the same time, and the
+/// [`crate::options::MAX_CONNECTIONS`] bounds how many peers are served at the same time, and the
 /// [`Body`] limits bound what one request may declare - but their product is what the
 /// process would hold if both bounds were reached: 128 connections each sending a
 /// maximum bundle is about 16 GiB, and allocation failure in Rust aborts the process,
-/// which for Foundry is the process running everything else. This is the bound that is
+/// which for Fornax is the process running everything else. This is the bound that is
 /// actually kept: the body of a request is counted here as it arrives, and the count
 /// goes back down when the request is answered. A peer that finds the process full is
 /// answered `503` and can try again; nothing is truncated and nothing is queued.
@@ -182,12 +182,12 @@ pub(crate) const MAX_ANSWER_BODY: usize = MAX_BUNDLE_BODY;
 ///
 /// The bytes of an answer are held from the moment they are read to the moment the peer has
 /// read them, and a peer decides how long that is ([`crate::http::Deadline`] bounds it).
-/// [`MAX_ANSWER_BODY`] bounds one answer, and [`MAX_CONNECTIONS`] bounds how many answers are
-/// being written at once - their product is what the process would hold if only the first
-/// bound existed, which is the same 16 GiB that [`MAX_IN_FLIGHT_BODIES`] exists for, on the
-/// side a request does not have to send anything to reach. So an answer is counted here as
-/// it is read or built, and the count goes back down when it has been written; a request that
-/// finds the process full of answers is answered `503` and can be sent again.
+/// [`MAX_ANSWER_BODY`] bounds one answer, and [`crate::options::MAX_CONNECTIONS`] bounds how
+/// many answers are being written at once - their product is what the process would hold if
+/// only the first bound existed, which is the same 16 GiB that [`MAX_IN_FLIGHT_BODIES`] exists
+/// for, on the side a request does not have to send anything to reach. So an answer is counted
+/// here as it is read or built, and the count goes back down when it has been written; a
+/// request that finds the process full of answers is answered `503` and can be sent again.
 pub(crate) const MAX_IN_FLIGHT_ANSWERS: usize = 2 * MAX_ANSWER_BODY;
 
 /// Bytes the process holds against one bound.
@@ -243,6 +243,20 @@ impl HeldBytesCount {
         }
         self.bytes += bytes;
         true
+    }
+
+    /// Give back `bytes` of what was counted - an upper bound that turned out to be larger
+    /// than what the answer holds.
+    ///
+    /// A count that is taken before the bytes exist (a comment store merged from the two
+    /// tables it may hold) is an estimate, and the room the process sees has to be the bytes
+    /// that travel and not the estimate they were counted at. Giving back more than is held
+    /// gives back what is held: a count never becomes negative, and no caller can hand the
+    /// budget room it never took.
+    pub(crate) fn give_back(&mut self, bytes: usize) {
+        let given = bytes.min(self.bytes);
+        self.held.charged.fetch_sub(given, Ordering::AcqRel);
+        self.bytes -= given;
     }
 }
 
@@ -314,6 +328,35 @@ mod tests {
             "the count was not returned"
         );
         assert!(!second.count(1), "the budget handed out more than it holds");
+    }
+
+    /// An upper bound that was counted before the bytes existed is narrowed to what the
+    /// answer actually holds: the room the process sees is what it holds, and giving back
+    /// more than was counted gives back only what was taken.
+    #[test]
+    fn a_count_can_be_narrowed_to_the_bytes_that_travel() {
+        let budget = Arc::new(HeldBytes::new(MAX_IN_FLIGHT_BODIES));
+        {
+            let mut held = budget.watch();
+            assert!(held.count(1024));
+            held.give_back(1024 - 100);
+            // Only 100 bytes are held: the rest of the budget is the room everything else
+            // has, in this request and every other.
+            let mut rest = budget.watch();
+            assert!(rest.count(MAX_IN_FLIGHT_BODIES - 100));
+        }
+        // Nothing of either count is left when the counts are dropped.
+        {
+            let mut whole_again = budget.watch();
+            assert!(whole_again.count(MAX_IN_FLIGHT_BODIES));
+        }
+
+        // Giving back more than is held gives back what is held.
+        let mut held = budget.watch();
+        assert!(held.count(64));
+        held.give_back(usize::MAX);
+        let mut rest = budget.watch();
+        assert!(rest.count(MAX_IN_FLIGHT_BODIES));
     }
 
     /// A write of a pack and a bundle carry the same thing - one record set - so they declare

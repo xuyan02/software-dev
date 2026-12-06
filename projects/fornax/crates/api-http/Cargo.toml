@@ -1,0 +1,35 @@
+[package]
+name = "fornax-api-http"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+fornax-domain.workspace = true
+fornax-app.workspace = true
+fornax-shared.workspace = true
+fornax-api-mcp.workspace = true
+fornax-web.workspace = true
+arche-core.workspace = true
+async-trait.workspace = true
+axum.workspace = true
+tower-http.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+uuid.workspace = true
+rand_core.workspace = true
+time.workspace = true
+tracing.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+fornax-adapter-memory.workspace = true
+fornax-adapter-policy.workspace = true
+async-trait.workspace = true
+serde_urlencoded = "0.7"
+tower = { workspace = true, features = ["util"] }
+http-body-util.workspace = true
+tokio.workspace = true

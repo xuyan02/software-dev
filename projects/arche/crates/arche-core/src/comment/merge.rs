@@ -7,7 +7,9 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use super::Comment;
+use anyhow::Result;
+
+use super::{Comment, id_after};
 
 /// Merge one incoming snapshot into a local table.
 ///
@@ -15,17 +17,16 @@ use super::Comment;
 /// becomes one record, a comment only the incoming snapshot has is added, and a
 /// collision on an id is settled by the side that assigns ids. The table is consumed
 /// rather than copied, because a merge that changes nothing does not need the old one
-/// afterwards - [`CommentStore::merge`] compares the encoded result with the bytes it
-/// read.
+/// afterwards - [`crate::comment::CommentStore::merge`] compares the encoded result with the
+/// bytes it read.
 pub(super) fn merge_comments(
     local: Vec<Comment>,
     incoming: &[Comment],
     remote_authoritative: bool,
-) -> (Vec<Comment>, bool) {
+) -> Result<(Vec<Comment>, bool)> {
     let mut store = MergeStore::new(local);
     let mut changed = false;
-    for remote in incoming.iter().cloned() {
-        let mut remote = remote;
+    for mut remote in incoming.iter().cloned() {
         if let Some(position) = store.find_same(&remote) {
             // Same comment on both sides: one record has to come out of the
             // merge, carrying the state written last.
@@ -43,23 +44,23 @@ pub(super) fn merge_comments(
         }
         if let Some(position) = store.find_id(remote.id) {
             if remote_authoritative {
-                let id = store.next_id();
+                let id = store.next_id()?;
                 store.renumber(position, id);
             } else {
-                remote.id = store.next_id();
+                remote.id = store.next_id()?;
             }
         }
         store.push(remote);
         changed = true;
     }
-    (store.into_comments(), changed)
+    Ok((store.into_comments(), changed))
 }
 
 /// Reconcile the two copies of one comment.
 ///
 /// A comment is one record on both sides ([`CommentIdentity`]), and every command
-/// that changes it - [`CommentStore::add`], `resolve`, `clear`, `restore` - writes a
-/// newer `updated_at` and records who wrote it ([`Comment::updated_by`]). Which
+/// that changes it - [`crate::comment::CommentStore::add`], `resolve`, `clear`, `restore` -
+/// writes a newer `updated_at` and records who wrote it ([`Comment::updated_by`]). Which
 /// state was written last is therefore what the merge has to answer; it cannot be
 /// answered by letting one whole copy win:
 ///
@@ -77,8 +78,8 @@ pub(super) fn merge_comments(
 ///
 /// `resolved` is one-way: no command un-resolves a comment, so a resolution either
 /// side wrote is kept even when the other copy is newer as a whole. `deleted` is
-/// not one-way - [`CommentStore::restore`] writes the live state - so it follows the
-/// copy written last, and a tombstone is overridden by a newer write instead of
+/// not one-way - [`crate::comment::CommentStore::restore`] writes the live state - so it
+/// follows the copy written last, and a tombstone is overridden by a newer write instead of
 /// surviving every merge for ever. The one exception is a tie: two workspaces can
 /// clear and restore in the same second, and the tombstone is the state whose loss is
 /// invisible (a cleared comment would simply be listed again), so an equal stamp
@@ -230,9 +231,15 @@ impl MergeStore {
             .find(|position| self.comments[*position].is_some())
     }
 
-    /// Next free ID: the maximum live ID plus one, like [`next_id`].
-    fn next_id(&self) -> u64 {
-        self.live_ids.keys().next_back().copied().unwrap_or(0) + 1
+    /// Next free ID: the maximum live ID plus one, like [`super::next_id`].
+    ///
+    /// The IDs in a merge are the ones the two tables carry, and a remote table's IDs
+    /// come from the other end ([`super::next_id`]). A collision on the last id there is
+    /// ([`u64::MAX`]) therefore cannot be renumbered by adding one - that panics in a
+    /// debug build and wraps to zero in a release one - so the answer is
+    /// [`super::id_after`]'s, the same one [`super::next_id`] gives the store.
+    fn next_id(&self) -> Result<u64> {
+        id_after(self.live_ids.keys().next_back().copied())
     }
 
     /// Give the comment at `position` the ID `id`.
@@ -497,7 +504,7 @@ mod tests {
         store
             .clear("main", Some("technical/app"), "reviewer")
             .unwrap();
-        let restored = store.restore(added.id, "developer").unwrap();
+        let restored = store.restore("main", added.id, "developer").unwrap();
         assert!(!restored.deleted);
         assert!(restored.updated_at > added.updated_at);
         assert_eq!(restored.updated_by, "developer");
@@ -534,9 +541,9 @@ mod tests {
             }
             if let Some(index) = comments.iter().position(|comment| comment.id == remote.id) {
                 if remote_authoritative {
-                    comments[index].id = next_id(&comments);
+                    comments[index].id = next_id(&comments).unwrap();
                 } else {
-                    remote.id = next_id(&comments);
+                    remote.id = next_id(&comments).unwrap();
                 }
             }
             comments.push(remote);
@@ -673,5 +680,43 @@ mod tests {
                 .iter()
                 .any(|comment| comment.body == "remote-other" && comment.id != 1)
         );
+    }
+
+    /// The ids of an incoming table come from the other end, so a collision on the
+    /// last id there is cannot be renumbered by adding one: that panics in a debug
+    /// build and wraps to zero in a release one, and zero can be an id the table
+    /// already uses. Both directions - the server renumbering the incoming copy and
+    /// the client renumbering around the server's - report the exhausted space, and
+    /// a failed merge publishes nothing.
+    #[test]
+    fn a_collision_on_the_last_id_is_an_error_rather_than_a_panic_or_a_wrapped_id() {
+        let temp = TempDir::new().unwrap();
+        let store = store(&temp);
+        let local = comment(u64::MAX, "local", false);
+        store.save(std::slice::from_ref(&local)).unwrap();
+
+        let remote_other = comment(u64::MAX, "remote-other", false);
+        for remote_authoritative in [true, false] {
+            let error = store
+                .merge(
+                    &encode_comments(std::slice::from_ref(&remote_other)),
+                    remote_authoritative,
+                )
+                .unwrap_err();
+            let error = format!("{error:#}");
+            assert!(
+                error.contains(&u64::MAX.to_string()),
+                "authoritative {remote_authoritative}: the collision did not report the \
+                 exhausted id space: {error}"
+            );
+        }
+
+        let comments = store.load().unwrap();
+        assert_eq!(
+            comments.len(),
+            1,
+            "a failed merge published a table: {comments:?}"
+        );
+        assert_eq!(comments[0].id, u64::MAX);
     }
 }

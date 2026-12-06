@@ -30,25 +30,47 @@ impl PackIndex {
     /// is decides how much of the process one request holds at a time: the whole payload is
     /// never a `Vec` of its own here, and a caller that stops asking for pieces
     /// ([`find_into`]) stops the read instead of walking bytes it will not carry.
+    /// The lock covers one piece of the record at a time: the caller's `into` runs outside
+    /// it. That is what keeps a slow consumer - `arche serve` writing a response, say - from
+    /// holding this pack's file against every other reader while it answers, and what keeps a
+    /// panic in the caller from poisoning a lock this pack is then read through for the rest
+    /// of the process: [`PackIndex::locked`] recovers a poisoned lock the way
+    /// `crate::listing` recovers its own, because a panic elsewhere is not a reason to make a
+    /// pack unreadable.
     pub(super) fn read_payload_into(
         &self,
         entry: IndexEntry,
         into: &mut dyn FnMut(&[u8]) -> Result<bool>,
     ) -> Result<()> {
-        let mut file = self.file.lock().expect("pack index lock poisoned");
-        let (start, end) = record_region(&mut file, entry)?;
-        file.seek(SeekFrom::Start(start))?;
-        let mut left = end - start;
+        let (start, end) = {
+            let mut file = self.locked();
+            record_region(&mut file, entry)?
+        };
         let mut piece = vec![0u8; PAYLOAD_PIECE];
-        while left > 0 {
-            let take = usize::try_from(left.min(PAYLOAD_PIECE as u64)).expect("piece fits");
-            file.read_exact(&mut piece[..take])?;
-            left -= take as u64;
+        let mut position = start;
+        while position < end {
+            let take =
+                usize::try_from((end - position).min(PAYLOAD_PIECE as u64)).expect("piece fits");
+            {
+                let mut file = self.locked();
+                file.seek(SeekFrom::Start(position))?;
+                file.read_exact(&mut piece[..take])?;
+            }
+            position += take as u64;
             if !into(&piece[..take])? {
                 return Ok(());
             }
         }
         Ok(())
+    }
+
+    /// The pack's file, taking a poisoned lock back: a caller that panicked inside
+    /// [`PackIndex::read_payload_into`] poisoned the lock without leaving the file in a state
+    /// a reader cannot use, so the next reader reads on.
+    fn locked(&self) -> std::sync::MutexGuard<'_, File> {
+        self.file
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     /// The records of the pack stored as the record `entry` names, with the offsets they
@@ -59,7 +81,7 @@ impl PackIndex {
     /// asks for by name. So they are listed here as records of this file, at the offset
     /// each one has in it - reading them, if a caller wants their bytes, is a seek away.
     pub(super) fn nested_entries(&self, entry: IndexEntry) -> Result<Vec<IndexEntry>> {
-        let mut file = self.file.lock().expect("pack index lock poisoned");
+        let mut file = self.locked();
         let (start, end) = record_region(&mut file, entry)?;
         region_entries(&mut file, start, end)
     }
@@ -339,7 +361,55 @@ pub(super) fn load_stable_index(path: &Path) -> Result<Option<(PackStamp, PackIn
         }
         return Ok(Some((after, index)));
     }
-    bail!("pack kept changing while being read: {}", path.display())
+    Err(anyhow::Error::new(KeptChanging {
+        path: path.to_path_buf(),
+    }))
+}
+
+/// The one failure of reading a pack's index that says nothing about the file's contents: it
+/// kept changing while it was read, and no version of it was ever read whole.
+///
+/// The distinction matters to [`super::occupant`] and to a caller walking a listing of packs:
+/// a file that changed under the read is one a concurrent repack or `name_pack` is replacing,
+/// and its records are in whichever pack replaced it - not a file nothing can be served from,
+/// and not a reason to fail a transfer. [`the_read_failed`] tells the other failures apart.
+#[derive(Debug)]
+pub(super) struct KeptChanging {
+    path: PathBuf,
+}
+
+impl std::fmt::Display for KeptChanging {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "pack kept changing while being read: {}",
+            self.path.display()
+        )
+    }
+}
+
+impl std::error::Error for KeptChanging {}
+
+/// Whether a failed read of a pack's index failed to read the file at all.
+///
+/// An index that was read and does not describe a pack of this build - a magic, a version or
+/// a bounds check that failed, or a record section that ends in the middle of a header - is a
+/// file nothing can be served from ([`super::Occupant::Unreadable`]). What this answers for is
+/// the other class: the file could not be opened or read (a permission, the process out of
+/// file handles), or it kept changing under the read ([`KeptChanging`]). Nothing is known
+/// about the records under such a file, so a publication must not take its name.
+pub(super) fn the_read_failed(error: &anyhow::Error) -> bool {
+    if error.downcast_ref::<KeptChanging>().is_some() {
+        return true;
+    }
+    match error.root_cause().downcast_ref::<std::io::Error>() {
+        // A truncated file is a shape this build can judge: what is there is not a whole pack.
+        Some(io) => !matches!(
+            io.kind(),
+            std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::InvalidData
+        ),
+        None => false,
+    }
 }
 
 /// The index of the pack at `path`, or `None` when that path names no file.
@@ -571,7 +641,8 @@ pub(super) fn pack_set(dir: &Path) -> Result<Arc<Vec<Arc<PackIndex>>>> {
     // while an operation runs for the same reason.
     //
     // The question is asked the way a listing asks it, through
-    // [`crate::records::Version::settled`] and not through the count [`Version::moving`]
+    // [`crate::records::Version::settled`] and not through the count
+    // [`crate::records::Version::moving`]
     // reads: a writer killed between counting itself and giving the count back leaves a
     // count that no operation holds, and one this repository's next write would only clear
     // if the repository wrote again. Read as "an operation is running" it would keep the

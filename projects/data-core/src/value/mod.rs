@@ -27,6 +27,12 @@ impl Object {
         }
     }
 
+    /// Set `key` to `value`.
+    ///
+    /// A key that already exists keeps its position in the insertion order: its value is
+    /// replaced in place (`IndexMap::insert`), it is not moved to the end. That is what makes
+    /// `iter` and `to_json` see the order the keys were first inserted in, however often a
+    /// value is overwritten.
     pub fn set(&mut self, key: &str, value: Value) {
         self.entries.insert(key.into(), value);
     }
@@ -35,8 +41,14 @@ impl Object {
         self.entries.get(key)
     }
 
-    pub fn iter(&self) -> impl Iterator<Item = (&Box<str>, &Value)> {
-        self.entries.iter()
+    /// Iterate over the entries in insertion order.
+    ///
+    /// The key is `&str`: how an object stores its keys (`Box<str>` here) is not part of the
+    /// public contract, so `iter` answers the same type `set` and `get` take.
+    pub fn iter(&self) -> impl Iterator<Item = (&str, &Value)> {
+        self.entries
+            .iter()
+            .map(|(key, value)| (key.as_ref(), value))
     }
 
     pub fn len(&self) -> usize {
@@ -75,8 +87,9 @@ const SMI_MAX: i64 = 1 << 53;
 /// Both methods recurse through arrays and objects, and the recursion depth is the
 /// nesting depth of the value, which comes from the input and not from this crate.
 /// `serde_json` parses at most 128 levels deep, so a deeper value can only be built
-/// by hand (`Value::array`, `Value::object`, `Path`), and the persistence boundary is
-/// where that must be refused rather than converting a stack overflow into an abort.
+/// by hand (`Value::array`, `Value::object`), and the persistence boundary is where that
+/// must be refused rather than converting a stack overflow into an abort. [`Path`] cannot
+/// build one: it only addresses a value that already exists.
 pub const MAX_DEPTH: usize = 128;
 
 const I64_MIN_F64: f64 = -9_223_372_036_854_775_808.0;

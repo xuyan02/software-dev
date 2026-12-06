@@ -1,0 +1,37 @@
+# code_develop:reviewer
+
+import "../agent.lib"
+
+def llm fornax.agent.code.reviewer {
+  input lang.string
+  output fornax.agent.result
+  llm fornax.agent.result
+  system "../prompts/context.md"
+  system "../prompts/code_task_reviewer.md"
+  user lang.string """
+  {{input}}
+  """
+  transform {
+    message: llm.message
+  }
+}
+
+def fn fornax.agent.code.gate.review {
+  input fornax.agent.result
+  output fornax.agent.result
+  script fornax.agent.result """
+  local mr = tool("git_merge_request", { action = "get_for_task", task_id = ctx.state.task_id })
+  local branch = (mr or {}).source_branch
+  local comments = tool("code", { action = "comments", revision = branch, state = "open", scope = "mine" })
+  local operation = (#comments > 0) and "rejected" or "approved"
+  tool("task", { action = "operation", task_id = ctx.state.task_id, operation = "review:" .. operation })
+  return input
+  """
+}
+
+node fornax.agent.code.reviewer agent
+node fornax.agent.code.gate.review gate
+entry agent
+exit fornax.agent.result
+edge agent -> gate
+edge gate -> exit

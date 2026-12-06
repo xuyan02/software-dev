@@ -65,11 +65,6 @@ fn an_empty_body_is_read_as_one() {
     assert_eq!(request(address, "PUT", "/project/refs", b""), 200);
 }
 
-/// An upper bound on the sessions one server stages at once: the step of the test below that
-/// opens sessions until one is refused only needs a number no server passes, so the table's
-/// own `MAX_PUSH_SESSIONS` stays the number that is enforced.
-const MAX_SESSIONS_THE_TABLE_MAY_HOLD: usize = 4096;
-
 /// The session table is the server's capacity, not the request's mistake: an upload that
 /// arrives while `MAX_PUSH_SESSIONS` are already staged is answered `503 Service
 /// Unavailable` - "busy, try again" - rather than `400`, which says "your request is wrong"
@@ -86,10 +81,14 @@ fn a_full_session_table_is_answered_as_busy() {
     let root = TempDir::new().unwrap();
     Repository::init(root.path().join("project")).unwrap();
     let address = serve(&root);
+    // An upper bound on the sessions this test opens: the step below only needs a number no
+    // server passes, so the table's own `MAX_PUSH_SESSIONS` stays the number that is
+    // enforced.
+    const MOST_SESSIONS_THE_TEST_OPENS: usize = 4096;
     // Open sessions until the table refuses one: what is being read is the answer to that
     // refusal, not the number the table happens to hold.
     let mut refusal = None;
-    for _ in 0..(MAX_SESSIONS_THE_TABLE_MAY_HOLD + 1) {
+    for _ in 0..(MOST_SESSIONS_THE_TEST_OPENS + 1) {
         let (status, body) = request_with_body(address, "POST", "/project/push-session", b"");
         if status != 200 {
             refusal = Some((status, String::from_utf8_lossy(&body).into_owned()));
@@ -653,7 +652,7 @@ fn a_branch_listing_for_a_missing_branch_answers_not_found() {
     );
 
     // The same answer for the page a paging client asks for: a branch that
-    // disappears before its record listing is asked for - Foundry deletes one after
+    // disappears before its record listing is asked for - Fornax deletes one after
     // every merge - is "nothing of it to carry", not a failed request.
     let (status, body) = request_with_body(
         address,
@@ -740,5 +739,50 @@ fn a_request_for_a_repository_that_is_not_there_is_not_found() {
         500,
         "a repository that cannot be read was answered {status}: {}",
         String::from_utf8_lossy(&body)
+    );
+}
+
+/// A `?push=` value that is not valid percent-encoding is the request's own mistake, and it
+/// is answered as one on every route that reads the parameter. It used to be read as "no
+/// `push` parameter at all", so a `PUT refs` with a misspelt value was a push with no
+/// session - the refs moved while every record the client had uploaded stayed unpublished -
+/// and the same value on a record write was answered "you need a session", which sent the
+/// client to add the parameter it already carried. A name this server never opened is a
+/// different request and keeps its own answer.
+#[test]
+fn a_push_session_name_that_is_not_valid_encoding_is_the_requests_mistake() {
+    let root = TempDir::new().unwrap();
+    Repository::init(root.path().join("project")).unwrap();
+    let address = serve(&root);
+
+    for (method, path) in [
+        ("PUT", "/project/refs?push=%ZZ"),
+        ("PUT", "/project/files/objects/aa/bb/cc?push=%ZZ"),
+    ] {
+        let (status, body) = request_with_body(address, method, path, b"refs/heads/topic 0\n");
+        let body = String::from_utf8_lossy(&body);
+        assert_eq!(
+            status, 400,
+            "{method} {path} was not refused as a malformed request: {body}"
+        );
+        assert!(
+            body.contains("query parameter push is not correctly encoded"),
+            "{method} {path} does not say what is wrong with the parameter: {body}"
+        );
+    }
+
+    // The name that is correctly encoded and unknown is still the "no such session" answer,
+    // not the encoding one.
+    let (status, body) = request_with_body(
+        address,
+        "PUT",
+        "/project/refs?push=never-opened",
+        b"refs/heads/topic 0\n",
+    );
+    let body = String::from_utf8_lossy(&body);
+    assert_eq!(status, 400, "an unknown session was not refused: {body}");
+    assert!(
+        body.contains("no push session"),
+        "an unknown session was answered as something else: {body}"
     );
 }

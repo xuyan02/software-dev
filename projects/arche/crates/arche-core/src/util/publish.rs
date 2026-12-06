@@ -109,10 +109,10 @@ fn sweep_lock_path(tmp_dir: &Path) -> PathBuf {
 /// stem.
 ///
 /// This is the one place a temporary file under `tmp/` is created: [`write_temporary`] fills
-/// what it returns and [`Lease::take`] renames it onto the name of a lease, so both are named
-/// the way [`sweep_temporary`] looks for. A creator killed before it publishes - a writer
-/// inside `fill`, a taker between this file and its name - therefore leaves a file the sweep
-/// collects, instead of one that stays for the life of the repository.
+/// what it returns and [`crate::util::Lease::take`] renames it onto the name of a lease, so
+/// both are named the way [`sweep_temporary`] looks for. A creator killed before it publishes
+/// (a writer inside `fill`, a taker between this file and its name) therefore leaves a file
+/// the sweep collects, instead of one that stays for the life of the repository.
 pub(super) fn lock_temporary(tmp_dir: &Path) -> Result<(PathBuf, fs::File)> {
     fs::create_dir_all(tmp_dir).with_context(|| format!("create {}", tmp_dir.display()))?;
     let path = unique_tmp_path(tmp_dir, TEMPORARY_PREFIX);

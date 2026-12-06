@@ -8,12 +8,12 @@
 # It must be an absolute path, without quotes, backslashes, carriage returns or
 # newlines, and the real directory it names is checked the same way after
 # `pwd -P`: it is recorded in /etc/arche/repos-root, which
-# foundry-arche-authorized-keys reads in another process and another working
+# fornax-arche-authorized-keys reads in another process and another working
 # directory to build the forced command, so the root install.sh names is the root
 # agent logins get.
 #
 # The script does not modify sshd_config. Install exactly one of the two
-# documented configurations: deploy/sshd_config.example (serves
+# documented configurations: sshd_config.example, next to this script (serves
 # /etc/arche/keys) or the drop-in install-sshd.sh writes (serves a
 # control-plane authorized_keys handed over as the fourth argument). sshd keeps
 # the first AuthorizedKeysCommand it obtains for a Match block, so the second
@@ -25,13 +25,20 @@ set -eu
 # command", "which AuthorizedKeysCommand sshd uses") are the same ones
 # install-sshd.sh refuses to install over, so they live in one file and are
 # answered the same way for both scripts.
-deploy_dir=$(dirname "$0")
+# Resolved to the absolute directory once here: everything this script takes
+# from its own directory (the shared report, the two wrappers, the example it
+# tells the operator to copy) is named through this one value, so moving the
+# script or changing how it is found is a change in one place.
+deploy_dir=$(cd "$(dirname "$0")" && pwd -P)
 . "$deploy_dir/sshd-report.sh"
 
 arche_bin=${1:-}
 repos_root=${2:-/srv/arche}
-service_user=foundry-arche
-config_dir=/etc/arche
+service_user=fornax-arche
+# Where Arche's own runtime configuration lives (`keys`, `repos-root`). Named for what it
+# is: `install-sshd.sh` uses `sshd_config_dir` for `/etc/ssh/sshd_config.d`, and the shared
+# report function takes that same meaning as `arche_config_dir`.
+arche_config_dir=/etc/arche
 
 if [ -z "$arche_bin" ] || [ ! -x "$arche_bin" ]; then
     echo "usage: $0 /path/to/arche [repos-root]" >&2
@@ -84,7 +91,7 @@ resolved_root=$(cd "$repos_root" && pwd -P)
 describe_root_problem "$resolved_root"
 if [ -n "$root_problem" ]; then
     printf 'the directory %s names resolves to a path that %s\n' "$repos_root" "$root_problem" >&2
-    printf 'that resolved path is what %s would record and the forced command uses; install.sh stops before recording it\n' "$config_dir/repos-root" >&2
+    printf 'that resolved path is what %s would record and the forced command uses; install.sh stops before recording it\n' "$arche_config_dir/repos-root" >&2
     exit 64
 fi
 repos_root=$resolved_root
@@ -96,12 +103,12 @@ fi
 usermod --shell /bin/sh "$service_user"
 
 install -d -m 0755 /usr/local/bin
-install -m 0755 "$(dirname "$0")/foundry-arche-stdio" /usr/local/bin/foundry-arche-stdio
-install -m 0755 "$(dirname "$0")/foundry-arche-authorized-keys" /usr/local/bin/foundry-arche-authorized-keys
+install -m 0755 "$deploy_dir/fornax-arche-stdio" /usr/local/bin/fornax-arche-stdio
+install -m 0755 "$deploy_dir/fornax-arche-authorized-keys" /usr/local/bin/fornax-arche-authorized-keys
 install -m 0755 "$arche_bin" /usr/local/bin/arche
 
-install -d -m 0755 "$config_dir"
-# The mapping file is opened with a redirection by foundry-arche-authorized-keys,
+install -d -m 0755 "$arche_config_dir"
+# The mapping file is opened with a redirection by fornax-arche-authorized-keys,
 # so it has to be a regular file - and "create it if it is not one" is the wrong
 # answer for everything that is not one: `install -m 0644 /dev/null <dir>` takes
 # its last argument as the directory to copy into, writes <dir>/null and exits 0,
@@ -109,10 +116,10 @@ install -d -m 0755 "$config_dir"
 # the reader warns "key mapping ... is a directory" and serves no key at all. A
 # fifo, device or socket is not a mapping file either. Only a path with nothing
 # at it gets the empty mapping file created.
-keys_file=$config_dir/keys
+keys_file=$arche_config_dir/keys
 if [ -d "$keys_file" ]; then
     echo "$keys_file is a directory, not the key mapping file itself" >&2
-    echo "foundry-arche-authorized-keys reads that path as one file ('type blob repository [mode]'" >&2
+    echo "fornax-arche-authorized-keys reads that path as one file ('type blob repository [mode]'" >&2
     echo "lines) and warns that it is a directory instead, so every key there would be ignored at" >&2
     echo "login; put the keys in that single file (or point ARCHE_KEY_MAP elsewhere), remove the" >&2
     echo "directory and re-run this script" >&2
@@ -121,7 +128,7 @@ fi
 if [ ! -f "$keys_file" ]; then
     if [ -e "$keys_file" ] || [ -L "$keys_file" ]; then
         echo "$keys_file is not a regular file, so no key mapping can be read from it" >&2
-        echo "foundry-arche-authorized-keys reads that path with a redirection: a fifo would block it" >&2
+        echo "fornax-arche-authorized-keys reads that path with a redirection: a fifo would block it" >&2
         echo "until a writer appears, and a device or socket carries no key list; replace it with a" >&2
         echo "regular file and re-run this script" >&2
         exit 74
@@ -131,8 +138,8 @@ fi
 
 # sshd starts AuthorizedKeysCommand with its own environment, so the root the
 # forced command will use cannot be passed per login: record the root created
-# here and let foundry-arche-authorized-keys read it back.
-record_file=$config_dir/repos-root
+# here and let fornax-arche-authorized-keys read it back.
+record_file=$arche_config_dir/repos-root
 # The record is read back here (to report a root that moved) and published by
 # rename below, so it has to be a file: a directory at that path - a
 # configuration-management template that "ensures" every path the docs mention is
@@ -143,7 +150,7 @@ record_file=$config_dir/repos-root
 # unreadable on the login path. It is judged here, before either.
 if [ -d "$record_file" ]; then
     echo "$record_file is a directory, not the file that records the repository root" >&2
-    echo "foundry-arche-authorized-keys reads that file with a redirection, which fails on a directory," >&2
+    echo "fornax-arche-authorized-keys reads that file with a redirection, which fails on a directory," >&2
     echo "so every SSH login would be refused; remove it (check it holds nothing to keep) and re-run" >&2
     echo "this script, or point install.sh at the root you meant" >&2
     exit 74
@@ -158,7 +165,7 @@ fi
 if [ -e "$record_file" ] || [ -L "$record_file" ]; then
     if [ ! -f "$record_file" ]; then
         echo "$record_file is not a regular file, so it cannot record the repository root" >&2
-        echo "that record is read here and by foundry-arche-authorized-keys as one line of a regular" >&2
+        echo "that record is read here and by fornax-arche-authorized-keys as one line of a regular" >&2
         echo "file: a fifo blocks until a writer appears, and a device or socket has no line to read;" >&2
         echo "replace it with a regular file and re-run this script" >&2
         exit 74
@@ -187,7 +194,7 @@ fi
 # record as a broken record instead of silently using the built-in /srv/arche, so
 # a write that fails halfway (ENOSPC, a signal) must not be able to truncate the
 # value the last install recorded.
-record_tmp=$config_dir/.repos-root.$$
+record_tmp=$arche_config_dir/.repos-root.$$
 if ! printf '%s\n' "$repos_root" > "$record_tmp"; then
     rm -f "$record_tmp"
     echo "cannot write $record_file" >&2
@@ -233,7 +240,7 @@ fi
 
 # Which key source this host has is decided by sshd's configuration, not by this
 # script: the fourth-argument form serves a ready-made authorized_keys file and
-# never reads $config_dir/keys, the mapping form reads only that file. sshd keeps
+# never reads $arche_config_dir/keys, the mapping form reads only that file. sshd keeps
 # the first AuthorizedKeysCommand it obtains for a Match block, so two drop-ins
 # that name the command mean one of the two key sources is dead while looking
 # configured - which is why this reports what is installed instead of telling
@@ -248,7 +255,8 @@ named_count=$(printf '%s\n' "$named_configs" | grep -c . || true)
 # reads - and cannot stay silent when sshd has no AuthorizedKeysCommand at all.
 effective_command=
 effective_checked=no
-if effective_command=$(sshd_effective_command "$service_user"); then
+if effective_dump=$(sshd_effective_dump "$service_user" 2>/dev/null); then
+    effective_command=$(printf '%s\n' "$effective_dump" | sshd_effective_command)
     effective_checked=yes
 fi
 
@@ -256,34 +264,34 @@ cat <<EOF
 Installed Arche SSH service.
 
 1. Exactly one sshd configuration decides where keys come from - install one of:
-   - Foundry (the control plane writes the keys):
-       sudo ./install-sshd.sh /home/<operator>/.foundry/arche-sshd/authorized_keys "\$USER"
-     That drop-in hands sshd that file as the fourth argument; $config_dir/keys
+   - Fornax (the control plane writes the keys):
+       sudo $deploy_dir/install-sshd.sh /home/<operator>/.fornax/arche-sshd/authorized_keys "\$USER"
+     That drop-in hands sshd that file as the fourth argument; $arche_config_dir/keys
      is NOT read on such a host.
    - standalone (this host keeps its own key list): add lines such as
        ssh-ed25519 AAAA... project
        ssh-ed25519 AAAA... project admin
-     to $config_dir/keys (append "admin" after the repository name to make that
+     to $arche_config_dir/keys (append "admin" after the repository name to make that
      key an admin, which may move a protected branch), then install
-     deploy/sshd_config.example (no fourth argument) as
+     $deploy_dir/sshd_config.example (no fourth argument) as
      /etc/ssh/sshd_config.d/arche.conf and reload sshd; do not run install-sshd.sh.
      That directory does not exist on every host, so the copy creates it with -D:
-       sudo install -D -m 0644 deploy/sshd_config.example /etc/ssh/sshd_config.d/arche.conf
+       sudo install -D -m 0644 $deploy_dir/sshd_config.example /etc/ssh/sshd_config.d/arche.conf
      (plain 'install -m 0644' stops with "cannot create regular file ...: No such
      file or directory" and installs nothing.)
    sshd keeps the first AuthorizedKeysCommand it obtains for
-   "Match User foundry-arche", and 20-foundry-arche.conf sorts before
+   "Match User fornax-arche", and 20-fornax-arche.conf sorts before
    arche.conf, so installing both leaves one key source silently unread.
    Every one of these files is only read when /etc/ssh/sshd_config has an
    Include line for /etc/ssh/sshd_config.d/ (install-sshd.sh checks that with
    sshd -T and refuses instead of reporting a working install).
 
 2. Repositories live under $repos_root, which is recorded in
-   $config_dir/repos-root: foundry-arche-authorized-keys reads it there because
+   $arche_config_dir/repos-root: fornax-arche-authorized-keys reads it there because
    sshd does not pass the root to an AuthorizedKeysCommand. A repository must be
    initialised (arche init $repos_root/project) before a key can use it:
-   foundry-arche-stdio reports a directory that is not a repository on the
-   client and in the auth log (journalctl -t foundry-arche-stdio); a session
+   fornax-arche-stdio reports a directory that is not a repository on the
+   client and in the auth log (journalctl -t fornax-arche-stdio); a session
    whose arche serve exits non-zero leaves its status there too.
 EOF
 
@@ -299,34 +307,34 @@ if [ ! -d /etc/ssh/sshd_config.d ]; then
     echo '/etc/ssh/sshd_config.d does not exist on this host yet, so both installs above have to'
     echo 'create it: install-sshd.sh does that itself (install -d -m 0755), and the standalone'
     echo 'copy does it with -D:'
-    echo '  sudo install -D -m 0644 deploy/sshd_config.example /etc/ssh/sshd_config.d/arche.conf'
+    echo "  sudo install -D -m 0644 $deploy_dir/sshd_config.example /etc/ssh/sshd_config.d/arche.conf"
 fi
 
 if [ -n "$named_configs" ]; then
     echo
-    echo 'sshd configuration naming foundry-arche-authorized-keys:'
+    echo 'sshd configuration naming fornax-arche-authorized-keys:'
     printf '%s\n' "$named_configs" | while IFS= read -r candidate; do
-        echo "  $candidate: $(sshd_serves "$candidate" "$config_dir")"
+        echo "  $candidate: $(sshd_serves "$candidate" "$arche_config_dir")"
     done
     if [ "$named_count" -gt 1 ]; then
         echo 'warning: they all name the command, and sshd uses only the first AuthorizedKeysCommand'
-        echo "it obtains for 'Match User foundry-arche': all but one key source above is never read."
+        echo "it obtains for 'Match User fornax-arche': all but one key source above is never read."
         echo 'Keep exactly one of these files.'
     fi
     if [ "$effective_checked" = no ]; then
         echo 'warning: sshd -T is not available here, so it is not known which of these files sshd reads.'
     elif [ -z "$effective_command" ]; then
-        echo 'warning: sshd -T reports no AuthorizedKeysCommand for foundry-arche, so sshd reads none of'
+        echo 'warning: sshd -T reports no AuthorizedKeysCommand for fornax-arche, so sshd reads none of'
         echo 'these files: /etc/ssh/sshd_config may not Include /etc/ssh/sshd_config.d/*.conf. Until one'
-        echo 'of them is part of the configuration, every SSH login for foundry-arche is refused.'
+        echo 'of them is part of the configuration, every SSH login for fornax-arche is refused.'
     else
-        echo "sshd -T reports for foundry-arche: AuthorizedKeysCommand $effective_command"
+        echo "sshd -T reports for fornax-arche: AuthorizedKeysCommand $effective_command"
     fi
 elif [ "$effective_checked" = yes ] && [ -n "$effective_command" ]; then
     echo
-    echo "sshd -T reports an AuthorizedKeysCommand for foundry-arche that no file here names: $effective_command"
+    echo "sshd -T reports an AuthorizedKeysCommand for fornax-arche that no file here names: $effective_command"
 elif [ "$effective_checked" = yes ]; then
     echo
-    echo 'No sshd configuration names foundry-arche-authorized-keys yet: install one of the two above,'
-    echo 'otherwise every SSH login for foundry-arche is refused.'
+    echo 'No sshd configuration names fornax-arche-authorized-keys yet: install one of the two above,'
+    echo 'otherwise every SSH login for fornax-arche is refused.'
 fi

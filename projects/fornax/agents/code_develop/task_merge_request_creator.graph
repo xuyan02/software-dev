@@ -1,0 +1,29 @@
+# code_develop:task_merge_request_creator
+#
+# The role key, the prompt file and the node definition all name the same
+# object: the resource is a merge request, never `mr` or `MR`.
+#
+# A graph name is a dotted lowercase name (graph-lang accepts no underscore in a
+# segment), so the definition cannot spell `merge_request_creator`; the words
+# are the segments: `fornax.agent.code.merge.request.creator`.
+
+import "../agent.lib"
+
+def llm fornax.agent.code.merge.request.creator {
+  input lang.string
+  output fornax.agent.result
+  llm fornax.agent.result
+  system "../prompts/context.md"
+  system "../prompts/code_task_merge_request_creator.md"
+  user lang.string """
+  {{input}}
+  """
+  transform {
+    message: llm.message
+  }
+}
+
+node fornax.agent.code.merge.request.creator agent
+entry agent
+exit fornax.agent.result
+edge agent -> exit

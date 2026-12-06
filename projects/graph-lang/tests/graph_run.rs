@@ -10,7 +10,7 @@ async fn builds_and_runs_a_fn_graph() {
     let path = PathBuf::from("/tmp/graph-lang-test/main.graph");
 
     let source = r#"
-        schema foundry.code.number {
+        schema fornax.code.number {
           "type": "object",
           "required": ["value"],
           "properties": {
@@ -18,7 +18,7 @@ async fn builds_and_runs_a_fn_graph() {
           }
         }
 
-        schema foundry.code.incremented {
+        schema fornax.code.incremented {
           "type": "object",
           "required": ["value"],
           "properties": {
@@ -26,17 +26,17 @@ async fn builds_and_runs_a_fn_graph() {
           }
         }
 
-        def fn foundry.code.increment {
-          input foundry.code.number
-          output foundry.code.incremented
-          script foundry.code.number """
+        def fn fornax.code.increment {
+          input fornax.code.number
+          output fornax.code.incremented
+          script fornax.code.number """
           return { value = input.value + 1 }
           """
         }
 
-        node foundry.code.increment increment
+        node fornax.code.increment increment
         entry increment
-        exit foundry.code.incremented
+        exit fornax.code.incremented
         edge increment -> exit
     "#;
 
@@ -52,14 +52,14 @@ async fn builds_and_runs_a_fn_graph() {
         .run(
             &mut context,
             TypedValue {
-                schema: "foundry.code.number".to_owned(),
+                schema: "fornax.code.number".to_owned(),
                 value: json!({ "value": 41 }),
             },
         )
         .await
         .expect("run graph");
 
-    assert_eq!(output.schema, "foundry.code.incremented");
+    assert_eq!(output.schema, "fornax.code.incremented");
     assert_eq!(output.value, json!({ "value": 42 }));
 }
 
@@ -72,7 +72,7 @@ async fn a_built_graph_reports_its_capsules() {
     let source = r#"
         capsule shell, browser, service
 
-        schema foundry.code.number {
+        schema fornax.code.number {
           "type": "object",
           "required": ["value"],
           "properties": {
@@ -80,17 +80,17 @@ async fn a_built_graph_reports_its_capsules() {
           }
         }
 
-        def fn foundry.code.identity {
-          input foundry.code.number
-          output foundry.code.number
-          script foundry.code.number """
+        def fn fornax.code.identity {
+          input fornax.code.number
+          output fornax.code.number
+          script fornax.code.number """
           return input
           """
         }
 
-        node foundry.code.identity identity
+        node fornax.code.identity identity
         entry identity
-        exit foundry.code.number
+        exit fornax.code.number
         edge identity -> exit
     "#;
 

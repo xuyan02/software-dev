@@ -11,8 +11,16 @@ use crate::source::{SourcePath, SourceSpan};
 /// files have a magic, while pack entries do not. The codec then reads only
 /// object fields; it never sees raw record bytes or magic.
 pub trait InputObject {
+    /// The record version the backend read from the envelope (the store owns it, the codec
+    /// only asks).
     fn version(&self) -> u8;
+    /// The object kind the backend read from the envelope, which decides how the codec
+    /// reads the fields that follow.
     fn kind(&self) -> ObjectKind;
+    /// How many bytes of the record are still unread.
+    ///
+    /// [`Self::bounded_count`] uses it to refuse a count the remaining bytes cannot hold;
+    /// it is the same number a [`crate::codec::Reader`] would answer.
     fn remaining(&self) -> usize;
 
     fn u8(&mut self) -> Result<u8>;
@@ -64,16 +72,37 @@ pub trait InputObject {
         })
     }
 
+    /// Called once the codec has read every field of the record.
+    ///
+    /// Like [`crate::codec::Reader::finish`], an implementation must refuse a record that
+    /// still has bytes left: a record with a tail is not the record its name was computed
+    /// from, and accepting it here while the `Reader` path rejects the same bytes would give
+    /// one record two answers depending on the store that read it.
     fn finish(&self) -> Result<()>;
 }
 
 /// A typed writer for one stored object record.
 ///
 /// The codec writes only object fields. `commit` adds whatever envelope the
-/// backend needs, including a loose-file magic when applicable, and stores the
-/// record under the object hash computed by the codec.
+/// backend needs, including a loose-file magic when applicable, and then decides
+/// the record's name from the bytes it is about to publish - the name is an
+/// output of `commit`, never an input supplied by the codec or its caller.
+///
+/// The version a codec writes is not free either: it is the layout version
+/// `object::object_version` names for [`Self::kind`], because a record's name is
+/// computed from its kind and version, and every codec's `save` refuses any other
+/// version (`ensure_writing_version`). A version is the field layout, not a value
+/// the caller picks.
 pub trait OutputObject {
+    /// The record version to write into the envelope.
+    ///
+    /// It must equal the layout version `object::object_version` names for
+    /// [`Self::kind`]: every codec's `save` rejects any other version, since the
+    /// version is part of what the record's name and its reader's field layout
+    /// are derived from.
     fn version(&self) -> u8;
+    /// The object kind to write into the envelope; it is also what decides the version
+    /// [`Self::version`] has to return, since a record's name is computed from it.
     fn kind(&self) -> ObjectKind;
 
     fn u8(&mut self, value: u8);
@@ -109,5 +138,18 @@ pub trait OutputObject {
         self.u32(value.end);
     }
 
-    fn commit(self: Box<Self>, object_hash: ObjectHash) -> Result<()>;
+    /// Publish the finished record and answer the name it is stored under.
+    ///
+    /// The name is decided by the bytes that were written and not stated by the caller: a
+    /// record is content addressed, so a name the caller computed separately could disagree
+    /// with the bytes it names - and every caller would have to keep the field list of a
+    /// codec's `save` and of its own name computation in step by hand. They have disagreed
+    /// before (`RequirementStory::save` wrote a filtered list under the name of the unfiltered
+    /// one), and such a record is not published with an error but simply stops being
+    /// content addressed, with the symptom surfacing far from the codec
+    /// ([`crate::store::object_record_name`] is the one function that turns record bytes into
+    /// a name). An implementation hashes the record it is about to publish and stores it
+    /// under that name; a writer that keeps no record (the symbol collector) publishes
+    /// nothing and answers [`ObjectHash::ZERO`].
+    fn commit(self: Box<Self>) -> Result<ObjectHash>;
 }

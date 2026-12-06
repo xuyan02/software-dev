@@ -12,10 +12,10 @@ use crate::hash::{CommitHash, Hash32, ObjectHash, SymbolHash};
 use crate::object::{Object, ObjectKind};
 use crate::pack::PackKind;
 use crate::records::Operation;
+use crate::util::{fanout_path, list_files, write_atomic};
 
 /// Magic of a loose object file. Pack readers do not add one per object.
 pub(crate) const LOOSE_MAGIC: &[u8; 4] = b"DSO2";
-use crate::util::{fanout_path, list_files, write_atomic};
 
 /// Whether the record `hash` of `kind` is already stored in the record tree at `root`.
 ///
@@ -27,13 +27,14 @@ use crate::util::{fanout_path, list_files, write_atomic};
 /// second copy beside the pack until the next repack, an fsync per record, and a change of
 /// the record set's version each time, which drops every listing a client may be reading.
 /// The pack is therefore asked as well - the same judgement
-/// [`Repository::has_record`](crate::object::repo::Repository::has_record) makes, and the
+/// [`Repository::has_record`](crate::repo::Repository::has_record) makes, and the
 /// read paths already fall back to the pack the same way.
 ///
 /// What it answers is whether the name is taken, and not whether the record under it can be
 /// served: a file that names a record without being it takes the name as well
-/// ([`serves_the_record`] is that judgement, [`holds_the_record`] the same one for a caller that
-/// already has the bytes, and [`check_record_content`] the one every arrival asks).
+/// ([`Repository::serves_record`](crate::repo::Repository::serves_record) is that judgement,
+/// [`holds_the_record`] the same one for a caller that already has the bytes, and
+/// [`check_record_content`] the one every arrival asks).
 pub(crate) fn stored_record(root: &Path, kind: PackKind, hash: Hash32) -> Result<bool> {
     if fanout_path(root, hash).is_file() {
         return Ok(true);
@@ -81,6 +82,23 @@ pub(crate) fn serves_the_record(root: &Path, kind: PackKind, hash: Hash32) -> Re
     }
 }
 
+/// Whether the loose record `file` holds, at `path`, is the record `kind` stores under `hash`.
+///
+/// This is [`serves_the_record`] for a caller that has the one loose record open - a pass
+/// copying it into a pack ([`crate::pack::PackWriter`]) - and it answers for the handle it was
+/// given, not for the path again: the record can be unlinked while a pass moves it into a pack,
+/// and the bytes of the file that was opened are still the bytes to copy. The check is one read
+/// of the record and not a copy of it: an object and a commit are hashed a piece at a time,
+/// while a symbol is held whole because its name is the hash of its text.
+pub(crate) fn the_open_loose_record_serves(
+    file: &mut fs::File,
+    path: &Path,
+    kind: PackKind,
+    hash: Hash32,
+) -> Result<bool> {
+    the_open_loose_file_answers(file, path, kind, hash)
+}
+
 /// What the loose file at `path` says about the record `kind` stores under `hash`.
 ///
 /// `None` is "there is no loose file there", `Some(true)` that the file is the record, and
@@ -93,9 +111,12 @@ fn the_loose_file_answers(path: &Path, kind: PackKind, hash: Hash32) -> Result<O
         return match crate::pack::occupant(path, hash) {
             crate::pack::Occupant::Free => Ok(None),
             crate::pack::Occupant::Earns => Ok(Some(true)),
-            crate::pack::Occupant::AnotherSet | crate::pack::Occupant::Unreadable => {
-                Ok(Some(false))
-            }
+            // A file that is there and is not this record set does not serve it, and neither
+            // does one this read could not judge ([`crate::pack::Occupant::Unknown`]): only a
+            // file whose records earn this name is an answer that it is served.
+            crate::pack::Occupant::AnotherSet
+            | crate::pack::Occupant::Unreadable
+            | crate::pack::Occupant::Unknown => Ok(Some(false)),
         };
     }
     let mut file = match fs::File::open(path) {
@@ -103,14 +124,26 @@ fn the_loose_file_answers(path: &Path, kind: PackKind, hash: Hash32) -> Result<O
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error).with_context(|| format!("read {}", path.display())),
     };
+    Ok(Some(the_open_loose_file_answers(
+        &mut file, path, kind, hash,
+    )?))
+}
+
+/// [`the_loose_file_answers`] for a record the caller already has open.
+fn the_open_loose_file_answers(
+    file: &mut fs::File,
+    path: &Path,
+    kind: PackKind,
+    hash: Hash32,
+) -> Result<bool> {
     let answers = match kind {
         // A symbol's name is the hash of its text, so the text is read as text: bytes that are not
         // text are not the record the name stands for. The text comes out of the file this check
         // opened, not out of a second open of the path: a record that a pass moves into a pack
         // between the two is a record the pack holds, not a read that failed.
-        PackKind::Symbol => match text_of_the_file(&mut file, path)? {
+        PackKind::Symbol => match text_of_the_file(file, path)? {
             Some(text) => crate::symbol::SymbolStore::hash(&text).0 == hash,
-            None => return Ok(Some(false)),
+            None => return Ok(false),
         },
         PackKind::Commit => sha256_of_the_rest(file, Sha256::new())? == hash,
         // An object's name is the hash of the kind, the version and the fields the record holds, in
@@ -121,12 +154,12 @@ fn the_loose_file_answers(path: &Path, kind: PackKind, hash: Hash32) -> Result<O
             if let Err(error) = file.read_exact(&mut header) {
                 if error.kind() == std::io::ErrorKind::UnexpectedEof {
                     // Shorter than a record's header: not a record, whatever its name.
-                    return Ok(Some(false));
+                    return Ok(false);
                 }
                 return Err(error).with_context(|| format!("read {}", path.display()));
             }
             if &header[..4] != LOOSE_MAGIC || ObjectKind::from_tag(header[5]).is_err() {
-                return Ok(Some(false));
+                return Ok(false);
             }
             let mut hasher = Sha256::new();
             hasher.update([header[5], header[4]]);
@@ -135,7 +168,7 @@ fn the_loose_file_answers(path: &Path, kind: PackKind, hash: Hash32) -> Result<O
         // Handled above, before the file is opened: a pack is not a record of a record tree.
         PackKind::Pack => unreachable!("a pack is judged by the name it earns"),
     };
-    Ok(Some(answers))
+    Ok(answers)
 }
 
 /// The whole text of `file`, or `None` when its bytes are not text.
@@ -154,7 +187,7 @@ fn text_of_the_file(file: &mut fs::File, path: &Path) -> Result<Option<String>> 
 }
 
 /// The SHA-256 of what is left in `file`, read in pieces into `hasher`.
-fn sha256_of_the_rest(mut file: fs::File, mut hasher: Sha256) -> Result<Hash32> {
+fn sha256_of_the_rest(file: &mut fs::File, mut hasher: Sha256) -> Result<Hash32> {
     let mut buffer = [0u8; CHECK_BUFFER_BYTES];
     loop {
         let read = file.read(&mut buffer)?;
@@ -687,13 +720,18 @@ impl OutputObject for LooseOutputObject<'_> {
         }
     }
 
-    fn commit(self: Box<Self>, object_hash: ObjectHash) -> Result<()> {
+    fn commit(self: Box<Self>) -> Result<ObjectHash> {
         let mut record = Vec::with_capacity(6 + self.bytes.len());
         record.extend_from_slice(LOOSE_MAGIC);
         record.push(self.version);
         record.push(self.kind.tag());
         record.extend_from_slice(&self.bytes);
-        self.objects.write_record(object_hash, &record)
+        // The name is the hash of the bytes that were just written, not an answer handed in
+        // by the codec: a record is content addressed, and a second name computation beside
+        // the field list of `save` is a way for the two to disagree without any error.
+        let hash = object_record_name(&record)?;
+        self.objects.write_record(hash, &record)?;
+        Ok(hash)
     }
 }
 
@@ -772,12 +810,12 @@ mod tests {
     fn a_loose_file_answers_through_the_handle_it_was_opened_with() {
         let temp = TempDir::new().unwrap();
         let path = temp.path().join("symbol");
-        fs::write(&path, "foundry:demo").unwrap();
+        fs::write(&path, "fornax:demo").unwrap();
         let mut file = fs::File::open(&path).unwrap();
         fs::remove_file(&path).unwrap();
         assert_eq!(
             text_of_the_file(&mut file, &path).unwrap().as_deref(),
-            Some("foundry:demo")
+            Some("fornax:demo")
         );
     }
 

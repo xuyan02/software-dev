@@ -6,7 +6,7 @@
 # setting, so it covers every member whatever that member's edition is; leaving
 # this at 2 would opt the whole workspace out of the MSRV-aware behaviour without
 # saying so. Every member inherits `[workspace.package]` below except
-# `projects/foundry/capsules/linux-capsule`: that one is edition 2021 and carries
+# `projects/fornax/capsules/linux-capsule`: that one is edition 2021 and carries
 # its own `version` and `license` (see the note at its entry in `members`).
 resolver = "3"
 
@@ -14,27 +14,27 @@ resolver = "3"
 # workspace. Each project owns its crates under projects/<name>/, but there is
 # exactly one Cargo.lock and one target/ directory at the repository root.
 members = [
-    "projects/foundry/crates/agent-runtime",
-    "projects/foundry/crates/domain",
-    "projects/foundry/crates/app",
-    "projects/foundry/crates/adapters/memory",
-    "projects/foundry/crates/adapters/postgres",
-    "projects/foundry/crates/adapters/git",
-    "projects/foundry/crates/adapters/policy",
-    "projects/foundry/crates/adapters/storage",
-    "projects/foundry/crates/api-http",
-    "projects/foundry/crates/api-mcp",
-    "projects/foundry/crates/web",
-    "projects/foundry/crates/cli",
-    "projects/foundry/crates/shared",
-    "projects/foundry/services/control-plane",
-    "projects/foundry/services/worker",
-    "projects/foundry/services/agentd",
+    "projects/fornax/crates/agent-runtime",
+    "projects/fornax/crates/domain",
+    "projects/fornax/crates/app",
+    "projects/fornax/crates/adapters/memory",
+    "projects/fornax/crates/adapters/postgres",
+    "projects/fornax/crates/adapters/git",
+    "projects/fornax/crates/adapters/policy",
+    "projects/fornax/crates/adapters/storage",
+    "projects/fornax/crates/api-http",
+    "projects/fornax/crates/api-mcp",
+    "projects/fornax/crates/web",
+    "projects/fornax/crates/cli",
+    "projects/fornax/crates/shared",
+    "projects/fornax/services/control-plane",
+    "projects/fornax/services/worker",
+    "projects/fornax/services/agentd",
     # The one member that does not inherit `[workspace.package]`: edition 2021
     # with its own `version`/`license`. It is still a member, so fmt/clippy/test
     # cover it and the root `Cargo.lock`/`target/` stay single.
-    "projects/foundry/capsules/linux-capsule",
-    "projects/foundry/xtask",
+    "projects/fornax/capsules/linux-capsule",
+    "projects/fornax/xtask",
     # Shared data model + template renderer used by the projects under
     # projects/; they are members so fmt/clippy/test cover them too.
     "projects/data-core",
@@ -61,20 +61,20 @@ license = "MIT"
 rust-version = "1.93"
 
 [workspace.dependencies]
-foundry-agent-runtime = { path = "projects/foundry/crates/agent-runtime" }
-foundry-domain = { path = "projects/foundry/crates/domain" }
-foundry-app = { path = "projects/foundry/crates/app" }
-foundry-adapter-memory = { path = "projects/foundry/crates/adapters/memory" }
-foundry-adapter-postgres = { path = "projects/foundry/crates/adapters/postgres" }
-foundry-adapter-git = { path = "projects/foundry/crates/adapters/git" }
-foundry-adapter-policy = { path = "projects/foundry/crates/adapters/policy" }
-foundry-adapter-storage = { path = "projects/foundry/crates/adapters/storage" }
-foundry-api-http = { path = "projects/foundry/crates/api-http" }
-foundry-api-mcp = { path = "projects/foundry/crates/api-mcp" }
-foundry-web = { path = "projects/foundry/crates/web" }
-foundry-cli = { path = "projects/foundry/crates/cli" }
-foundry-shared = { path = "projects/foundry/crates/shared" }
-linux-capsule = { path = "projects/foundry/capsules/linux-capsule" }
+fornax-agent-runtime = { path = "projects/fornax/crates/agent-runtime" }
+fornax-domain = { path = "projects/fornax/crates/domain" }
+fornax-app = { path = "projects/fornax/crates/app" }
+fornax-adapter-memory = { path = "projects/fornax/crates/adapters/memory" }
+fornax-adapter-postgres = { path = "projects/fornax/crates/adapters/postgres" }
+fornax-adapter-git = { path = "projects/fornax/crates/adapters/git" }
+fornax-adapter-policy = { path = "projects/fornax/crates/adapters/policy" }
+fornax-adapter-storage = { path = "projects/fornax/crates/adapters/storage" }
+fornax-api-http = { path = "projects/fornax/crates/api-http" }
+fornax-api-mcp = { path = "projects/fornax/crates/api-mcp" }
+fornax-web = { path = "projects/fornax/crates/web" }
+fornax-cli = { path = "projects/fornax/crates/cli" }
+fornax-shared = { path = "projects/fornax/crates/shared" }
+linux-capsule = { path = "projects/fornax/capsules/linux-capsule" }
 arche = { path = "projects/arche/crates/arche" }
 arche-core = { path = "projects/arche/crates/arche-core" }
 arche-client = { path = "projects/arche/crates/arche-client" }
@@ -96,7 +96,7 @@ serde_json = "1"
 indexmap = "2"
 rustc-hash = "2"
 jsonwebtoken = "9"
-# `mlua` is used by `foundry-domain` and `graph-lang`, so the version and the
+# `mlua` is used by `fornax-domain` and `graph-lang`, so the version and the
 # common feature set live here; `graph-lang` adds `async` on top (features are
 # unified across the workspace, so a second copy of the version is the way the
 # two sides silently drift apart). `tempfile` is used by several members as a
@@ -121,7 +121,7 @@ anyhow = "1"
 argon2 = "0.5"
 base64 = "0.22"
 # Aliased because `agent-runtime` has a module named `image`
-# (`projects/foundry/crates/agent-runtime/src/image.rs`): the member writes
+# (`projects/fornax/crates/agent-runtime/src/image.rs`): the member writes
 # `image_lib.workspace = true` so the dependency does not collide with
 # `crate::image`.
 image_lib = { package = "image", version = "0.25", default-features = false, features = ["png", "jpeg"] }

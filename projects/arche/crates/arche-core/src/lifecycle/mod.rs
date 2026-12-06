@@ -10,17 +10,18 @@
 //! The evidence for "nobody owns it" is the claim's lease - an operating-system
 //! lock the kernel releases however the process ends - and the evidence for
 //! "it is finished" is what the build publishes last: the bootstrap commit and
-//! both snapshot tables. [`Occupancy`] is that judgement, and it is here, together
-//! with the claim it is made for, so the two can be read as one rule: a directory
-//! is a repository, a claim that never finished, or damage to a repository - and
+//! both snapshot tables. [`crate::lifecycle::claim::Occupancy`] is that judgement, and it is
+//! here, together with the claim it is made for, so the two can be read as one rule: a
+//! directory is a repository, a claim that never finished, or damage to a repository - and
 //! only the middle one may be filled again.
 
 //!
 //! The three parts of that lifecycle are three modules, because they change for three
 //! reasons and are read by three different edits:
 //!
-//! - [`claim`]: what an `.arche` that is already there is ([`Occupancy`]), and the
-//!   initialisation that claims it and fills it;
+//! - [`claim`]: what an `.arche` that is already there is
+//!   ([`crate::lifecycle::claim::Occupancy`]), and the initialisation that claims it and
+//!   fills it;
 //! - [`removal`]: how a removal takes a directory back - the name it moves the tree to, the
 //!   marker it leaves, and the sweep that collects what a killed removal left - which is one
 //!   rule, and the only place a `.arche` is destroyed;

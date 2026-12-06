@@ -1,0 +1,30 @@
+# development_iteration:inspector
+#
+# Polls the development pool and the project's main-branch comments. When
+# either has work it sends `idle:done`; otherwise it sleeps ten minutes and
+# checks again.
+
+import "../agent.lib"
+
+def fn fornax.agent.development.inspect {
+  input lang.string
+  output lang.string
+  script lang.string """
+  local project = tool("project", { action = "get" })
+  local branch = project.git_branch
+  while true do
+    local issues = tool("development_pool_batch", {})
+    local comments = tool("code", { action = "comments", revision = branch, state = "open" })
+    if (issues ~= nil and #issues > 0) or (comments ~= nil and #comments > 0) then
+      tool("task", { action = "operation", task_id = ctx.state.task_id, operation = "idle:done" })
+      return "work"
+    end
+    tool("system", { action = "sleep", seconds = 600 })
+  end
+  """
+}
+
+node fornax.agent.development.inspect inspector
+entry inspector
+exit lang.string
+edge inspector -> exit

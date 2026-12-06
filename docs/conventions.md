@@ -7,7 +7,7 @@
   `Cargo.lock` 和一个根 `target/`。
 - Cargo 不支持嵌套 workspace：不要在 `projects/<name>/` 下再放 `[workspace]`。唯一的例外是
   `docs/projects.md` 里登记为「独立 workspace」的工程（当前是
-  `projects/foundry/capsules/android-capsule` 与 `projects/foundry/capsules/browser-capsule`）；
+  `projects/fornax/capsules/android-capsule` 与 `projects/fornax/capsules/browser-capsule`）；
   它们必须列在 `scripts/check-all.sh` 的 `STANDALONE`
   里（CI 的 `check` 作业执行的就是这个脚本，没有第二份清单），否则它们的测试、lint 与
   `cargo deny check` 不会在任何门禁里执行。其它工程（含 `data-core`、`template-core`）一律是
@@ -21,9 +21,9 @@
   - `xtask/`：工程任务。
 - `shared/`：跨工程共享的模板、schema、协议定义。不要放业务代码。
 - `scripts/`：容器级脚本。
-- 本地 Postgres 只有一处定义：`projects/foundry/deploy/compose/docker-compose.yml`（全栈入口，其中定义
+- 本地 Postgres 只有一处定义：`projects/fornax/deploy/compose/docker-compose.yml`（全栈入口，其中定义
   `postgres`）。只起数据库用
-  `docker compose -f projects/foundry/deploy/compose/docker-compose.yml up -d postgres`；不要另建一份
+  `docker compose -f projects/fornax/deploy/compose/docker-compose.yml up -d postgres`；不要另建一份
   定义，两份定义会争同一个 5432 端口，数据卷却互不相通。
 
 ## Rust 工程
@@ -35,7 +35,7 @@
   - `app` 定义用例和端口，只依赖 `domain`。
   - `adapters` 实现端口。
   - `api-*` 是入站适配器。
-- 依赖方向的强制来源按层而论：`deny-layers.toml` 目前只逐层声明 `foundry-domain`、`foundry-app`、`arche-core` 三层，`scripts/check-deny-coverage.sh` 只把这三层的声明与它从各成员 manifest 读出的 workspace 内依赖图作比对（缺项、多余的条目、层点名自己都失败），因此改这三层的可见集合必须显式改这份声明，否则门禁变红、diff 里会带上策略改动。`adapters` / `api-*` / `web` / `cli` / `services` 没有声明条目，改它们的依赖方向不会让门禁变红，只由评审把关。无论哪一层，方向本身是否合规都由评审判定，不是门禁的一步（`cargo-deny` 的 `[bans]` 只能全 workspace 禁用某个 crate，表达不了「某层不得依赖某包」）。
+- 依赖方向的强制来源按层而论：`deny-layers.toml` 目前只逐层声明 `fornax-domain`、`fornax-app`、`arche-core` 三层，`scripts/check-deny-coverage.sh` 只把这三层的声明与它从各成员 manifest 读出的 workspace 内依赖图作比对（缺项、多余的条目、层点名自己都失败），因此改这三层的可见集合必须显式改这份声明，否则门禁变红、diff 里会带上策略改动。`adapters` / `api-*` / `web` / `cli` / `services` 没有声明条目，改它们的依赖方向不会让门禁变红，只由评审把关。无论哪一层，方向本身是否合规都由评审判定，不是门禁的一步（`cargo-deny` 的 `[bans]` 只能全 workspace 禁用某个 crate，表达不了「某层不得依赖某包」）。
 - 所有公开 API 的 DTO 与领域类型分离，避免把持久化或传输格式泄漏进 domain。
 - 错误用 `thiserror` 定义，边界层再转成用户可见的错误。
 
@@ -129,12 +129,12 @@ unavailable: ...`（脚本退出码 3，指快照缺失/损坏且拉不到，或
 
 ### 数据库迁移
 
-`projects/foundry/migrations/*.sql` 里已经应用过的文件**不可修改**：`sqlx::migrate!` 在编译期嵌入每个
+`projects/fornax/migrations/*.sql` 里已经应用过的文件**不可修改**：`sqlx::migrate!` 在编译期嵌入每个
 文件并记录校验和，`store.migrate()` 在控制面启动路径上比对它，文件一变就是「线上服务无法启动」，而
 `cargo test` 用的是全新库、校验和永远匹配，看不到这个问题。要修数据就新写一个迁移（`0079` 就是这么
 来的），不要改旧文件。
 
-这条规则由 `scripts/check-migrations.sh` 执行：`projects/foundry/migrations.checksums.txt` 记录每个
+这条规则由 `scripts/check-migrations.sh` 执行：`projects/fornax/migrations.checksums.txt` 记录每个
 迁移文件的 sha256，内容与记录不符即失败。新增迁移后用 `scripts/check-migrations.sh --add` 记录它
 ——该模式只追加未记录的文件，绝不重写已有的记录，所以改过的旧迁移不会因为重跑脚本而「合法化」。
 

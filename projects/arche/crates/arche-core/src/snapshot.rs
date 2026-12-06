@@ -11,6 +11,9 @@ use crate::codec::{Reader, Writer};
 use crate::hash::{Hash32, ObjectHash, SymbolHash};
 use crate::util::{FileLock, lock_file, lock_path, try_lock_file, write_atomic};
 
+/// Magic of a current snapshot file: the first four bytes of every table written by
+/// [`Snapshot::encode`]. A file whose first bytes are `LEGACY_SNAPSHOT_MAGIC` instead is
+/// still read, and told apart from this format by that magic ([`Snapshot::decode`]).
 pub const SNAPSHOT_MAGIC: &[u8; 4] = b"IDX3";
 /// Magic of the format written before snapshots carried a generation stamp.
 const LEGACY_SNAPSHOT_MAGIC: &[u8; 4] = b"IDX2";
@@ -23,22 +26,46 @@ pub const SNAPSHOT_HEADER_LEN: usize = 4 + 1 + 8;
 /// Bytes one entry of the encoded table occupies.
 const SNAPSHOT_ENTRY_LEN: usize = 32 + 32;
 
+/// One snapshot table: an ordered, qname-unique table of `(qname, object hash)` entries.
+///
+/// A snapshot is the object table of a commit - the `objects` a [`crate::commit::Commit`]
+/// carries a copy of - and the `worktree` table a source sync keeps. It is a table and not a
+/// set:
+/// [`Self::entries`] returns the entries in qname order, and that order is the order they are
+/// encoded in, so two snapshots with the same entries always have the same bytes.
+///
+/// [`Self::from_entries`] sorts what it is given and drops every entry after the first with
+/// the same qname, silently: the caller's `Vec` order and any duplicates do not survive the
+/// construction, which is why the result is always the canonical table for those entries.
+/// [`Self::decode`] applies the same rule to the entries it reads.
+///
+/// The encoded form is `magic + version + generation + count + entries`, where the generation
+/// is a digest of the entry table ([`SnapshotGeneration`]); [`Self::decode`] also accepts the
+/// earlier format, which had a different magic and no generation stamp
+/// (`LEGACY_SNAPSHOT_MAGIC`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Snapshot {
     entries: Vec<(SymbolHash, ObjectHash)>,
 }
 
 impl Snapshot {
+    /// A table built from `entries`: sorted by qname, with duplicate qnames dropped.
+    ///
+    /// The caller's order is not kept and a later duplicate of a qname replaces nothing -
+    /// the first entry for a qname is the one that stays. Use [`Self::insert`] to set an
+    /// entry in an existing table.
     pub fn from_entries(mut entries: Vec<(SymbolHash, ObjectHash)>) -> Self {
         entries.sort_by_key(|(qname, _)| *qname);
         entries.dedup_by_key(|(qname, _)| *qname);
         Self { entries }
     }
 
+    /// The entries in qname order - the order [`Self::encode`] writes them in.
     pub fn entries(&self) -> &[(SymbolHash, ObjectHash)] {
         &self.entries
     }
 
+    /// The object hash stored for `qname`, or `None` when the table has no such entry.
     pub fn get(&self, qname: SymbolHash) -> Option<ObjectHash> {
         self.entries
             .binary_search_by_key(&qname, |(qname, _)| *qname)
@@ -46,6 +73,8 @@ impl Snapshot {
             .map(|index| self.entries[index].1)
     }
 
+    /// Set the entry for `qname`, replacing the hash if the table already has one; the
+    /// qname order of the table is kept.
     pub fn insert(&mut self, qname: SymbolHash, hash: ObjectHash) {
         match self
             .entries
@@ -56,6 +85,8 @@ impl Snapshot {
         }
     }
 
+    /// Remove the entry for `qname` and answer the hash it held, or `None` when there was
+    /// no such entry.
     pub fn remove(&mut self, qname: SymbolHash) -> Option<ObjectHash> {
         match self
             .entries
@@ -66,10 +97,13 @@ impl Snapshot {
         }
     }
 
+    /// Whether the table has no entries.
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
 
+    /// The bytes of this table: magic, format version, generation stamp, entry count and
+    /// the entries in qname order.
     pub fn encode(&self) -> Vec<u8> {
         let entries = self.encode_entries();
         let mut writer = Writer::new();
@@ -80,6 +114,11 @@ impl Snapshot {
         writer.finish()
     }
 
+    /// Read a table back, in either format this build can read.
+    ///
+    /// A file written before the generation stamp existed is accepted as it is; a current
+    /// file is checked for the magic and the version. Whatever was read is put through
+    /// [`Self::from_entries`], so the result is always sorted and qname-unique.
     pub fn decode(bytes: &[u8]) -> Result<Self> {
         let mut reader = Reader::new(bytes);
         if matches_legacy(bytes) {
@@ -996,6 +1035,60 @@ mod tests {
         let published = read_snapshot(&path).unwrap();
         assert_eq!(published.get(mine), Some(mine_hash));
         assert_eq!(published.get(theirs), Some(theirs_hash));
+    }
+
+    /// A whole-table write and an edit publish under the same lock, and the write waits for
+    /// the edit that holds it: without the lock the write lands in the middle of the edit's
+    /// read-modify-write, and the edit's publish overwrites it (or the write replaces the
+    /// entries the edit added) - the interleaving the lock exists to prevent. The case is the
+    /// mirror of [`an_edit_waits_for_the_writer_that_holds_the_table`]: there an edit waits for
+    /// a writer, here a writer waits for an edit.
+    #[test]
+    fn a_write_waits_for_the_edit_that_holds_the_table() {
+        let temp = TempDir::new().unwrap();
+        let path = temp.path().join("worktree");
+        let cache = SnapshotCache::new();
+        fs::write(&path, snapshot_of(&["technical"]).encode()).unwrap();
+        let (mine, mine_hash) = entry("requirement/story/mine", "mine");
+        let replacement = snapshot_of(&["replacement"]);
+
+        let mut edit = cache.edit(&path).unwrap();
+        edit.insert(mine, mine_hash);
+
+        let written = Arc::new(AtomicBool::new(false));
+        let (started, attempted) = mpsc::channel();
+        let writer = {
+            let path = path.clone();
+            let tmp = temp.path().to_path_buf();
+            let replacement = replacement.clone();
+            let written = Arc::clone(&written);
+            thread::spawn(move || {
+                let cache = SnapshotCache::new();
+                started.send(()).unwrap();
+                cache
+                    .write(SnapshotName::Worktree, &path, &tmp, &replacement)
+                    .unwrap();
+                written.store(true, Ordering::SeqCst);
+            })
+        };
+        attempted.recv().unwrap();
+        thread::sleep(Duration::from_millis(100));
+        assert!(
+            !written.load(Ordering::SeqCst),
+            "a whole-table write published while an edit held the table"
+        );
+
+        cache
+            .update(SnapshotName::Worktree, temp.path(), &edit, keep)
+            .unwrap();
+        drop(edit);
+        writer.join().unwrap();
+
+        // The write landed last, so its table is the one the file holds - and the next edit
+        // reads that table, not the one the earlier edit published.
+        assert_eq!(read_snapshot(&path).unwrap(), replacement);
+        let after = cache.edit(&path).unwrap();
+        assert_eq!(after.get(mine), None);
     }
 
     /// The writer's own preparation step runs on the table the edit built, so the

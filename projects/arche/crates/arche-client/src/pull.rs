@@ -1,4 +1,11 @@
-//! Bringing this branch up to date with the remote: the three answers a pull can give.
+//! Bringing this branch up to date with the remote.
+//!
+//! A pull either leaves the branch in step with the remote on its own
+//! ([`PullOutcome::Normal`], which also covers the pulls where there was nothing to apply)
+//! or, for `--rebase --manual` on a branch whose local commits the remote does not have,
+//! stops with the local work kept on a backup branch ([`PullOutcome::ManualRebase`]). A
+//! branch that diverged and was not given `--rebase` is neither: it is an error, so a
+//! caller is never handed a half-applied pull.
 
 use std::collections::BTreeSet;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -8,16 +15,76 @@ use arche_core::protocol::read_ref_file;
 use arche_core::snapshot::Snapshot;
 use arche_core::{CommitHash, Repository, SymbolHash};
 
+use crate::fetch::transfer_carrying;
+use crate::local::repack_quiet;
+use crate::progress::Progress;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PullOutcome {
+    /// The pull left the branch in step with the remote without asking the caller: the two
+    /// tips were already the same; the local branch was ahead of the remote (nothing came
+    /// in, and a later push fast-forwards the remote); the local branch had no remote
+    /// counterpart yet (nothing came in, and a later push creates the remote branch); or the
+    /// remote's commits were applied - by the fast-forward of a plain pull or the rebase of
+    /// `--rebase`.
     Normal,
     /// The current branch was reset to the remote tip. Local work is preserved
     /// on `backup`; the caller should reapply it manually and commit.
     ManualRebase {
         backup: String,
-        /// Qnames that differ between the common ancestor and the local tip.
+        /// The local tip's changes since the common ancestor with the remote, as names to
+        /// print: each differing qname is resolved to its name in this repository, the root
+        /// qname is left out (there is no name to reapply), and one that does not resolve
+        /// here is given as its hex.
         local_changes: Vec<String>,
     },
+}
+
+/// How many names a manual rebase tries for the branch that keeps the local work.
+const BACKUP_NAME_ATTEMPTS: usize = 8;
+
+/// The branch a manual rebase leaves the local tip on, created at that tip.
+///
+/// `rebase-backup/{branch}-{seconds}`, the name `help/remote.md` documents, is only as
+/// unique as the clock: `agent-runtime` runs `pull --rebase` and `pull --rebase
+/// --manual` back to back, so two rebases within the same second used to ask for the same
+/// ref. `branch_create` refuses an existing name, so the second pull failed on the backup
+/// (the local work untouched, and the user had to guess which branch to delete before
+/// retrying), or - had it overwritten - the only record of the earlier local work would
+/// have been replaced by the later one. The seconds stay, because that is the name the
+/// help text describes; what makes the name unique is the local tip's short hash, which
+/// is content addressed and therefore different for two different tips. The same tip
+/// twice - two rebases of one workspace racing, which naming cannot rule out - is given
+/// the next free numbered name.
+fn backup_branch(repo: &Repository, branch: &str, tip: CommitHash) -> Result<String> {
+    let seconds = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or_default();
+    let short = tip.0.to_hex();
+    let base = format!("rebase-backup/{branch}-{seconds}-{}", &short[..12]);
+    for attempt in 0..BACKUP_NAME_ATTEMPTS {
+        let name = if attempt == 0 {
+            base.clone()
+        } else {
+            format!("{base}-{}", attempt + 1)
+        };
+        // The existence test is the retry this needs: a rerun in the same second is what
+        // the name used to collide on, and it is answered here rather than by the failed
+        // create. A second process that takes the name between this test and the create
+        // makes `branch_create` fail with "already exists", and that failure is reported:
+        // the local work is still where it was, so nothing is lost by not retrying the
+        // race.
+        if repo.ref_hash(&format!("refs/heads/{name}"))?.is_some() {
+            continue;
+        }
+        repo.branch_create(&name)?;
+        return Ok(name);
+    }
+    bail!(
+        "manual rebase: the local work of {branch} cannot be put on a backup branch: \
+         {base} and its numbered names are all taken; delete one of them and run it again"
+    )
 }
 
 fn local_snapshot_changes(
@@ -84,13 +151,8 @@ pub fn pull(repo: &Repository, rebase: bool, manual: bool) -> Result<PullOutcome
                 repo.adopt_commit(remote_head)?;
                 return Ok(PullOutcome::Normal);
             }
-            let seconds = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|duration| duration.as_secs())
-                .unwrap_or_default();
             let local_changes = local_snapshot_changes(repo, local_head, remote_head)?;
-            let backup = format!("rebase-backup/{branch}-{seconds}");
-            repo.branch_create(&backup)?;
+            let backup = backup_branch(repo, &branch, local_head)?;
             repo.set_ref(&format!("refs/heads/{branch}"), remote_head)?;
             repo.adopt_commit(remote_head)?;
             repack_quiet(repo, "manual rebase");
@@ -124,7 +186,7 @@ pub fn pull(repo: &Repository, rebase: bool, manual: bool) -> Result<PullOutcome
 ///
 /// "The remote does not have this branch" is an answer, not a failed read: the
 /// fetch drops the remote-tracking ref of every branch the remote's ref listing no
-/// longer names (`prune_remote_refs`), because Foundry deletes a branch after
+/// longer names (`prune_remote_refs`), because Fornax deletes a branch after
 /// every merge, so a `pull --discard` on such a branch finds no
 /// `refs/remotes/origin/<branch>` at all. There is then no remote state to discard
 /// the local branch for - the branch exists only here - so nothing is moved, and the
@@ -135,13 +197,12 @@ pub fn pull(repo: &Repository, rebase: bool, manual: bool) -> Result<PullOutcome
 /// the branch is gone.
 ///
 /// That answer is still a failure and not a second kind of success: the exit code of
-/// `arche pull --discard` is how its caller knows the workspace is at the remote again
-/// (`agent-runtime::arche_prepare::pull_before_work` runs it as the last resort for a
-/// workspace `pull --rebase` could not bring there), and a command that exits 0 after
-/// doing nothing hands it a workspace that is still on the local branch commit, index
-/// and worktree changes. The caller is the one that can decide what to do with "the
-/// remote does not have the branch" - create it again or report it - so it is told,
-/// rather than being told the discard happened.
+/// `arche pull --discard` is the whole of its answer to the command line (`arche` runs it
+/// and lets the error set the exit code), and a command that exits 0 after doing nothing
+/// reports a workspace that is still on the local branch commit, index and worktree
+/// changes. The caller is the one that can decide what to do with "the remote does not
+/// have the branch" - create it again or report it - so it is told, rather than being told
+/// the discard happened.
 ///
 /// "The remote names this branch, and the transfer did not carry it" is a third
 /// answer, and the one that has to be told apart: a ref is only pointed at a tip the
@@ -208,7 +269,3 @@ pub fn pull_onto(repo: &Repository, onto: &str) -> Result<PullOutcome> {
     repack_quiet(repo, "pull --onto");
     Ok(PullOutcome::Normal)
 }
-
-use crate::fetch::transfer_carrying;
-use crate::local::repack_quiet;
-use crate::progress::Progress;

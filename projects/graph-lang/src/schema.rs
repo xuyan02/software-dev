@@ -907,7 +907,7 @@ mod tests {
 
     #[test]
     fn top_level_value_schema_is_allowed() {
-        let schema = parse("foundry.code.path", r#""type": "string", "minLength": 1"#);
+        let schema = parse("fornax.code.path", r#""type": "string", "minLength": 1"#);
 
         assert!(schema.validate(&json!("a.rs")).is_ok());
         assert!(schema.validate(&json!("")).is_err());
@@ -916,7 +916,7 @@ mod tests {
     #[test]
     fn jsonc_comments_and_trailing_commas_are_allowed() {
         let schema = parse(
-            "foundry.code.finding",
+            "fornax.code.finding",
             r#"
             # a comment
             "type": "object",
@@ -933,7 +933,7 @@ mod tests {
     #[test]
     fn objects_are_closed_by_default() {
         let schema = parse(
-            "foundry.code.finding",
+            "fornax.code.finding",
             r#"
             "type": "object",
             "required": ["path"],
@@ -955,7 +955,7 @@ mod tests {
     #[test]
     fn pattern_properties_allow_matching_keys() {
         let schema = parse(
-            "foundry.code.labels",
+            "fornax.code.labels",
             r#"
             "type": "object",
             "properties": {
@@ -982,7 +982,7 @@ mod tests {
     #[test]
     fn array_items_and_bounds_are_checked() {
         let schema = parse(
-            "foundry.code.paths",
+            "fornax.code.paths",
             r#"
             "type": "array",
             "minItems": 1,
@@ -998,7 +998,7 @@ mod tests {
     #[test]
     fn one_of_requires_exactly_one_match() {
         let schema = parse(
-            "foundry.code.choice",
+            "fornax.code.choice",
             r#"
             "oneOf": [
                 { "type": "string" },

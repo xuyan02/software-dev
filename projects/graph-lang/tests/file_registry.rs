@@ -16,7 +16,7 @@ async fn loads_a_graph_and_library_from_disk() {
     std::fs::write(
         &library_path,
         r#"
-        schema foundry.code.number {
+        schema fornax.code.number {
           "type": "object",
           "required": ["value"],
           "properties": {
@@ -24,7 +24,7 @@ async fn loads_a_graph_and_library_from_disk() {
           }
         }
 
-        schema foundry.code.incremented {
+        schema fornax.code.incremented {
           "type": "object",
           "required": ["value"],
           "properties": {
@@ -32,10 +32,10 @@ async fn loads_a_graph_and_library_from_disk() {
           }
         }
 
-        def fn foundry.code.increment {
-          input foundry.code.number
-          output foundry.code.incremented
-          script foundry.code.number """
+        def fn fornax.code.increment {
+          input fornax.code.number
+          output fornax.code.incremented
+          script fornax.code.number """
           return { value = input.value + 1 }
           """
         }
@@ -48,9 +48,9 @@ async fn loads_a_graph_and_library_from_disk() {
         r#"
         import "code.lib"
 
-        node foundry.code.increment increment
+        node fornax.code.increment increment
         entry increment
-        exit foundry.code.incremented
+        exit fornax.code.incremented
         edge increment -> exit
         "#,
     )
@@ -64,7 +64,7 @@ async fn loads_a_graph_and_library_from_disk() {
         .run(
             &mut context,
             TypedValue {
-                schema: "foundry.code.number".to_owned(),
+                schema: "fornax.code.number".to_owned(),
                 value: json!({ "value": 5 }),
             },
         )

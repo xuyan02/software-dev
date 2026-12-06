@@ -203,7 +203,23 @@ enum ServedStep {
     Served(Option<CommitHash>),
 }
 
-type CodeTypeOwner = (String, &'static str, SymbolHash, SymbolHash, String);
+/// Where a new code type goes: the object list it is appended to and the fields that name it in
+/// its record. A struct and not a tuple because two of the five fields have the same type and
+/// the rest read alike at a call site: swapped positions would compile and only show up as a
+/// type in the wrong list or a child under the wrong owner.
+struct CodeTypeOwner {
+    /// qname of the object that owns the list: the parent, or the namespace when the type has
+    /// no parent.
+    owner_qname: String,
+    /// The list field of the owner's record the new type is appended to.
+    field: &'static str,
+    /// SymbolHash of the parent object; `SymbolHash::ZERO` when the owner is a namespace.
+    parent: SymbolHash,
+    /// SymbolHash of the namespace object; `SymbolHash::ZERO` when the owner is a parent.
+    namespace: SymbolHash,
+    /// The qname the new type's object is stored and listed under.
+    qname_text: String,
+}
 
 /// What a caller hands to [`Repository::write_snapshot`].
 ///
@@ -459,12 +475,32 @@ impl std::fmt::Display for NoSuchRepository {
 
 impl std::error::Error for NoSuchRepository {}
 
+/// How a documented field of a design object is represented.
+///
+/// This is the vocabulary of the field table in this module (`doc_field_kind`): a caller that
+/// reads or writes one documented field asks which kind it is, and then uses the matching
+/// representation. Every kind but [`DocFieldKind::TopicList`] is a child document object: the
+/// owner keeps the hash of that object in the field, and the document object carries the
+/// content. A topic list is written inline on the owner and has no document object at all.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DocFieldKind {
+    /// One text block: the field is an `ObjectHash` pointing at a `DocumentText` child (for
+    /// example `position`), created by `set_document_text`. It is not scalar text on the owner.
     Text,
+    /// An ordered list of text items: the field points at a `DocumentList` whose items are
+    /// `DocumentText` children.
     List,
+    /// An ordered list of document blocks: the field points at a `DocumentParagraphList` whose
+    /// items are text paragraphs (`DocumentText`) and the `DocumentTopic`, `DocumentCode`,
+    /// `DocumentHtml` and `DocumentImage` blocks (for example `narrative`; an older record can
+    /// still hold a `DocumentList` as an item).
     ParagraphList,
+    /// An inline `TopicList` on the object itself: titled sections, each with a paragraph body
+    /// and an optional image (for example `usage`). It has no document container, which is why
+    /// this kind cannot be written through the document-container path.
     TopicList,
+    /// A `DocumentMermaid` diagram. No field of the current table has this kind; the variant is
+    /// part of the vocabulary the table is written in.
     Mermaid,
 }
 
@@ -514,11 +550,12 @@ impl ListField {
 
 /// The kind of record a record path names, and the hash that name spells.
 ///
-/// Every record tree is content addressed and every record name is a hash: an
-/// object, symbol or commit is stored under the hash of its content and a pack
-/// under the hash of the bytes it was written from. The name is the only thing
-/// that points at a record, so the pair is what a record that arrives from another
-/// end is checked against before it is stored under it.
+/// Every record tree is content addressed and every record name is a hash: an object, symbol
+/// or commit is stored under the hash of its content, and a pack under the name of the
+/// record set it holds - which is not the hash of the file's bytes, see
+/// [`crate::pack::record_set_name`]. The name is the only thing that points at a record, so
+/// the pair is what a record that arrives from another end is checked against before it is
+/// stored under it.
 fn record_path_name(relative: &str) -> Result<(PackKind, Hash32)> {
     let kind = if relative.starts_with("objects/") {
         PackKind::Object
@@ -2477,6 +2514,16 @@ impl Repository {
                                 }
                                 true
                             }
+                            // The file standing on this name could not be read this time - a
+                            // permission, the process out of file handles, or a file a
+                            // concurrent pass kept changing. Nothing is known about the
+                            // records under it, so the arrival does not take its name: a
+                            // transient failure must not overwrite a pack that may be the
+                            // only copy of what it holds.
+                            crate::pack::Occupant::Unknown => bail!(
+                                "the pack {} cannot be published: the file standing on its name could not be read this time",
+                                target.display()
+                            ),
                         }
                     }
                 };
@@ -2677,8 +2724,17 @@ impl Repository {
         let held = self.dir.join("packs");
         let mut arriving = Vec::new();
         for path in source.pack_files()? {
-            let name = crate::pack::stored_name(&path)
-                .with_context(|| format!("read the record set {} holds", path.display()))?;
+            // A pack the source collected - a repack, a `gc`, or a `name_pack` moving it to
+            // the name its records earn - between that listing and this read is one whose
+            // records are in the pack that replaced it: it is skipped here, the way
+            // `stored_packs` and `records_of` skip the same state, and the pack that replaced
+            // it is another entry of this listing or of the next transfer. Only a file that
+            // cannot be read is an error.
+            let Some(name) = crate::pack::stored_name_if_there(&path)
+                .with_context(|| format!("read the record set {} holds", path.display()))?
+            else {
+                continue;
+            };
             // A file of that name existing is not this repository holding that record
             // set: the name is checked against the file that carries it, so a pack whose
             // name describes another set is not mistaken for one already here - that
@@ -2939,6 +2995,12 @@ impl Repository {
                 }
                 Ok(())
             }
+            // Nothing is known about a file this read could not judge, so this pass does not
+            // write over it: it may hold the only copy of another record set.
+            crate::pack::Occupant::Unknown => bail!(
+                "the records of this pack cannot be published: the file standing on {} could not be read this time",
+                path.display()
+            ),
         }
     }
 
@@ -3182,8 +3244,9 @@ impl Repository {
             crate::pack::Occupant::AnotherSet => self.name_pack_aside(&named, walked)?,
             // A file whose records earn no name cannot be moved out of the way, and it is
             // not this pack's copy either: what it holds is unreachable, and overwriting it
-            // is not this pass's to decide.
-            crate::pack::Occupant::Unreadable => {
+            // is not this pass's to decide. Neither can one this read could not judge be
+            // moved: what it holds is unknown. Both are in the way.
+            crate::pack::Occupant::Unreadable | crate::pack::Occupant::Unknown => {
                 bail!(
                     "pack {} cannot take the name it earns: {} is in the way and its records earn no name",
                     path.display(),
@@ -3474,7 +3537,7 @@ impl Repository {
     ///
     /// One read, and "no such ref" for a file that is not there: a look followed
     /// by a read is two answers about two moments, so a branch another client
-    /// deletes between them (Foundry deletes one after every merge) would turn
+    /// deletes between them (Fornax deletes one after every merge) would turn
     /// this into a failed read. Every caller wants the ref's value or the fact
     /// that there is none - a listing of that branch, a ref update that compares
     /// against it, a pull looking for a remote-tracking ref - so the race is the
@@ -4985,13 +5048,24 @@ impl Repository {
         self.comments.clear(&branch, target, by)
     }
 
-    /// Bring a cleared comment back, recording `by` as the writer of the new state.
+    /// Bring a cleared comment back on the current branch, recording `by` as the writer of
+    /// the new state.
+    ///
+    /// Like [`Self::comment_clear`], this judges the comment by the branch it is recorded
+    /// under: an id from another branch's table is refused instead of being changed.
     pub fn comment_restore(&self, id: u64, by: &str) -> Result<Comment> {
-        self.comments.restore(id, by)
+        let branch = self.current_branch()?;
+        self.comments.restore(&branch, id, by)
     }
 
+    /// Resolve a comment of the current branch.
+    ///
+    /// Like [`Self::comment_clear`], this judges the comment by the branch it is recorded
+    /// under: an id from another branch's table is refused instead of being changed, so a
+    /// workspace cannot write a conclusion and an `updated_by` into a review it cannot list.
     pub fn comment_resolve(&self, id: u64, conclusion: &str, agent: &str) -> Result<Comment> {
-        self.comments.resolve(id, conclusion, agent)
+        let branch = self.current_branch()?;
+        self.comments.resolve(&branch, id, conclusion, agent)
     }
 
     /// Export every branch's comments for push.
@@ -5227,8 +5301,13 @@ impl Repository {
         name: &str,
     ) -> Result<(SymbolHash, ObjectHash)> {
         validate_local_name(name)?;
-        let (owner_qname, field, parent, namespace, qname_text) =
-            self.code_type_owner(parent_qname, namespace_qname, name, "types")?;
+        let CodeTypeOwner {
+            owner_qname,
+            field,
+            parent,
+            namespace,
+            qname_text,
+        } = self.code_type_owner(parent_qname, namespace_qname, name, "types")?;
         let mut snapshot = self.editable_worktree_snapshot()?;
         if snapshot.get(SymbolHash::of(&qname_text)).is_some() {
             bail!("object {qname_text} already exists");
@@ -5281,13 +5360,13 @@ impl Repository {
         if let Some(parent) = parent_qname {
             let parent_symbol = self.intern(parent)?;
             self.require_container(parent, parent_symbol, inner_field, "code type")?;
-            Ok((
-                parent.to_owned(),
-                inner_field,
-                parent_symbol,
-                SymbolHash::ZERO,
-                format!("{parent}/{name}"),
-            ))
+            Ok(CodeTypeOwner {
+                owner_qname: parent.to_owned(),
+                field: inner_field,
+                parent: parent_symbol,
+                namespace: SymbolHash::ZERO,
+                qname_text: format!("{parent}/{name}"),
+            })
         } else if let Some(namespace) = namespace_qname {
             let namespace_symbol = self.intern(namespace)?;
             self.require_kind(
@@ -5296,13 +5375,13 @@ impl Repository {
                 |object| matches!(object, Object::TechnicalNamespace(_)),
                 "a technical namespace",
             )?;
-            Ok((
-                namespace.to_owned(),
-                "entities",
-                SymbolHash::ZERO,
-                namespace_symbol,
-                format!("{namespace}/{name}"),
-            ))
+            Ok(CodeTypeOwner {
+                owner_qname: namespace.to_owned(),
+                field: "entities",
+                parent: SymbolHash::ZERO,
+                namespace: namespace_symbol,
+                qname_text: format!("{namespace}/{name}"),
+            })
         } else {
             bail!("code type requires --parent or --namespace")
         }
@@ -5368,8 +5447,13 @@ impl Repository {
         name: &str,
     ) -> Result<(SymbolHash, ObjectHash)> {
         validate_local_name(name)?;
-        let (owner_qname, field, parent, namespace, qname_text) =
-            self.code_type_owner(parent_qname, namespace_qname, name, "types")?;
+        let CodeTypeOwner {
+            owner_qname,
+            field,
+            parent,
+            namespace,
+            qname_text,
+        } = self.code_type_owner(parent_qname, namespace_qname, name, "types")?;
         let mut snapshot = self.editable_worktree_snapshot()?;
         if snapshot.get(SymbolHash::of(&qname_text)).is_some() {
             bail!("object {qname_text} already exists");
@@ -5405,8 +5489,13 @@ impl Repository {
         name: &str,
     ) -> Result<(SymbolHash, ObjectHash)> {
         validate_local_name(name)?;
-        let (owner_qname, field, parent, namespace, qname_text) =
-            self.code_type_owner(parent_qname, namespace_qname, name, "types")?;
+        let CodeTypeOwner {
+            owner_qname,
+            field,
+            parent,
+            namespace,
+            qname_text,
+        } = self.code_type_owner(parent_qname, namespace_qname, name, "types")?;
         let mut snapshot = self.editable_worktree_snapshot()?;
         if snapshot.get(SymbolHash::of(&qname_text)).is_some() {
             bail!("object {qname_text} already exists");
@@ -5438,8 +5527,13 @@ impl Repository {
         name: &str,
     ) -> Result<(SymbolHash, ObjectHash)> {
         validate_local_name(name)?;
-        let (owner_qname, field, parent, namespace, qname_text) =
-            self.code_type_owner(parent_qname, namespace_qname, name, "types")?;
+        let CodeTypeOwner {
+            owner_qname,
+            field,
+            parent,
+            namespace,
+            qname_text,
+        } = self.code_type_owner(parent_qname, namespace_qname, name, "types")?;
         let mut snapshot = self.editable_worktree_snapshot()?;
         if snapshot.get(SymbolHash::of(&qname_text)).is_some() {
             bail!("object {qname_text} already exists");
@@ -5479,8 +5573,13 @@ impl Repository {
         name: &str,
     ) -> Result<(SymbolHash, ObjectHash)> {
         validate_local_name(name)?;
-        let (owner_qname, field, parent, namespace, qname_text) =
-            self.code_type_owner(parent_qname, namespace_qname, name, "types")?;
+        let CodeTypeOwner {
+            owner_qname,
+            field,
+            parent,
+            namespace,
+            qname_text,
+        } = self.code_type_owner(parent_qname, namespace_qname, name, "types")?;
         let mut snapshot = self.editable_worktree_snapshot()?;
         if snapshot.get(SymbolHash::of(&qname_text)).is_some() {
             bail!("object {qname_text} already exists");

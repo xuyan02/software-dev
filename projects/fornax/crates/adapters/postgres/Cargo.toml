@@ -1,0 +1,24 @@
+[package]
+name = "fornax-adapter-postgres"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+fornax-domain.workspace = true
+fornax-app.workspace = true
+fornax-agent-runtime.workspace = true
+sqlx.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+time.workspace = true
+uuid.workspace = true
+async-trait.workspace = true
+tracing.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true
+fornax-shared.workspace = true

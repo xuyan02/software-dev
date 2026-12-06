@@ -7,7 +7,7 @@
 
 ## 1. 范围
 
-v2 从头实现，不迁移 v1 数据。v1 实现已删除；Foundry 现在只使用 Arche。
+v2 从头实现，不迁移 v1 数据。v1 实现已删除；Fornax 现在只使用 Arche。
 
 v2 覆盖：
 
@@ -19,7 +19,7 @@ v2 覆盖：
 - 对象仓库、提交、分支、暂存、worktree；
 - 本地、HTTP、SSH 传输；
 - 搜索、校验、CLI；
-- Foundry 设计空间页面、合并请求和评审；
+- Fornax 设计空间页面、合并请求和评审；
 - 设计写作技能和智能体提示。
 
 v2 明确不做：
@@ -89,11 +89,11 @@ qname 的生成规则：
 | 命名子对象 | `<parent-qname>/<name>` |
 | 字段容器（字段本身） | `<owner-qname>/<field>` |
 | 无名对象（列表项、Part） | `<parent-qname>/<8 位随机 name>` |
-| 方法 | `<parent-qname>/<name>`，`name` 是规范化 prototype 文本 |
+| 方法 | `<parent-qname>/<prototype>`，`prototype` 是原型文本，原样保存 |
 
 object hash 是类型 tag、对象版本、`qname`、`name`、`parent` 和其他字段的 SHA-256；引用位置直接使用字段中的 ObjectHash。object hash 是对象记录的键，不从记录字节推导。
 
-无名对象在创建时可以传入 name；不传时生成 8 位十六进制随机 name。qname 为 `<parent-qname>/<name>`，不再包含字段前缀和 `#`。name 和 qname 不依赖对象内容，内容变化不会改变它们。不再使用 `.N` 顺序号，也不保存分配计数器。
+无名对象在创建时可以传入 name；不传时生成 8 位十六进制随机 name。qname 为 `<parent-qname>/<name>`，不带字段前缀；方法见上表，用原型文本本身，没有 `#` 段。name 和 qname 不依赖对象内容，内容变化不会改变它们。不再使用 `.N` 顺序号，也不保存分配计数器。
 
 示例：
 
@@ -285,9 +285,13 @@ pub modules: ObjectHash,  // ObjectList
 pub layers: ObjectHash,   // ObjectList
 ```
 
-- `member`、`module`、`layer` 都是 `ObjectList`；
-- `ObjectList` 自己存 `owner` 和 `items`，不存字段名；
+- `members`、`modules`、`layers` 都是 `ObjectList`；
+- `ObjectList` 用 `parent` 存所有者，自己只有 `items`，不存字段名；
 - 字段名由父对象 schema 决定，qname 为 `<owner>/<field>`。
+
+同一类结构列表的字段名沿用实现：`TechnicalClass`、`TechnicalStruct` 叫 `method`（单数），
+`TechnicalInterface`、`TechnicalMixin` 叫 `methods`（复数）；两者都是
+`ObjectList<TechnicalMethod>`。它们是结构字段，由创建方法与结构归属维护，`--json` 不能写。
 
 只有 `TechnicalSystem` 同时具备 `members`、`modules`、`layers` 三个结构列表。`TechnicalModule` 有 `members`、`dependencies`、`constants`、`variables`，没有 `modules`/`layers`；`TechnicalLayer` 有 `members`、`dependencies`、`position`。即模块和层都只能挂在技术系统下，不能互相嵌套。
 
@@ -328,14 +332,16 @@ pub struct TechnicalRoot {
 ```rust
 pub struct Root {
     pub qname: SymbolHash,
+    pub name: SymbolHash,
     pub source_commit: GitCommit,
-    pub technical: ObjectHash,
-    pub requirement: ObjectHash,
-    pub concept: ObjectHash,
+    pub technical: ObjectHash,   // TechnicalRoot
+    pub requirement: ObjectHash, // RequirementRoot
+    pub concept: ObjectHash,     // ConceptDirectory
+    pub interaction: ObjectHash, // InteractionRoot
 }
 ```
 
-`Root` 绑定源码 commit 和三个空间根的对象 hash；评论通过独立评论列表引用，不属于任何目标对象。对象字段指向其他对象时保存对方的 `ObjectHash`，qname → object hash 的对应由提交中的快照保存。
+`Root` 绑定源码 commit 和四个空间根的对象 hash（`interaction` 是必填字段）；评论通过独立评论列表引用，不属于任何目标对象。对象字段指向其他对象时保存对方的 `ObjectHash`，qname → object hash 的对应由提交中的快照保存。
 
 ### 6.3 TechnicalSystem / TechnicalModule / TechnicalLayer
 
@@ -490,7 +496,7 @@ pub struct TechnicalEnumValue {
 }
 ```
 
-枚举没有 `method`、`types`、`part`；枚举值由 `TechnicalEnumValue` 表示，不记录依赖。
+枚举没有 `method`、`types`、`parts`；枚举值由 `TechnicalEnumValue` 表示，不记录依赖。
 
 ### 6.7 TechnicalInterface
 
@@ -517,8 +523,8 @@ pub struct TechnicalInterface {
 
 ```rust
 pub struct TechnicalMethod {
-    pub qname: SymbolHash,       // parent/<name#hash8>
-    pub name: SymbolHash,        // <simple-name>#<hash8>
+    pub qname: SymbolHash,       // parent/<prototype>
+    pub name: SymbolHash,        // prototype 原文
     pub parent: SymbolHash,      // class/interface/mixin
     pub source: SourceSpan,
     pub is_static: bool,
@@ -549,7 +555,7 @@ pub struct TechnicalFunction {
 }
 ```
 
-方法没有 `signature` 和 `prototype` 字段。创建方法时用规范原型文本计算 `name` 和 qname，文本不保存；原型可以从 `arguments`、`return_value` 和修饰符重建。规范原型不包含 `pub`、`public`、`private`、`protected`、`internal` 等可见性修饰符，但保留 `async`、`static` 等修饰符。签名变化就是新方法。
+方法没有 `signature` 和 `prototype` 字段。创建方法时用 `--prototype` 传入的文本原样构成 `name` 和 qname（没有 `#` 段，也没有规范化步骤），文本不保存；原型可以从 `arguments`、`return_value` 和修饰符重建。传入的原型文本不包含 `pub`、`public`、`private`、`protected`、`internal` 等可见性修饰符，但保留 `async`、`static` 等修饰符。签名变化就是新方法。
 
 ### 6.9 TechnicalMixin
 
@@ -902,7 +908,7 @@ pub struct RequirementRoot {
 
 ### 9.2 RequirementUser
 
-格式版本为 2。需求用户是为了产品设计研究而设定的假想使用者（persona），不是
+格式版本为 3。需求用户是为了产品设计研究而设定的假想使用者（persona），不是
 真实人物，也不是系统账号；禁止使用真实人物的姓名、年龄、身份或其他可识别信息。
 `name` 由智能体按用户角色命名，例如 `project-sponsor`、`warehouse-admin`，不再是
 随机 key；qname 为 `requirement/user/<name>`。`display_name` 保存假想角色的姓名
@@ -922,8 +928,11 @@ pub struct RequirementRoot {
 用户划分遵循两条原则：产品中角色不同的人是不同用户；同一角色下因偏好或状况不同
 而产生对产品有意义的差异化行为的人，也是不同用户。每一种用户类型设计一个用户，
 根据类型特征设计人物，并按产品定位为每个用户标定 `priority`（`core`、`primary`、
-`secondary`、`peripheral`）。优先级用于指导故事和交互设计：核心用户的需求优先
-满足，核心用户的操作路径尽量短。
+`secondary`、`peripheral`）。`priority` 底层存为 `u8`：1 `core`、2 `primary`、
+3 `secondary`、4 `peripheral`；命令层和展示层使用名称，也接受中文标签（核心用户、
+主要用户、次要用户、边缘用户）；数字只用于向后兼容，不属于文档化接口。
+
+优先级用于指导故事和交互设计：核心用户的需求优先满足，核心用户的操作路径尽量短。
 
 每条 `needs` 必须被该用户参与的一组故事完备覆盖，而不是只被一个故事覆盖；故事
 集合要解决需求前、进行中和完成后的各种问题并形成闭环。
@@ -933,7 +942,7 @@ pub struct RequirementRoot {
 
 ### 9.3 RequirementStory
 
-对象名称是故事名称。格式版本为 3。
+对象名称是故事名称。格式版本为 4。
 
 | 字段 | 目标类型 | 说明 |
 |---|---|---|
@@ -1007,7 +1016,7 @@ v1 的 `core_concept`、`included_concepts`、`concept_relations`、`boundary` �
 
 ### 9.6 RequirementFunction
 
-格式版本为 2。功能是系统能力的最基本单位；每执行一次功能，形成一次完整的用户与
+格式版本为 7。功能是系统能力的最基本单位；每执行一次功能，形成一次完整的用户与
 系统之间的信息流动。按发起者和流向分为四类：
 
 - 操作：用户发起，用户 → 系统；
@@ -1544,7 +1553,8 @@ footer: "PIX2" + version + index offset (u64) + entry count (u32)
 - `source checkout` 更新源码 HEAD；
 - `source sync` 对齐 File/Directory 对象与源码树；
 - `source changes` 输出 A/M/D/R；
-- `source ls/cat/log/status` 保留；
+- `source ls/cat/status` 保留；`source log` 在 v2 未实现，读历史文件用
+  `arche source checkout <commit>` + `arche source cat <path>`；
 - 源码仓库包含 `.arche` 时拒绝根 worktree。
 
 ### 13.4 source 语法
@@ -1571,7 +1581,7 @@ footer: "PIX2" + version + index offset (u64) + entry count (u32)
 
 ### 14.2 服务端库与 CLI
 
-服务端是 Rust 库 `arche_server`，Foundry 可直接链接；`arche` CLI 只提供同一实现的入口：
+服务端是 Rust 库 `arche_server`，Fornax 可直接链接；`arche` CLI 只提供同一实现的入口：
 
 ```bash
 arche serve --root <repos-root>
@@ -1609,7 +1619,7 @@ arche_server::serve_stdio(
 （`protected(vec![])`），启动行把它写成 `none`，而不是看起来像忘了配置。
 
 接受连接这一层也要有界，因为它是最容易被无成本打满的一层：一个常驻、默认无 token、
-服务 root 下所有仓库的进程（Foundry 还把 `arche_server` 嵌进控制面进程），对端只建立
+服务 root 下所有仓库的进程（Fornax 还把 `arche_server` 嵌进控制面进程），对端只建立
 TCP 不发字节就能长期占住一个线程和一块缓冲区。所以 `ServerOptions` 提供
 `max_connections`（默认 `MAX_CONNECTIONS` = 128，超出直接回 `503` 并关闭）和
 `io_timeout`（默认 `CONNECTION_TIMEOUT` = 60s，按每次读写而不是按每个请求计，慢但一直在动的
@@ -1646,7 +1656,7 @@ token 在读完头之后、读 body 之前判定：未认证的对端不能先�
 照常启动、照常 `accept`、然后让每个请求都失败，错误文本还指向请求而不是配置。所以
 `validate()` 在启动时拒绝它们（和 `--protect` 的非法分支名同一条规则：不能生效的值不允许看起来
 生效）。被信号打断的读写（`ErrorKind::Interrupted`，EINTR）不当作对端出错：`write_all` /
-`read_to_end` 的语义就是重试，这里的每块读写也重试——Foundry 把 server 嵌在会为自己子进程收信号的
+`read_to_end` 的语义就是重试，这里的每块读写也重试——Fornax 把 server 嵌在会为自己子进程收信号的
 进程里，不重试就会把一次本来会成功的传输截断在一半，客户端收到的字节少于 `Content-Length` 里承诺
 的，日志里只有一行 `Interrupted system call`。
 
@@ -1661,7 +1671,7 @@ body 的上限按**请求种类**分级（`arche_server::Body`）：整包 push 
 与它不一致。这几个上限管的是**一个请求**，进程实际持有的
 量由 `MAX_IN_FLIGHT_BODIES`（2 × `MAX_BUNDLE_BODY`）单独限住，而不是
 `max_connections × 每个请求的上限`——那是 128 × 128 MiB ≈ 16 GiB，而 Rust 里分配失败是
-abort，Foundry 嵌进的是承载一切的进程。声明长度先计入这份进程级预算才被读取，超出的请求回
+abort，Fornax 嵌进的是承载一切的进程。声明长度先计入这份进程级预算才被读取，超出的请求回
 `503`；请求回答完额度退回。body 也不再被复制：请求头与 body 本来就在同一块缓冲区里，body 就是
 那块缓冲区的尾部（`handle` 只把头部原地丢掉），整包 push 不会在 `buffer` 之外再持有一份同样大小
 的副本。
@@ -1738,7 +1748,7 @@ session`），而不是按请求带来的名字新开一个会话。会话名与
 `PUSH_SESSION_BYTES`（= `MAX_BUNDLE_BODY`，128 MiB）限住一次上传最多落多少字节，`MAX_PUSH_SESSIONS`
 （256）限住进程同时为多少个上传暂存。只限数量与空闲时长是不够的——客户端每发一条记录都在**访问**自己
 的会话，`PUSH_SESSION_IDLE` 对「一直在传」的客户端永远不会到期，而每条记录自己的上限（`MAX_RECORD_BODY`
-/ `Body::Pack`）只管一个请求：没有第二个界，一个会话可以一直写下去，把 Foundry 与其他仓库共用的那块盘
+/ `Body::Pack`）只管一个请求：没有第二个界，一个会话可以一直写下去，把 Fornax 与其他仓库共用的那块盘
 写满。一次上传最多占「一次 push 能带走的东西」，所以逐条上传与整包 push 的界是同一个数；超出的记录回
 `413 Content Too Large`，该会话随即被放弃（已经写下的记录一起删掉）：这次上传不可能被发布，留着只是
 占着盘等空闲回收。进程的总量因此是 `MAX_PUSH_SESSIONS × PUSH_SESSION_BYTES`（32 GiB），是一个数，
@@ -1766,7 +1776,7 @@ Unavailable`：那是这个进程此刻的状态，会在某个上传被发布�
 路径段（`/`、`..`、控制字符）或百分号编码本身不合法时回 `400`：那是请求的错，客户端才不会把
 「这个名字不行」读成「服务端坏了」。名字本身合法、但这个名下**没有仓库**（目录不在，或 `.arche`
 是终止的 `arche init` / `arche clone` 留下的未完成初始化）时回 `404 Not Found`，正文写明是哪一
-种：那同样是请求的答案（remote 拼错、Foundry 的 project 名与目录名不一致），客户端据此去看自己的
+种：那同样是请求的答案（remote 拼错、Fornax 的 project 名与目录名不一致），客户端据此去看自己的
 名字；只有 `.arche` 在、却读不出来（引用事务 journal 重放失败、表写不进去）才是服务端的失败
 `500`。两者由 `Repository::open` 的错误类型区分（`NoSuchRepository`），不靠错误文本。
 **名字已经被占用**时回 `409 Conflict`，而不是 `500`：已经是一个
@@ -2001,7 +2011,7 @@ clone 的认领、任何命令 `open` 仓库都会清掉一个没人持有的 `c
 说它不存在，而准备阶段正是靠这条 ref 判断远端有没有该分支。
 不带 `--branch` 的 clone 建在远端的 `main` 上：传输的 ref 清单只是一个名字集合，没有「远端当前
 在哪个分支」这一项，所以「清单里的第一个」就是「字典序最小的名字」，而 `code/<task-id>` 排在
-`main` 前面——一份全新的 Foundry 仓库（`main` 加每个任务一条分支）会被切到某个任务的分支上，
+`main` 前面——一份全新的 Fornax 仓库（`main` 加每个任务一条分支）会被切到某个任务的分支上，
 `arche status` 报的是它，随后的 `arche push` 推的也是它（push 只推当前分支），本该进 `main`
 的提交因此移动了别人的任务分支。`main` 是 `arche init` 建仓用的分支（`DEFAULT_BRANCH`）、也是
 服务端默认保护的集合，所以远端有它时就是答案；远端分支全都不叫 `main` 时仍可 clone，退化成清单
@@ -2066,7 +2076,7 @@ object、以及 symbol 记录），客户端走一遍清单、只请求本地没
 提交再查它快照的每个条目」——快照条目在多个提交之间重复，那种做法的重复量没有上界；清单同时
 也是唯一能发现「某个祖先丢了记录」的集合，丢掉的记录会在下一次 `pull` 被请求回来。
 
-ref 清单同时也是「远端还有哪些分支」的唯一来源：远端删掉的分支（Foundry 每次合并后都会删）
+ref 清单同时也是「远端还有哪些分支」的唯一来源：远端删掉的分支（Fornax 每次合并后都会删）
 意味着本地不能再保留 `refs/remotes/origin/<branch>`——push 把这条 ref 当作「远端分支必须
 还是这个值」的 expected 发给服务端（`build_push_bundle`），服务端严格比较，`force` 也不跳过，
 所以过期的 ref 会让这个分支之后每次 push 都失败，而错误提示的 `arche pull` 只移动清单里
@@ -2085,7 +2095,7 @@ tip」是另一件答案，见上面的 `FetchTransfer::stale`：那种情况下
 这条 ref 也是 push 自己的记录：push 是唯一移动远端分支、却不是一次传输的操作，所以它把
 `refs/remotes/origin/<branch>` 写成这次发布的 tip（`record_pushed_refs`，HTTP、SSH、本地
 传输同一规则）。不写的话这条 ref 只由 clone/fetch/pull 更新，push 之后仍停在自己 push 之前
-的值：分支自己的移动被读成「别的客户端动了它」，同一工作区连续两次 push（Foundry 一个评审轮
+的值：分支自己的移动被读成「别的客户端动了它」，同一工作区连续两次 push（Fornax 一个评审轮
 每个阶段都会 push 一次，中间没有 fetch）第二次必被服务端以 `ref ... changed` 拒绝，错误里
 提示的 `arche pull` 之所以能修好，只是因为它顺手 fetch 更新了这条 ref；分支已经落地而评论那
 一步失败的 push 也一样，重试永远失败。写这条 ref 的时机就是「分支已经在远端」这一刻：服务端
@@ -2122,7 +2132,7 @@ tip」是另一件答案，见上面的 `FetchTransfer::stale`：那种情况下
 `RequestBuilder::try_clone` 留下副本——一次 `POST /push` 的 bundle 与 `PUT /comments` 的整张表都是字节
 向量，克隆只多一次引用，不会复制内容。重试用尽时给出的是 `ServerBusy`（`push: the server was busy
 (too many connections); it answered HTTP 503 to all 5 attempts and is asking to be tried again - run the
-command again`）：它把「忙，可以再跑一次」与「坏了」分开，因为下游（Foundry 的准备/提交阶段）唯一能做的
+command again`）：它把「忙，可以再跑一次」与「坏了」分开，因为下游（Fornax 的准备/提交阶段）唯一能做的
 就是重跑这条命令。没有这一步的话，一次 `arche fetch` / `arche push` 在服务端处于上述容量状态时整次
 失败，而服务端给出的语义是「过一会儿再来」——`FetchStaging` 被丢弃、已取到的记录下次重取，`push` 直接
 报一个和故障分不开的错误。
@@ -2215,57 +2225,68 @@ command again`）：它把「忙，可以再跑一次」与「坏了」分开，
 ### 14.4 认证
 
 - HTTP：Bearer token；控制平面使用 admin token；智能体不使用 bearer token；
-- SSH：使用宿主 sshd 和服务账户 `foundry-arche`；
-- SSH 会话的身份由启动它的进程决定，不由客户端命令决定：`/usr/local/bin/foundry-arche-stdio`
+- SSH：使用宿主 sshd 和服务账户 `fornax-arche`；
+- SSH 会话的身份由启动它的进程决定，不由客户端命令决定：`/usr/local/bin/fornax-arche-stdio`
   对普通 key 启动 `arche serve --stdio --root ...`（`StdioIdentity::Client`，受保护分支只读），
   对 admin key 再加上 `--admin`（`StdioIdentity::Admin`）。客户端发来的 `SSH_ORIGINAL_COMMAND`
   只用来选仓库，不能给自己加 `--admin`——能自名的 admin 等于没有保护；
+- 客户端与 wrapper 对这条命令的形态只有一份契约，两侧都必须按它写：客户端发
+  `arche serve --stdio --root <path>`，`<path>` 作为**一个参数原样**送出、不加任何引用
+  （`crates/arche-client/src/transport/ssh.rs` 的 `ssh_command_args`）；路径含壳层会动作的字符
+  （`'` `"` `\` `;` `$` 反引号 `&` `|` `<` `>` `(` `)` `*` `?` `[` `]` `{` `}` `#`）或控制字节时，
+  客户端在本地拒绝并点名该字符（`remote_root_arg`），空格放行（`install.sh` 接受带空格的仓库根）。
+  wrapper 从 `SSH_ORIGINAL_COMMAND` 取 `arche serve --stdio --root ` 之后的**全部字节**作为路径，
+  与这把 key 的仓库逐字节比较：不切词、不解析引号、不展开通配。所以带引号的 `'/srv/arche/project-a'`
+  与 `project-a` 不是同一个值，会被判成 `repository not allowed`（退出码 77）——这是客户端永不发送的
+  形态；`deploy/tests/arche-stdio-args.sh` 把这几条规则（含 `;` 与反引号不被当成命令执行）钉在
+  wrapper 上，`crates/arche-client/tests/ssh_transport.rs` 用一个假 `ssh` 记录客户端实发的参数并断言
+  `--root` 就是仓库绝对路径，两侧因此不能各自漂移；
 - 智能体通过 `AuthorizedKeysCommand` 读取授权 key；授权来源有两种，**一条宿主上只有一种是活的**：
-  映射模式（`/etc/arche/keys`，`deploy/sshd_config.example`）和 Foundry 模式（控制平面那份
+  映射模式（`/etc/arche/keys`，`deploy/sshd_config.example`）和 Fornax 模式（控制平面那份
   `authorized_keys` 作为第四个参数，`deploy/install-sshd.sh`）。`sshd` 对 `Match` 块里的每个
   参数只取读到的第一份，所以两份配置都在时只有字典序靠前的那份生效——`install-sshd.sh` 因此在
   已有别的配置点名该命令时拒绝安装（退出码 65），`install.sh` 结束时报告生效的是哪一份；
   第四个参数那条出口不读 `/etc/arche/keys`，文件里留有条目时在 auth 日志里点明「不被读取」，
   而不是让运维加了一把永远不会被读的 key；`sshd -t` 只解析主配置和它 `Include` 的内容，drop-in
   只有在主配置 `Include` 了该目录时才是配置的一部分，所以判定「哪一份生效」不能看文件内容：两个
-  脚本都用 `sshd -T -C user=foundry-arche` 读回 sshd 的有效配置——`install-sshd.sh` 在它不是
+  脚本都用 `sshd -T -C user=fornax-arche` 读回 sshd 的有效配置——`install-sshd.sh` 在它不是
   自己写出的那条时删掉 drop-in、不 reload 并以退出码 65 结束（区分「主配置没有 `Include`」与
   「别的文件先生效」），`install.sh` 的报告按参数形态逐条说明服务哪份来源（`%u %t %k`、`%u %t %k
   <file>`、旧 `%u %k <file>`），对认不出的形态不断言来源；
 - 两个授权来源都必须是**文件本身**：`test -r` 对目录同样为真，而映射文件是按重定向读、第四个参数
   是用 `cat` 输出，对目录都会以非 0 退出且 stderr 被 sshd 丢弃——安装报告成功、`sshd -T` 也比对
   一致（它比的是参数字符串），但每次登录都被拒且宿主侧没有任何记录。所以 `install-sshd.sh` 在写
-  drop-in 之前要求第四个参数是存在的普通文件（退出码 64），`foundry-arche-authorized-keys` 对两个
+  drop-in 之前要求第四个参数是存在的普通文件（退出码 64），`fornax-arche-authorized-keys` 对两个
   来源各自先判「存在且是普通文件」，不满足时在 auth 日志里点名那个路径；
 - 两条出口都只服务服务账户：`%u` 是正在登录的账户，脚本打印的每一行都是**该账户**的授权 key，
   forced command 也以该账户身份执行。所以账户判断放在读任何来源之前（不是只有映射模式判），
-  指令被写在 `Match User foundry-arche` 之外时，控制平面那份 key 不会成为别的本地账户（含 `root`）
+  指令被写在 `Match User fornax-arche` 之外时，控制平面那份 key 不会成为别的本地账户（含 `root`）
   的登录 key——`root` 登录会让 forced command 以 root 打开仓库，绕开「仓库只由服务账户写」的
   隔离；判账户之前先判调用形态：占位符写错时 `$1` 拿到的是算法名或公钥 blob（`%t %k <file>`、
   `%k <file>`、什么都没传），那时日志说的是「参数里的 `%u` 缺了」，而不是把这类配错归成「指令
   没写在 `Match` 块里」；
-- forced command 的签名是 `<repos-root> <repo> [mode]`（`deploy/foundry-arche-stdio` 的前三个参数，
+- forced command 的签名是 `<repos-root> <repo> [mode]`（`deploy/fornax-arche-stdio` 的前三个参数，
   §14.2 的 `arche serve --stdio --root "$repos_root/$allowed_repo"` 就由它们决定）：
 
 ```text
-/usr/local/bin/foundry-arche-stdio <repos-root> <repo> [admin]
+/usr/local/bin/fornax-arche-stdio <repos-root> <repo> [admin]
 ```
 
 - `<repos-root>` 是仓库根、`<repo>` 是这把 key 唯一被授权的仓库（客户端请求的路径只能在这个
-  仓库之内，和 §14.2 的 `--root` 是同一条路径）；Foundry 写出的行形如
-  `command="/usr/local/bin/foundry-arche-stdio '/srv/arche' 'project-a'"`；
+  仓库之内，和 §14.2 的 `--root` 是同一条路径）；Fornax 写出的行形如
+  `command="/usr/local/bin/fornax-arche-stdio '/srv/arche' 'project-a'"`；
 - 第三个参数是 `admin` 时，这把 key 是管理员，wrapper 为它启动的 stdio 会话加上 `--admin`；
   省略时是普通 key（`StdioIdentity::Client`）；
-- admin 名单是宿主侧的策略，由写 `authorized_keys` 的一方决定，不由客户端决定。Foundry 的部署里
+- admin 名单是宿主侧的策略，由写 `authorized_keys` 的一方决定，不由客户端决定。Fornax 的部署里
   每一行 key 都由控制平面从数据库整份重写，所以管理员身份来自宿主侧的账户名单
-  `~/.foundry/arche-sshd/admins`（每行一个 account id）：控制平面为名单里的账户写出带 `admin`
+  `~/.fornax/arche-sshd/admins`（每行一个 account id）：控制平面为名单里的账户写出带 `admin`
   的那一行，改完不需要手改 `authorized_keys`——手改也不是办法，它会被下一次重写覆盖
   （`docs/operations/runbook.md`）。宿主自己维护 key 列表时同理：能决定第三参数的只有写这份列表的
-  人——`deploy/foundry-arche-authorized-keys` 读取的 `/etc/arche/keys` 就是以行的第四段表达这个
+  人——`deploy/fornax-arche-authorized-keys` 读取的 `/etc/arche/keys` 就是以行的第四段表达这个
   决定（`算法 blob 仓库 [admin]`），所以 standalone 部署不会因为「没有地方写 admin」而只能只读；
 - `<repos-root>` 与「仓库实际放在哪」必须是同一个根：`sshd` 启动 `AuthorizedKeysCommand` 时带的
   是 sshd 进程自己的环境，没有按次传参的机制，所以 `deploy/install.sh` 把安装时给的根（要求绝对路径，
-  按 `pwd -P` 规范化成真实目录后）写进 `/etc/arche/repos-root`，`foundry-arche-authorized-keys`
+  按 `pwd -P` 规范化成真实目录后）写进 `/etc/arche/repos-root`，`fornax-arche-authorized-keys`
   从那里读回它（`ARCHE_REPOS_ROOT` 作为进程级覆盖），forced command 因此不会指向一个安装时并不存在的
   默认根；这条契约两侧都要成立，因为「交给另一个进程的值」是规范化后的那个：`install.sh` 的
   绝对路径/无引号/无反斜杠/无回车/无换行校验对**参数**和 `pwd -P` 之后的真实路径各做一次（符号链接
@@ -2278,16 +2299,16 @@ command again`）：它把「忙，可以再跑一次」与「坏了」分开，
   （与 `util::write_atomic` 同法），一次失败的写不会把上一次的值截成空。这条 fail-closed 判据只落在
   **消费这个值的路径**上，即脚本的映射模式：同一脚本还有两个出口不读它——控制平面用第四个参数传进来
   的 `authorized_keys`，以及旧的 `%u %k <file>` 兼容出口——两者输出的都是别人已经写好的行（根写在
-  每行 forced command 里），把「记录损坏」做成所有调用的公共前缀会把一条本来正常的 Foundry 登录整体
+  每行 forced command 里），把「记录损坏」做成所有调用的公共前缀会把一条本来正常的 Fornax 登录整体
   拒掉，而那个记录在这类宿主上往往只是安装遗留（另一处根，或对 `AuthorizedKeysCommandUser` 不可读）；
 - 两个按行读的文件（`/etc/arche/repos-root` 与映射文件）在读入时去掉行尾的 `\r`：CRLF 保存的文件
   里的 `\r` 是行尾而不是值的一部分，留下它会让 forced command 带上一个看不见的字符，会话每次都被
   判成「不是这把 key 的仓库」而脚本不报任何错；
-- 「这个目录能不能当仓库用」由 `foundry-arche-stdio` 在 `arche serve` 之前判定（`.arche` 是否存在，
+- 「这个目录能不能当仓库用」由 `fornax-arche-stdio` 在 `arche serve` 之前判定（`.arche` 是否存在，
   与控制平面写 key 行前的判定一致），不由 key 脚本判：`AuthorizedKeysCommandUser` 是低权限账户，
   仓库却属于服务账户，以它的身份 stat 同一路径的结论不成立——正确部署上也会判成不可见，从而把全部
   登录拒掉。判定放在消费者这一侧才会用对身份；失败信息同时写两处：stderr 走会话通道到客户端，
-  再用 `logger -t foundry-arche-stdio -p auth.warning` 记入 auth 日志——它是认证之后的会话命令，
+  再用 `logger -t fornax-arche-stdio -p auth.warning` 记入 auth 日志——它是认证之后的会话命令，
   sshd 不会把它的输出写进 syslog，不显式 `logger` 的话宿主侧一条都查不到。同一个理由要求失败
   不只覆盖 wrapper 自己的检查：`arche serve` 作为子进程运行（不用 `exec` 换掉 shell），它以非零码
   结束时再记一条带退出码与仓库路径的行，否则「仓库打不开」（ACL 被改、仓库格式比二进制新）
@@ -2571,7 +2592,7 @@ arche repack
 | 设计写作技能 | 更新 v2 字段、前缀、概念 |
 | enum/class 分类和模块分治规则 | 保留并更新 |
 
-## 19. Foundry 集成和界面
+## 19. Fornax 集成和界面
 
 ### 19.1 设计空间页面
 
@@ -2676,7 +2697,7 @@ GET  /api/v1/projects/{project}/arche/concepts
 6. **概念空间**：三个目录、Concept、文字 relations、引用检查。
 7. **评论**：独立存储、target 索引、孤儿检查。
 8. **搜索和校验**：search、check、lint、JSON/Markdown 投影。
-9. **Foundry UI/MR**：树、懒加载、字段投影、changes、评论。
+9. **Fornax UI/MR**：树、懒加载、字段投影、changes、评论。
 10. **技能和智能体**：设计写作、需求、概念、命令提示。
 11. **v1 功能对等验收**：逐项核对第 18 节。
 12. **替换 v1**：新仓库使用 v2；v1 停止写入。
@@ -2706,8 +2727,8 @@ GET  /api/v1/projects/{project}/arche/concepts
 
 - 需求系统/模块/功能/交互是显式对象；
 - 交互挂在功能下；
-- 流程图是 Mermaid；
-- UI 图是交互下的 Html；
+- 流程图是独立的 `InteractionFlow` 对象，正文是它的 `description` 文字；
+- UI 图是交互元素 `ui_mockups` 上的 `DocumentImage`；
 - 需求节点可完整文档化；
 - 需求概念引用 `concept/requirement`。
 
@@ -2731,7 +2752,7 @@ GET  /api/v1/projects/{project}/arche/concepts
 
 - 第 18 节全部通过；
 - 远端、SSH、worktree、push、GC、repack、搜索、UI、MR、技能均有测试；
-- 现有 Foundry 项目可创建 v2 设计空间；
+- 现有 Fornax 项目可创建 v2 设计空间；
 - 智能体可用 v2 完成一轮技术设计、需求设计和概念维护。
 
 ## 23. 当前实现与剩余工作
@@ -2745,9 +2766,9 @@ GET  /api/v1/projects/{project}/arche/concepts
   `commit --author`、`source ls`、`source cat`。
 - PUSH2 bundle、`incoming/` quarantine、fast-forward 检查和 ref CAS 已落地；
   `deploy/` 提供 SSH forced command 和 AuthorizedKeysCommand。
-- Foundry 已切换：新项目创建为 Arche 仓库；v1 实现已删除；
+- Fornax 已切换：新项目创建为 Arche 仓库；v1 实现已删除；
   design_baseline、CodeSummary、技能和平台提示词改用 `arche` 命令和对象字段。
-- 仍未实现：源码 AST 解析、Foundry 专属 Arche 页面、tag/更多 ref 操作、
+- 仍未实现：源码 AST 解析、Fornax 专属 Arche 页面、tag/更多 ref 操作、
   Arche client/server 的 HTTP/SSH 端到端与并发测试。
 
 ### 23.1 已实现
@@ -2762,7 +2783,8 @@ GET  /api/v1/projects/{project}/arche/concepts
 - `DocumentText`、`DocumentList`、`DocumentParagraphList`、`DocumentTopic`、`DocumentMermaid`、`DocumentHtml`；
 - 技术、需求和概念的文档字段写入与类型校验；
 - 需求用户、故事、系统、模块、功能对象；
-- 独立评论存储、按 target 查询、解决和 check；
+- 独立评论存储、按 target 查询、解决、clear/restore；`arche comment check` 仍未实现
+  （见 §17.7），孤儿评论目前没有入口可列出；
 - 三个概念目录、同名概念；
 - `search`、`check`、`show --format text|json|md`；
 - `source fetch`、`source checkout`、`source worktree`、`source status`、`source sync`（按 tracked file 建 File 对象）；
@@ -2819,8 +2841,8 @@ ref `expected-old` CAS、非 force 的 fast-forward 检查、`flock` 保护的 r
 #### C. SSH 部署
 
 `deploy/` 已提供宿主 sshd 配置（`sshd_config.example`）、安装脚本（`install.sh`、
-`install-sshd.sh`）、`foundry-arche` 服务账户、`AuthorizedKeysCommand`（`foundry-arche-authorized-keys`）、
-forced command（`foundry-arche-stdio`）、allowlist 与 admin key 区分，见 §14.4。
+`install-sshd.sh`）、`fornax-arche` 服务账户、`AuthorizedKeysCommand`（`fornax-arche-authorized-keys`）、
+forced command（`fornax-arche-stdio`）、allowlist 与 admin key 区分，见 §14.4。
 
 还需要：
 
@@ -2890,9 +2912,9 @@ forced command（`foundry-arche-stdio`）、allowlist 与 admin key 区分，见
 
 ### 23.3 明确不在本轮范围
 
-- Foundry 设计空间页面；
+- Fornax 设计空间页面；
 - 合并请求页面、MR 变更接口和 MR 懒加载；
-- Foundry UI 中的对象类型徽标、折叠和按需加载；
+- Fornax UI 中的对象类型徽标、折叠和按需加载；
 - Task/MR 审批流程接入。
 
 ### 23.4 建议顺序
@@ -2903,4 +2925,4 @@ forced command（`foundry-arche-stdio`）、allowlist 与 admin key 区分，见
 4. 概念空间与七类技术子对象的写入口；
 5. 文档 CLI 和 JSON/Markdown 完整输出；
 6. v1 功能对照和端到端测试；
-7. 最后接 Foundry UI/MR。
+7. 最后接 Fornax UI/MR。

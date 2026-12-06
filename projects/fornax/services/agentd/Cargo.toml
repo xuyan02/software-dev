@@ -1,0 +1,26 @@
+[package]
+name = "fornax-agentd"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "fornax-agentd"
+path = "src/main.rs"
+
+[dependencies]
+fornax-shared.workspace = true
+fornax-domain.workspace = true
+fornax-adapter-postgres.workspace = true
+fornax-agent-runtime.workspace = true
+graph-lang.workspace = true
+libc.workspace = true
+linux-capsule.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+async-trait.workspace = true
+tokio.workspace = true
+tracing.workspace = true

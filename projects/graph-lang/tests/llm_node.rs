@@ -25,7 +25,7 @@ async fn runs_an_llm_node_with_raw_schema_and_transform() {
     let path = PathBuf::from("/tmp/graph-lang-llm/main.graph");
 
     let source = r##"
-        schema foundry.code.task {
+        schema fornax.code.task {
           "type": "object",
           "required": ["task_id"],
           "properties": {
@@ -33,7 +33,7 @@ async fn runs_an_llm_node_with_raw_schema_and_transform() {
           }
         }
 
-        schema foundry.code.raw {
+        schema fornax.code.raw {
           "type": "object",
           "required": ["summary"],
           "properties": {
@@ -41,7 +41,7 @@ async fn runs_an_llm_node_with_raw_schema_and_transform() {
           }
         }
 
-        schema foundry.code.report {
+        schema fornax.code.report {
           "type": "object",
           "required": ["task_id", "summary"],
           "properties": {
@@ -50,16 +50,16 @@ async fn runs_an_llm_node_with_raw_schema_and_transform() {
           }
         }
 
-        def llm foundry.code.review {
-          input foundry.code.task
-          output foundry.code.report
-          llm foundry.code.raw
+        def llm fornax.code.review {
+          input fornax.code.task
+          output fornax.code.report
+          llm fornax.code.raw
 
           system """
           Review the task.
           """
 
-          user foundry.code.task """
+          user fornax.code.task """
           Task: {{input.task_id}}
           """
 
@@ -69,9 +69,9 @@ async fn runs_an_llm_node_with_raw_schema_and_transform() {
           }
         }
 
-        node foundry.code.review review
+        node fornax.code.review review
         entry review
-        exit foundry.code.report
+        exit fornax.code.report
         edge review -> exit
     "##;
 
@@ -87,7 +87,7 @@ async fn runs_an_llm_node_with_raw_schema_and_transform() {
         .run(
             &mut context,
             TypedValue {
-                schema: "foundry.code.task".to_owned(),
+                schema: "fornax.code.task".to_owned(),
                 value: json!({ "task_id": "t1" }),
             },
         )

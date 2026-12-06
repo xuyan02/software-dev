@@ -169,7 +169,7 @@ fn a_fetch_takes_the_branch_again_when_it_moved_under_the_walk() {
 /// transfer used to read such a move as "the listing I am reading is no longer the
 /// one I started from" - the listing of the whole repository was taken again, page by
 /// page and name by name, and the transfer failed once that had happened `MAX_RELISTS`
-/// times. Foundry prepares every task with a `clone` or a `fetch` of a project
+/// times. Fornax prepares every task with a `clone` or a `fetch` of a project
 /// repository whose tasks push their own branches all the time, so that protection
 /// turned the common case into the slow path and into failed tasks.
 ///
@@ -178,7 +178,7 @@ fn a_fetch_takes_the_branch_again_when_it_moved_under_the_walk() {
 /// it. What a fetch promises is the ref listing it read, though: a ref left at the
 /// value an earlier transfer wrote tells its caller that the remote is at a commit it
 /// is not at, and one that was never written tells it that the remote does not have the
-/// branch (`agent-runtime` prepares a Foundry task by testing for that file). The
+/// branch (`agent-runtime` prepares a Fornax task by testing for that file). The
 /// branch is therefore taken again on its own:
 ///
 /// - the listing of every record is read once, although `other` moved;
@@ -254,7 +254,7 @@ fn a_branch_another_client_moved_under_the_walk_is_taken_again_on_its_own() {
 /// the walk it took for the first branch it left returned `Ok` and the branches behind
 /// that one were never taken again at all, so they kept the value an earlier transfer wrote
 /// (or had no ref at all). Both are read as the remote by `agent-runtime`, which prepares a
-/// Foundry task by testing whether `refs/remotes/origin/<branch>` exists: a ref left behind
+/// Fornax task by testing whether `refs/remotes/origin/<branch>` exists: a ref left behind
 /// says the remote is at that commit, and no ref says the remote does not have the branch.
 ///
 /// The listing of every record is still not walked once for each branch: one walk answers
@@ -364,9 +364,11 @@ fn a_fetch_names_the_branches_a_server_without_a_branch_scope_keeps_moving() {
         None,
         "a ref was pointed at a tip no transfer carried"
     );
+    // The pass's first transfer, and the [`MAX_RELISTS`] takes again it is allowed: the
+    // budget counts every take, the first one included.
     assert_eq!(
         first_pages.lock().unwrap().len(),
-        6,
+        5,
         "the walk of the listing of every record was not taken again within its budget"
     );
 }
@@ -467,7 +469,7 @@ fn a_fetch_completes_the_branches_a_shared_remote_creates_under_its_repairs() {
 /// A remote that does that - a `serve` whose refs are recomputed per request, a
 /// third-party implementation, or a shared remote whose other clients keep creating
 /// branches - decides how long `fetch` / `clone` runs, and the pass never returns: `fetch`
-/// is a step of every Foundry prepare, and a `clone` that never returns also never drops
+/// is a step of every Fornax prepare, and a `clone` that never returns also never drops
 /// `CloneCleanup`, the only thing that reclaims the directory it made.
 ///
 /// The pass therefore has a budget of its own, and running out of it is an error naming the
@@ -520,5 +522,206 @@ fn a_fetch_whose_remote_keeps_naming_branches_runs_out_of_transfers() {
         reads > 20,
         "the pass read the refs {reads} times: it ended before its own budget rather than \
          running it out"
+    );
+}
+
+/// A transfer whose record listing is not scoped points every branch its listing names
+/// (`finish` gives `point_at_listing` no scope), so the refs it leaves are not the ref of
+/// the branch it was taken for: a completion pass that updated its map of
+/// `refs/remotes/origin/*` for that branch alone kept every other branch at the value the
+/// pass started with, although the transfer had just pointed them. Those branches were
+/// then pending to [`not_at_the_remote`], so the pass took one more transfer of the listing
+/// of every record for each of them - and with more branches left than the walk budget, a
+/// fetch whose refs were all the remote's ended as an error naming branches that were
+/// already pointed. That is the state any remote without a branch-scoped listing puts a
+/// fetch in (an older server, or a local remote, which always answers with the whole
+/// record tree), so the fix is in the pass and not in the transport.
+#[test]
+fn a_fetch_does_not_retake_the_branches_one_whole_listing_transfer_pointed() {
+    let origin_dir = TempDir::new().unwrap();
+    let origin = Repository::init(origin_dir.path()).unwrap();
+    origin.create_technical_system("on-main").unwrap();
+    origin.add_all().unwrap();
+    let before = origin.commit_index("on main", false).unwrap();
+    // Branches a shared remote has one of per task, all of them at `before` as an earlier
+    // transfer left them here.
+    let mut branches = Vec::new();
+    for index in 0..6 {
+        let branch = format!("code/task-{index}");
+        origin.branch_create(&branch).unwrap();
+        branches.push(branch);
+    }
+    origin.create_technical_system("pushed-later").unwrap();
+    origin.add_all().unwrap();
+    let after = origin.commit_index("pushed later", false).unwrap();
+
+    let mut listing = origin.branch_names("main").unwrap();
+    listing.sort();
+    listing.dedup();
+    let mut served = BTreeMap::new();
+    for relative in &listing {
+        if let Some(bytes) = origin.record_bytes(relative).unwrap() {
+            served.insert(relative.clone(), bytes);
+        }
+    }
+    // The first transfer reads the refs before every branch moved, the walk of the listing
+    // of every record moves them, and the repair that follows reads the state it left: one
+    // transfer of that listing answers for all six branches at once.
+    let state = |tip: CommitHash| {
+        let mut refs = vec![("main".to_owned(), after)];
+        refs.extend(branches.iter().map(|branch| (branch.clone(), tip)));
+        refs
+    };
+    let (address, first_pages) = whole_listing_moving_remote(
+        vec![state(before), state(after), state(after)],
+        listing,
+        served,
+    );
+    let temp = TempDir::new().unwrap();
+    let url = format!("http://{address}/repo");
+    let repo = open_with_remote(temp.path(), &url);
+    repo.set_ref("refs/remotes/origin/main", after).unwrap();
+    for branch in &branches {
+        repo.set_ref(&format!("refs/remotes/origin/{branch}"), before)
+            .unwrap();
+    }
+
+    arche_client::fetch(&repo).unwrap();
+
+    assert_eq!(
+        *first_pages.lock().unwrap(),
+        vec![None, None],
+        "the pass took the listing of every record again for branches the first repair had \
+         already pointed"
+    );
+    assert_eq!(
+        repo.ref_hash("refs/remotes/origin/main").unwrap(),
+        Some(after)
+    );
+    for branch in &branches {
+        assert_eq!(
+            repo.ref_hash(&format!("refs/remotes/origin/{branch}"))
+                .unwrap(),
+            Some(after),
+            "{branch} was pointed by the repair transfer and then taken for pending again"
+        );
+    }
+}
+
+/// `prune_remote_refs` removes the refs a transfer's listing no longer names, so a pass may
+/// not keep them as pointed in its map: a branch the remote deletes and recreates at the
+/// same tip under one pass - and the pass reads the recreated branch through a transfer
+/// taken for another one, which skips its ref - would be judged ready while its ref file is
+/// gone. A missing `refs/remotes/origin/<branch>` is read by `agent-runtime` as "the remote
+/// does not have this branch", so the fetch would end `Ok` in exactly the state the
+/// completion pass exists to rule out; the branch is taken again here.
+#[test]
+fn a_fetch_points_a_branch_the_remote_deleted_and_recreated_under_one_pass() {
+    let origin_dir = TempDir::new().unwrap();
+    let origin = Repository::init(origin_dir.path()).unwrap();
+    origin.create_technical_system("on-main").unwrap();
+    origin.add_all().unwrap();
+    let main_before = origin.commit_index("on main", false).unwrap();
+    origin.branch_create("x").unwrap();
+    origin.checkout("x", false).unwrap();
+    origin.create_technical_system("on-x").unwrap();
+    origin.add_all().unwrap();
+    let x_tip = origin.commit_index("on x", false).unwrap();
+    origin.checkout("main", false).unwrap();
+    origin.branch_create("other").unwrap();
+    origin.checkout("other", false).unwrap();
+    origin.create_technical_system("on-other").unwrap();
+    origin.add_all().unwrap();
+    let other_before = origin.commit_index("on other", false).unwrap();
+    origin.create_technical_system("pushed-later").unwrap();
+    origin.add_all().unwrap();
+    let other_after = origin.commit_index("pushed later", false).unwrap();
+    origin.checkout("main", false).unwrap();
+    origin.create_technical_system("on-main-again").unwrap();
+    origin.add_all().unwrap();
+    let main_after = origin.commit_index("main again", false).unwrap();
+
+    let mut listing = origin.branch_names("main").unwrap();
+    listing.extend(origin.branch_names("x").unwrap());
+    listing.extend(origin.branch_names("other").unwrap());
+    listing.sort();
+    listing.dedup();
+    let mut served = BTreeMap::new();
+    for relative in &listing {
+        if let Some(bytes) = origin.record_bytes(relative).unwrap() {
+            served.insert(relative.clone(), bytes);
+        }
+    }
+    let scoped = BTreeMap::from([
+        ("main".to_owned(), origin.branch_names("main").unwrap()),
+        ("x".to_owned(), origin.branch_names("x").unwrap()),
+        ("other".to_owned(), origin.branch_names("other").unwrap()),
+    ]);
+    let (address, first_pages) = stepping_remote(
+        vec![
+            vec![
+                ("main".to_owned(), main_before),
+                ("other".to_owned(), other_before),
+                ("x".to_owned(), x_tip),
+            ],
+            // The first transfer's walk moves `other` and leaves `x` and `main` where the
+            // pages were computed from, so the refs it points are the ones it carried.
+            vec![
+                ("main".to_owned(), main_before),
+                ("other".to_owned(), other_after),
+                ("x".to_owned(), x_tip),
+            ],
+            // The repair taken for `other` reads a ref listing the remote no longer names
+            // `x` in: its ref is pruned, and `main` moved while that walk was reading.
+            vec![
+                ("main".to_owned(), main_after),
+                ("other".to_owned(), other_after),
+            ],
+            // `x` is back at the tip the pass's map still has, named by a listing read by
+            // the repair taken for `main` - which points `main` and skips `x`.
+            vec![
+                ("main".to_owned(), main_after),
+                ("other".to_owned(), other_after),
+                ("x".to_owned(), x_tip),
+            ],
+        ],
+        listing,
+        scoped,
+        served,
+    );
+    let temp = TempDir::new().unwrap();
+    let url = format!("http://{address}/repo");
+    let repo = open_with_remote(temp.path(), &url);
+    repo.set_ref("refs/remotes/origin/main", main_before)
+        .unwrap();
+    repo.set_ref("refs/remotes/origin/other", other_before)
+        .unwrap();
+    repo.set_ref("refs/remotes/origin/x", x_tip).unwrap();
+
+    arche_client::fetch(&repo).unwrap();
+
+    assert_eq!(
+        *first_pages.lock().unwrap(),
+        vec![
+            None,
+            Some("other".to_owned()),
+            Some("main".to_owned()),
+            Some("x".to_owned())
+        ],
+        "the branch the remote deleted and recreated under the pass was not taken again"
+    );
+    assert_eq!(
+        repo.ref_hash("refs/remotes/origin/x").unwrap(),
+        Some(x_tip),
+        "the ref of a branch the remote names was left at the value the pass started with, \
+         which the prune had removed from disk"
+    );
+    assert_eq!(
+        repo.ref_hash("refs/remotes/origin/main").unwrap(),
+        Some(main_after)
+    );
+    assert_eq!(
+        repo.ref_hash("refs/remotes/origin/other").unwrap(),
+        Some(other_after)
     );
 }

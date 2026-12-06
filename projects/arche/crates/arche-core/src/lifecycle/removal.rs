@@ -12,7 +12,7 @@ use crate::util::UseOfADirectory;
 /// name is then emptied ([`take_the_directory_away`]). What a kill in between leaves is such a name,
 /// collected by [`sweep_taken_back`] - and never a `.arche` that lost part of itself. That
 /// distinction is the whole of the rule: a `.arche` is a repository, a claim a rerun may fill, or
-/// damage ([`occupancy`]), and only the middle one may be filled again - a tree emptied in place
+/// damage ([`crate::lifecycle::claim::Occupancy`]), and only the middle one may be filled again - a tree emptied in place
 /// passes through the third state for the length of the removal, so a removal killed in that window
 /// leaves a directory whose contents are a prefix of the repository in readdir order, and no rerun
 /// can tell what to do with it.
@@ -119,13 +119,13 @@ fn a_name_no_tree_is_standing_on(root: &Path) -> PathBuf {
 /// there whole or not at all, and a removal killed while it empties the moved tree leaves a marked
 /// tree for [`sweep_taken_back`] instead of a `.arche` that lost a prefix of its contents. That state
 /// is what this exists for - a `.arche` that kept its head ref but lost `init.lock` reads as
-/// [`Occupancy::Damaged`], `claim` answers `already exists` about it, and the error a failed build
+/// [`crate::lifecycle::claim::Occupancy::Damaged`], `claim` answers `already exists` about it, and the error a failed build
 /// returns asks the caller to run the same command again.
 ///
 /// A directory that cannot be marked or moved is a directory this removal did not take: the error says
 /// so and nothing of the tree is removed, so what the caller finds is the left `.arche` with the names
-/// it had, which is what says whether a rerun may fill it ([`Initialisation::take_back`],
-/// [`CloneLeftover::take_back`]). The removal that moved the directory away and then failed to empty
+/// it had, which is what says whether a rerun may fill it ([`crate::lifecycle::claim::Initialisation::take_back`],
+/// [`crate::lifecycle::clone::CloneLeftover::take_back`]). The removal that moved the directory away and then failed to empty
 /// the moved tree answers that error as well - the `.arche` is gone by then, and the name it was moved
 /// to is what the next [`sweep_taken_back`] collects.
 ///
@@ -194,7 +194,7 @@ pub(crate) fn take_the_directory_away(dir: &Path) -> Result<()> {
 /// tree a removal decided to destroy.
 ///
 /// Called where a `.arche` is claimed ([`crate::lifecycle::claim::Initialisation::claim`]) and where a root
-/// that is not a repository is opened ([`Repository::open`], in the branch that refuses it - a removal that
+/// that is not a repository is opened ([`crate::object::repo::Repository::open`], in the branch that refuses it - a removal that
 /// was killed leaves no `.arche` at all, so an entry that refused a root with no `.arche` first would never
 /// reach this), which are the two steps a rerun of the command that was killed takes: what a removal killed
 /// half way left stops outliving the next command in the same directory. Opening a repository that has an

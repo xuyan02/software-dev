@@ -67,7 +67,7 @@ fn accessors_are_value_based() {
 
 #[test]
 fn reads_nested_object_fields() {
-    let name = Value::string("foundry");
+    let name = Value::string("fornax");
 
     let mut project = Object::new();
     project.set("name", name);
@@ -78,7 +78,7 @@ fn reads_nested_object_fields() {
     let root = Value::object(root);
 
     let path = Path::parse("project.name").unwrap();
-    assert_eq!(root.get(&path).unwrap().as_str(), Some("foundry"));
+    assert_eq!(root.get(&path).unwrap().as_str(), Some("fornax"));
 }
 
 #[test]
@@ -104,13 +104,35 @@ fn round_trips_json() {
         "status": "failed",
         "count": 3,
         "items": [1, 2, 3],
-        "project": {"name": "foundry"}
+        "project": {"name": "fornax"}
     });
 
     let value = Value::from_json(&input).unwrap();
     let output = value.to_json().unwrap();
 
     assert_eq!(output, input);
+}
+
+#[test]
+fn floats_round_trip_as_floats() {
+    // `1.0` and `1` are different JSON numbers. `Value::number` normalizes an integral float to
+    // the integer representation, so the JSON boundary keeps the float arm as it is: otherwise
+    // `to_json` could never reproduce the input it was given.
+    let input = json!({"ratio": 1.0, "half": 0.5});
+    let value = Value::from_json(&input).unwrap();
+    assert_eq!(value.to_json().unwrap(), input);
+
+    // The representation is not what the number is: an integral float still equals the integer
+    // it denotes and still reads through the accessors as that number.
+    let one = Value::from_json(&json!(1.0)).unwrap();
+    assert_eq!(one, Value::number(1.0));
+    assert_eq!(one.as_i64(), Some(1));
+    assert_eq!(one.as_f64(), Some(1.0));
+
+    // Equal values keep their own representation, so they write different JSON: what
+    // `from_json` built stays `1.0`, and what `Value::number` normalized writes `1`.
+    assert_eq!(one.to_json().unwrap(), json!(1.0));
+    assert_eq!(Value::number(1.0).to_json().unwrap(), json!(1));
 }
 
 #[test]
@@ -199,7 +221,10 @@ fn path_can_address_arbitrary_keys() {
             .and_then(|value| value.as_str().map(str::to_owned)),
         Some("zero".to_owned())
     );
-    assert!(Path::parse("0").unwrap().segments() == [PathSegment::Index(0)]);
+    assert_eq!(
+        Path::parse("0").unwrap().segments(),
+        &[PathSegment::Index(0)][..]
+    );
 }
 
 #[test]

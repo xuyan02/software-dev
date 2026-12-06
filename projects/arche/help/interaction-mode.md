@@ -15,20 +15,26 @@ interaction-mode
     medium。
 
   写法：
-    - commands 只列根 command，不列子命令；引用根命令时子命令隐式可用。
+    - `--command` 只列根 command，不列子命令；引用根命令时子命令隐式可用。
     - 这些 qname 只是字符串：`arche check interaction` 不解析它们，拼错的、已删除的、
       指向子命令或别的交互系统的 qname 都会被静默接受。写之前用
       `arche show <qname> --format json` 确认它是本系统里的根 command。
     - 一次性多步向导用 command + Flow，不建 mode。
-    - 不设 exit、children、prompts。
+    - 不设 exit、children、prompts 等额外字段；持续提示只写 `--prompt-text`。
 
   创建：
     arche create interaction-mode --parent interaction/system/<system> --name shell \
       --display-name "Shell 模式" \
-      --position "持续接受命令。" --prompt-text "foundry> " \
+      --position "持续接受命令。" --prompt-text "fornax> " \
       --command interaction/system/<system>/command/task \
       --command interaction/system/<system>/command/issue
 
   更新：
-    arche update <mode> --prompt-text "foundry> " --command <根命令>
+    # --command 是整表替换：记录里只剩这一条命令，创建时给的其它根命令会消失，
+    # 要保留就必须全部重写。
+    arche update <mode> --prompt-text "fornax> " --command <根命令>
+    # 保留 task 与 issue 两个根命令的写法：
+    arche update <mode> --prompt-text "fornax> " \
+      --command interaction/system/<system>/command/task \
+      --command interaction/system/<system>/command/issue
 

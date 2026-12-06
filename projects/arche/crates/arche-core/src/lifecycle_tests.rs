@@ -43,10 +43,10 @@ pub(crate) fn a_clone_lease_of(dir: &Path) -> CloneLease {
     }
 }
 
-/// The inode behind a path: a lease name is published by *replacing* the name with a new file
-/// ([`take_lock_file`]), so a name that still names the same inode is a name no take of this
-/// crate took over - and one that names another inode is a name that was taken over or published
-/// over.
+/// The inode behind a path: a lease name is published by *replacing* the name with a new
+/// file ([`take_lock_file`](crate::util::take_lock_file)), so a name that still names the same
+/// inode is a name no take of this crate took over - and one that names another inode is a
+/// name that was taken over or published over.
 fn inode(path: &Path) -> u64 {
     use std::os::unix::fs::MetadataExt;
     fs::metadata(path)
@@ -115,7 +115,8 @@ fn a_lease_taken_over_stops_saying_the_clone_finished() {
 /// directory that was being filled right then, and the one consumer of that answer removes the
 /// `.arche` it is handed.
 ///
-/// What a takeover comes back with is the directory's claim ([`CloneLeftover`]), so the
+/// What a takeover comes back with is the directory's claim
+/// ([`CloneLeftover`](crate::lifecycle::clone::CloneLeftover)), so the
 /// directory is nobody else's while it is emptied: an initialisation that starts there in
 /// between is answered [`ClaimOfADirectory::HeldByAnotherInitialisation`], which is the answer
 /// the build filling it gives as well.

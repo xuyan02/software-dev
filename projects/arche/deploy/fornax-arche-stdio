@@ -1,0 +1,149 @@
+#!/bin/sh
+# Forced command for Arche SSH access.
+#
+# The authorized_keys entry embeds the allowed repository:
+#   command="/usr/local/bin/fornax-arche-stdio '/srv/arche' 'project'",no-port-forwarding,no-agent-forwarding,no-pty ssh-ed25519 AAAA...
+#
+# A third argument "admin" makes the key an admin key: the session it starts may move a
+# protected branch, the same pushes the HTTP admin token allows. It is the only way an
+# SSH session can be the admin - the client's command is checked below and cannot ask for
+# it - so the entry that carries it is a policy decision that belongs to the host:
+#   command="/usr/local/bin/fornax-arche-stdio '/srv/arche' 'project' admin",... ssh-ed25519 AAAA...
+#
+# The client sends:
+#   arche serve --stdio --root <repo-path>
+#
+# The repository is checked here, as the service account this command runs as and
+# right before the server opens it: "the directory exists" is not enough (an empty
+# directory passes that and then fails to open), and the producer of the key line
+# cannot judge it - AuthorizedKeysCommandUser is a different, low-privilege
+# account (deploy/fornax-arche-authorized-keys).
+
+set -eu
+
+# This command is the account's shell running after authentication, so its stderr
+# goes down the session to the client - sshd does not write session output to
+# syslog. An operator looking at the host after an agent reports "cannot
+# connect" would find nothing, so this script's failures are also written to the
+# auth log, with the same mechanism fornax-arche-authorized-keys uses (that
+# script runs in sshd's log path by nature of being AuthorizedKeysCommand; this
+# one does not). Look it up with `journalctl -t fornax-arche-stdio` or
+# `grep fornax-arche-stdio /var/log/auth.log`.
+#
+# The auth log is read as the host's account of what it decided, so a record is
+# one line the host wrote. Part of a message comes from the far end - the
+# SSH_ORIGINAL_COMMAND and the path the client asked for are the client's bytes,
+# and any holder of a key can send whatever it likes - so those characters are
+# made printable, the length is capped, and only then is the line printed and
+# logged: a newline would append a record that looks like one of ours (a forged
+# refusal, for instance), a carriage return moves the cursor over the line in a
+# terminal, and a long value lets a client fill the log. The server reduces
+# client messages the same way before they reach a line
+# (crates/arche-server/src/stdio.rs).
+
+# >>> The checks the deploy test runs (deploy/tests/arche-stdio-args.sh sources this
+# >>> block verbatim, so a change to the rules below is a change to what that case runs).
+loggable() {
+    # <tab>, <CR> and <LF> become spaces (they end or shift the record), the rest
+    # of the control range is dropped, and the value is capped.
+    printf '%.512s' "$(printf '%s' "$1" | tr '\r\n\t' '   ' | tr -d '\000-\010\013\014\016-\037\177')"
+}
+
+warn() {
+    message=$(loggable "$1")
+    printf 'fornax-arche-stdio: %s\n' "$message" >&2
+    if command -v logger >/dev/null 2>&1; then
+        # Through stdin, so a message is never read as a format string.
+        printf '%s\n' "$message" | logger -t fornax-arche-stdio -p auth.warning 2>/dev/null || true
+    fi
+}
+
+# The one command this account runs is `arche serve --stdio --root <path>`.
+#
+# Which repository a session names, from the command line sshd put in
+# `SSH_ORIGINAL_COMMAND`: this prints the repository name and returns 0 when it is this
+# key's repository, and refuses with the message and the status the session gets
+# otherwise (64: not the one command this account runs, 77: not this key's repository).
+# It is a function so that the rules can be run without sshd -
+# `deploy/tests/arche-stdio-args.sh` sources this block and feeds it the strings a
+# session would carry - and it prints nothing but the repository name, so the caller
+# owns what else the session writes.
+#
+# The path is not split into shell words here. `set -- $original` split it at its
+# spaces - a repository root with a space in it is what install.sh accepts and
+# deploy/README.md documents - and expanded `*`, `?` and `[` against the service
+# account's working directory, so the value compared against the allowlist was
+# neither what the client sent nor a path. The words before the path are a fixed
+# prefix, so what follows it is the path, byte for byte. The client hands the path over
+# as one argument and quotes nothing (`crates/arche-client/src/transport/ssh.rs`,
+# `remote_root_arg`), so this is the same value on both sides: a quoted path is a
+# different value here and is refused, and the client never sends one.
+arche_stdio_repository() {
+    command_line=$1
+    root=$2
+    key_repository=$3
+    requested=""
+    case "$command_line" in
+        "arche serve --stdio --root "*) requested=${command_line#"arche serve --stdio --root "} ;;
+    esac
+    if [ -z "$requested" ]; then
+        warn "unsupported command: $command_line"
+        return 64
+    fi
+
+    case "$requested" in
+        "$root"/*) repo=${requested#"$root"/} ;;
+        /*) repo=${requested#/} ;;
+        *) repo=$requested ;;
+    esac
+
+    if [ "$repo" != "$key_repository" ]; then
+        warn "repository not allowed: $requested (this key is for '$key_repository')"
+        return 77
+    fi
+    printf '%s\n' "$repo"
+}
+# <<< end of the checks the deploy test runs
+
+repos_root=${1:-}
+allowed_repo=${2:-}
+mode=${3:-}
+if [ -z "$repos_root" ] || [ -z "$allowed_repo" ]; then
+    warn "missing repos root or repository"
+    exit 64
+fi
+
+original=${SSH_ORIGINAL_COMMAND:-}
+repo=$(arche_stdio_repository "$original" "$repos_root" "$allowed_repo") || exit $?
+
+# The server opens the repository with `Repository::open`, which needs `.arche/`:
+# judge the directory the way it will be used, the same way the control plane does
+# before it writes a key line (services/control-plane/src/arche_ssh.rs).
+repository=$repos_root/$allowed_repo
+if [ ! -d "$repository/.arche" ]; then
+    warn "$repository is not an Arche repository (no .arche directory); create it with: arche init $repository"
+    exit 78
+fi
+
+case "$mode" in
+    "") set -- ;;
+    admin) set -- --admin ;;
+    *)
+        warn "unknown mode '$mode'; the forced command carries 'admin' or nothing"
+        exit 64
+        ;;
+esac
+
+# The server is run as a child instead of `exec`-ing it: a repository that cannot
+# be opened (ACLs changed under the operator, a format this binary no longer
+# reads) fails inside `arche serve`, after the checks above, and a replaced shell
+# would leave no process here to write the auth log - the client would report
+# "cannot connect" and the host nothing. stdin, stdout and stderr are inherited,
+# so the session is otherwise unchanged; the detail still goes to the client and
+# the auth log gets the exit status.
+status=0
+/usr/local/bin/arche serve --stdio --root "$repository" "$@" || status=$?
+if [ "$status" -ne 0 ]; then
+    warn "arche serve exited with status $status for $repository (its stderr went down the session to the client)"
+fi
+exit "$status"

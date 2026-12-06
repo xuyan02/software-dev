@@ -350,3 +350,49 @@ fn two_clones_of_one_directory_do_not_take_each_others_repository_away() {
         assert_eq!(kept.head_commit().unwrap(), main, "round {round}");
     }
 }
+
+/// The transfer a clone starts from is taken by `clone_from` itself, not by
+/// `fetch_branches`, so nothing else puts the command's name on the failure of that
+/// transfer: a listing that keeps losing the names it gave ended a clone with a message
+/// naming neither `clone` nor the branch, which reads as a `fetch` that nobody asked for
+/// (`pull` and `clone` are the callers `carry` is shared by). The name is on the first
+/// transfer for the same reason it is on `fetch`'s and `transfer_carrying`'s.
+#[test]
+fn a_clone_names_the_records_a_fresh_listing_keeps_losing() {
+    let tip = CommitHash(Hash32::sha256(b"a tip this clone never reads"));
+    let (address, listings) = vanishing_remote(format!("main\t{}\n", tip.to_hex()));
+    let url = format!("http://{address}/repo");
+    let temp = TempDir::new().unwrap();
+    let dir = temp.path().join("clone");
+
+    let error = arche_client::clone_from(&url, &dir, Some("main"))
+        .expect_err("a remote that keeps losing the names it listed");
+
+    let message = format!("{error:#}");
+    assert!(
+        message.contains("clone:"),
+        "the failure does not name the command that asked: {message}"
+    );
+    assert!(
+        !message.contains("fetch:"),
+        "a clone failure is reported as a fetch one: {message}"
+    );
+    assert!(
+        message.contains(&address.to_string()),
+        "the failure does not name the remote: {message}"
+    );
+    assert!(
+        message.contains("symbols/"),
+        "the failure does not name a record that is gone: {message}"
+    );
+    assert!(
+        message.contains("taken again 4 times"),
+        "the failure does not say how often the listing was taken again: {message}"
+    );
+    // One listing, and the [`MAX_RELISTS`] the message names taken again.
+    assert_eq!(
+        listings.load(std::sync::atomic::Ordering::SeqCst),
+        5,
+        "the transfer did not take the listing again as often as the message says"
+    );
+}

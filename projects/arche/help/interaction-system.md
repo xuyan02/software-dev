@@ -84,7 +84,7 @@ top_level  Vec<ObjectHash>
     interaction/system/task/page/task-detail
     interaction/system/task/dialog/confirm-start
   反例：把 panel 放进 top_level；把 CLI 子命令放进 top_level；漏掉某个 page。
-  约束：top_level 必须包含全部 page；对象类型必须与 medium 一致。
+  约束：top_level 必须包含全部 page 和 dialog；对象类型必须与 medium 一致。
 
 entry  SymbolHash
   含义：用户启动系统时进入的那个交互对象。
@@ -101,7 +101,8 @@ entry  SymbolHash
 不保留的字段：
 
   display_name    与 RequirementSystem 一一对应，直接使用需求系统的 display_name
-  position        需求系统已有 position；重复一段概述没有写作标准
+  position        与 RequirementSystem 一一对应，不重复需求系统的定位；需要说明
+                  形态时用 medium，具体对象的作用写在各级交互对象的 position
   app_form        属于需求系统；交互系统只关心 medium
   users           从需求系统派生；元素和 Flow 自己引用用户
   modules         属于需求空间
@@ -119,8 +120,8 @@ entry  SymbolHash
     - requirement_system 存在且是 RequirementSystem
     - requirement_system 与 name 对应同一个需求系统
     - medium 是 ui 或 cli
-    - top_level 包含全部 page
-    - top_level 类型与 medium 一致
+    - top_level 包含全部 page 和 dialog（设计约定，检查器不检查是否漏放）
+    - top_level 成员类型与 medium 一致
     - entry 存在且属于当前系统
 
 示例：

@@ -10,7 +10,7 @@ use anyhow::{Context, Result, bail};
 
 use crate::util::{lock_file, lock_path, write_atomic};
 
-use super::codec::{decode_comments, encode_comments};
+use super::codec::{decode_comments, decode_comments_as_recorded, encode_comments};
 use super::merge::merge_comments;
 use super::{Comment, CommentFilter, comment_on_branch, next_id, now};
 
@@ -52,7 +52,7 @@ impl CommentStore {
         let now = now();
         self.update(|comments| {
             let comment = Comment {
-                id: next_id(comments),
+                id: next_id(comments)?,
                 branch: branch.to_owned(),
                 target: target.to_owned(),
                 body: body.to_owned(),
@@ -145,22 +145,33 @@ impl CommentStore {
         })
     }
 
-    /// Bring a cleared comment back.
+    /// Bring a cleared comment back, on `branch`.
     ///
+    /// The comment is judged by the branch it is recorded under (`branch_is_visible`), the rule
+    /// the listings and [`Self::clear`] use: an id another branch's table holds is
+    /// refused instead of being changed, so a workspace cannot restore a comment it cannot
+    /// even list.
     /// `deleted` is the state written last, like every other field
-    /// ([`reconcile`]), so a tombstone is not permanent: it is what one workspace
+    /// (reconcile), so a tombstone is not permanent: it is what one workspace
     /// wrote, and a newer write overrides it. That is what this is - a change of the
     /// record with a stamp strictly newer than the tombstone
     /// ([`next_stamp`], so a restore in the same second still wins), which the next
     /// push carries to the other side - and it is why an accidental or hostile
     /// `clear` no longer erases a review comment from every copy of the store with
     /// no way back.
-    pub fn restore(&self, id: u64, by: &str) -> Result<Comment> {
+    pub fn restore(&self, branch: &str, id: u64, by: &str) -> Result<Comment> {
         self.update(|comments| {
             let comment = comments
                 .iter_mut()
                 .find(|comment| comment.id == id)
                 .with_context(|| format!("comment {id} not found"))?;
+            // The branch is judged here, in the same locked read-modify-write as the change:
+            // an id is global to the table, and a merge of another end's table can renumber
+            // it ([`super::merge::merge_comments`]), so a check made against an earlier read
+            // would guard a comment that is not the one this write lands on.
+            if !comment_on_branch(comment, branch) {
+                bail!("comment {id} is not on branch {branch}");
+            }
             comment.deleted = false;
             comment.updated_at = next_stamp(comment.updated_at);
             comment.updated_by = by.to_owned();
@@ -168,7 +179,9 @@ impl CommentStore {
         })
     }
 
-    pub fn resolve(&self, id: u64, conclusion: &str, agent: &str) -> Result<Comment> {
+    /// Mark a comment of `branch` resolved, recording `conclusion` and the `agent` that wrote
+    /// it.
+    pub fn resolve(&self, branch: &str, id: u64, conclusion: &str, agent: &str) -> Result<Comment> {
         let conclusion = conclusion.trim();
         if conclusion.is_empty() {
             bail!("comment conclusion must not be empty");
@@ -182,6 +195,10 @@ impl CommentStore {
                 .iter_mut()
                 .find(|comment| comment.id == id)
                 .with_context(|| format!("comment {id} not found"))?;
+            // Judged with the write, for the reason [`Self::restore`] gives.
+            if !comment_on_branch(comment, branch) {
+                bail!("comment {id} is not on branch {branch}");
+            }
             comment.resolved = true;
             comment.conclusion = conclusion.to_owned();
             comment.resolved_by = agent.to_owned();
@@ -202,14 +219,14 @@ impl CommentStore {
     /// must be renumbered around ids already assigned by the server (push).
     ///
     /// There is one rule for a comment both sides already have: the record keeps
-    /// the state written last ([`reconcile`]). Two rules - the remote copy always
+    /// the state written last (reconcile). Two rules - the remote copy always
     /// wins, or the local copy always wins - are both wrong, because neither side
     /// is the newest everywhere: a `fetch` during a review would revert a local
     /// `resolve`/`clear` that has not been pushed yet, and a `pull` after another
     /// workspace closed a comment would never carry that resolution here. The
     /// store's `updated_at` is what both commands write on every change and what
     /// travels with the record, so it is the judgement the merge was missing; the
-    /// stamps themselves are bounded by [`MAX_CLOCK_SKEW`], so a peer cannot win
+    /// stamps themselves are bounded by [`crate::comment::MAX_CLOCK_SKEW`], so a peer cannot win
     /// that judgement for ever.
     ///
     /// A merge that changes nothing is a read: it takes no writer lock and writes
@@ -221,7 +238,7 @@ impl CommentStore {
     pub fn merge(&self, bytes: &[u8], remote_authoritative: bool) -> Result<Vec<u8>> {
         let incoming = decode_comments(bytes)?;
         let (current, before) = self.load_bytes()?;
-        let (merged, changed) = merge_comments(current, &incoming, remote_authoritative);
+        let (merged, changed) = merge_comments(current, &incoming, remote_authoritative)?;
         if !changed {
             // The table the merge produced is the one the file already holds, so the bytes
             // that were read are its answer: encoding it again is the whole table, and the
@@ -229,10 +246,9 @@ impl CommentStore {
             // drops the answer.
             return Ok(before.unwrap_or_else(|| encode_comments(&merged)));
         }
-        drop(merged);
         self.update(|comments| {
             let (merged, _) =
-                merge_comments(std::mem::take(comments), &incoming, remote_authoritative);
+                merge_comments(std::mem::take(comments), &incoming, remote_authoritative)?;
             *comments = merged;
             Ok(encode_comments(comments))
         })
@@ -278,7 +294,10 @@ impl CommentStore {
                 return Err(error).with_context(|| format!("read {}", self.path.display()));
             }
         };
-        Ok((decode_comments(&bytes)?, Some(bytes)))
+        // Read as recorded, not as a claim from another end: what this store wrote has to
+        // come back as it wrote it for a change to be newer than the state it replaces
+        // ([`decode_comments_as_recorded`]).
+        Ok((decode_comments_as_recorded(&bytes)?, Some(bytes)))
     }
 
     pub(super) fn load(&self) -> Result<Vec<Comment>> {
@@ -308,7 +327,7 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
-    use crate::comment::fixtures::store;
+    use crate::comment::fixtures::{comment, store};
 
     /// A merge that changes nothing publishes nothing: no writer lock is taken (so a
     /// read-only checkout can import a store it already has), and the file is not
@@ -328,14 +347,43 @@ mod tests {
         let mut lock_permissions = fs::metadata(&store.lock).unwrap().permissions();
         lock_permissions.set_readonly(true);
         fs::set_permissions(&store.lock, lock_permissions).unwrap();
+        // A checkout is read-only when the directory cannot take a new name either: a
+        // publish is a `rename` into it, so the write bits on the directory are what would
+        // let a merge that wrongly published something leave a file behind. (A test running
+        // as root can write anyway, which is why the assertion below is about what the merge
+        // *did*, not about whether the kernel refused it.)
+        use std::os::unix::fs::PermissionsExt;
         let directory = fs::metadata(temp.path()).unwrap().permissions();
-        fs::set_permissions(temp.path(), directory).unwrap();
+        let writable = directory.mode();
+        let mut read_only = directory.clone();
+        read_only.set_mode(writable & !0o222);
+        fs::set_permissions(temp.path(), read_only).unwrap();
+
+        let tmp = temp.path().join("tmp");
+        let names = |dir: &Path| -> Vec<std::ffi::OsString> {
+            let mut names: Vec<_> = fs::read_dir(dir)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .collect();
+            names.sort();
+            names
+        };
+        let staged = names(&tmp);
 
         let bytes = encode_comments(std::slice::from_ref(&added));
         let merged = store.merge(&bytes, true).unwrap();
         assert_eq!(merged, bytes);
         let after = fs::metadata(&store.path).unwrap().modified().unwrap();
         assert_eq!(before, after, "a zero-change merge rewrote the store");
+        assert_eq!(
+            names(&tmp),
+            staged,
+            "a zero-change merge left a temporary file behind"
+        );
+
+        let mut restore = fs::metadata(temp.path()).unwrap().permissions();
+        restore.set_mode(writable);
+        fs::set_permissions(temp.path(), restore).unwrap();
     }
 
     /// A push writes the server's store back, and the answer is the state from the
@@ -353,7 +401,9 @@ mod tests {
         // What the server answers: the store it merged the push into.
         let answer = encode_comments(std::slice::from_ref(&comment));
         // The resolve written while that request was in flight.
-        let resolved = store.resolve(comment.id, "已完成", "developer").unwrap();
+        let resolved = store
+            .resolve("main", comment.id, "已完成", "developer")
+            .unwrap();
         assert!(resolved.resolved);
 
         store.merge(&answer, true).unwrap();
@@ -368,6 +418,38 @@ mod tests {
             "the answer reverted a resolve made while the push was in flight: {comments:?}"
         );
         assert_eq!(kept.conclusion, "已完成");
+    }
+
+    /// A comment is changed by the branch it is recorded under, the rule the listings and
+    /// `clear` use: an id another branch's table holds is refused instead of being changed,
+    /// and the refusal is made against the table the change is written to.
+    #[test]
+    fn a_change_of_a_comment_of_another_branch_is_refused() {
+        let temp = TempDir::new().unwrap();
+        let store = store(&temp);
+        let added = store
+            .add("main", "technical/app", "needs work", "reviewer")
+            .unwrap();
+
+        let error = store
+            .restore("topic", added.id, "developer")
+            .expect_err("a comment of another branch was restored");
+        assert!(
+            format!("{error:#}").contains("is not on branch topic"),
+            "{error:#}"
+        );
+        let error = store
+            .resolve("topic", added.id, "已完成", "developer")
+            .expect_err("a comment of another branch was resolved");
+        assert!(
+            format!("{error:#}").contains("is not on branch topic"),
+            "{error:#}"
+        );
+
+        // Neither change reached the table.
+        let kept = store.load().unwrap();
+        assert_eq!(kept.len(), 1);
+        assert!(!kept[0].deleted && !kept[0].resolved);
     }
 
     /// Every change to the store is a read-modify-write of one whole file, so
@@ -440,5 +522,30 @@ mod tests {
                 .any(|comment| comment.id == meanwhile.id && comment.body == "during the push"),
             "the answer dropped a comment added while the push was in flight: {comments:?}"
         );
+    }
+
+    /// An id is read out of the table verbatim, so the largest one there is can be in
+    /// it - another end wrote it, or the file is damaged. A new comment cannot be
+    /// numbered after it: the answer is an error, not a panic (debug) or a wrap to
+    /// zero (release), and the table the failed add read stays as it was.
+    #[test]
+    fn an_add_after_the_last_id_reports_the_exhausted_space_instead_of_panicking() {
+        let temp = TempDir::new().unwrap();
+        let store = store(&temp);
+        let last = comment(u64::MAX, "last", false);
+        store.save(std::slice::from_ref(&last)).unwrap();
+
+        let error = store
+            .add("main", "technical/app", "next", "reviewer")
+            .unwrap_err();
+        let error = format!("{error:#}");
+        assert!(
+            error.contains(&u64::MAX.to_string()),
+            "the add did not report the exhausted id space: {error}"
+        );
+
+        let comments = store.load().unwrap();
+        assert_eq!(comments.len(), 1, "{comments:?}");
+        assert_eq!(comments[0].id, u64::MAX);
     }
 }

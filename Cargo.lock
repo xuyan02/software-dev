@@ -669,16 +669,16 @@ dependencies = [
 ]
 
 [[package]]
-name = "foundry-adapter-git"
+name = "fornax-adapter-git"
 version = "0.1.0"
 
 [[package]]
-name = "foundry-adapter-memory"
+name = "fornax-adapter-memory"
 version = "0.1.0"
 dependencies = [
  "async-trait",
- "foundry-app",
- "foundry-domain",
+ "fornax-app",
+ "fornax-domain",
  "serde_json",
  "sha2",
  "time",
@@ -688,23 +688,23 @@ dependencies = [
 ]
 
 [[package]]
-name = "foundry-adapter-policy"
+name = "fornax-adapter-policy"
 version = "0.1.0"
 dependencies = [
- "foundry-app",
- "foundry-domain",
+ "fornax-app",
+ "fornax-domain",
  "uuid",
 ]
 
 [[package]]
-name = "foundry-adapter-postgres"
+name = "fornax-adapter-postgres"
 version = "0.1.0"
 dependencies = [
  "async-trait",
- "foundry-agent-runtime",
- "foundry-app",
- "foundry-domain",
- "foundry-shared",
+ "fornax-agent-runtime",
+ "fornax-app",
+ "fornax-domain",
+ "fornax-shared",
  "serde",
  "serde_json",
  "sha2",
@@ -716,14 +716,14 @@ dependencies = [
 ]
 
 [[package]]
-name = "foundry-adapter-storage"
+name = "fornax-adapter-storage"
 version = "0.1.0"
 dependencies = [
- "foundry-domain",
+ "fornax-domain",
 ]
 
 [[package]]
-name = "foundry-agent-runtime"
+name = "fornax-agent-runtime"
 version = "0.1.0"
 dependencies = [
  "async-trait",
@@ -744,16 +744,16 @@ dependencies = [
 ]
 
 [[package]]
-name = "foundry-agentd"
+name = "fornax-agentd"
 version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
  "clap",
- "foundry-adapter-postgres",
- "foundry-agent-runtime",
- "foundry-domain",
- "foundry-shared",
+ "fornax-adapter-postgres",
+ "fornax-agent-runtime",
+ "fornax-domain",
+ "fornax-shared",
  "graph-lang",
  "libc",
  "linux-capsule",
@@ -764,19 +764,19 @@ dependencies = [
 ]
 
 [[package]]
-name = "foundry-api-http"
+name = "fornax-api-http"
 version = "0.1.0"
 dependencies = [
  "arche-core",
  "async-trait",
  "axum",
- "foundry-adapter-memory",
- "foundry-adapter-policy",
- "foundry-api-mcp",
- "foundry-app",
- "foundry-domain",
- "foundry-shared",
- "foundry-web",
+ "fornax-adapter-memory",
+ "fornax-adapter-policy",
+ "fornax-api-mcp",
+ "fornax-app",
+ "fornax-domain",
+ "fornax-shared",
+ "fornax-web",
  "http-body-util",
  "rand_core 0.6.4",
  "serde",
@@ -793,23 +793,23 @@ dependencies = [
 ]
 
 [[package]]
-name = "foundry-api-mcp"
+name = "fornax-api-mcp"
 version = "0.1.0"
 dependencies = [
- "foundry-app",
- "foundry-domain",
+ "fornax-app",
+ "fornax-domain",
  "serde",
  "serde_json",
  "uuid",
 ]
 
 [[package]]
-name = "foundry-app"
+name = "fornax-app"
 version = "0.1.0"
 dependencies = [
  "argon2",
  "async-trait",
- "foundry-domain",
+ "fornax-domain",
  "rand_core 0.6.4",
  "serde",
  "serde_json",
@@ -822,7 +822,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "foundry-cli"
+name = "fornax-cli"
 version = "0.1.0"
 dependencies = [
  "anyhow",
@@ -832,7 +832,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "foundry-control-plane"
+name = "fornax-control-plane"
 version = "0.1.0"
 dependencies = [
  "anyhow",
@@ -840,14 +840,14 @@ dependencies = [
  "async-trait",
  "axum",
  "base64 0.22.1",
- "foundry-adapter-memory",
- "foundry-adapter-policy",
- "foundry-adapter-postgres",
- "foundry-agent-runtime",
- "foundry-api-http",
- "foundry-app",
- "foundry-domain",
- "foundry-shared",
+ "fornax-adapter-memory",
+ "fornax-adapter-policy",
+ "fornax-adapter-postgres",
+ "fornax-agent-runtime",
+ "fornax-api-http",
+ "fornax-app",
+ "fornax-domain",
+ "fornax-shared",
  "jsonwebtoken",
  "reqwest",
  "ring",
@@ -862,7 +862,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "foundry-domain"
+name = "fornax-domain"
 version = "0.1.0"
 dependencies = [
  "async-trait",
@@ -878,7 +878,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "foundry-shared"
+name = "fornax-shared"
 version = "0.1.0"
 dependencies = [
  "serde",
@@ -889,10 +889,10 @@ dependencies = [
 ]
 
 [[package]]
-name = "foundry-web"
+name = "fornax-web"
 version = "0.1.0"
 dependencies = [
- "foundry-domain",
+ "fornax-domain",
  "serde",
  "serde_json",
  "time",
@@ -900,7 +900,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "foundry-worker"
+name = "fornax-worker"
 version = "0.1.0"
 dependencies = [
  "anyhow",

@@ -261,7 +261,8 @@ fn built_in_help_covers_objects_and_fields() {
     assert!(user.contains("写法："));
     assert!(user.contains("人物设定约束"));
     assert!(user.contains("arche help requirement"));
-    assert!(user.contains("arche update <user-qname>"));
+    assert!(user.contains("arche update <qname>"));
+    assert!(!user.contains("<user-qname>"));
     assert!(user.contains("假想使用者"));
     assert!(user.contains("不是真实人物"));
     assert!(user.contains("禁止使用真实人物"));
@@ -467,9 +468,10 @@ fn arche() -> Command {
 
 /// Run one `arche` command in `dir`, assert it succeeded, and answer its stdout.
 ///
-/// Every test that drives the CLI goes through this (or [`arche_status`] when the exit
-/// status is the thing under test): one command run has one meaning here, so a case cannot
-/// pass with an exit status its own call site no longer checks.
+/// This is the shape a new case should use: the command runs in `dir`, its status is
+/// asserted where the command runs, and only stdout reaches the case. Some tests drive
+/// `arche()` themselves because they inspect the status or stderr ([`arche_status`] is the
+/// same thing without the assertion); this helper does not promise to cover those.
 fn arche_in(dir: &std::path::Path, args: &[&str]) -> String {
     let output = arche_status(dir, args);
     assert!(output.status.success(), "{args:?}: {output:?}");
@@ -618,6 +620,9 @@ fn a_batch_update_replaces_a_reference_list_instead_of_appending() {
 }
 
 /// A temporary repository, initialised, as every CLI case starts.
+///
+/// Pair it with [`arche_in`]: `let temp = initialized_repo(); let run = |args| arche_in(temp.path(), args);`
+/// New cases use this instead of repeating the `TempDir` + `init` prologue themselves.
 fn initialized_repo() -> TempDir {
     let temp = TempDir::new().unwrap();
     let init = arche().arg("init").arg(temp.path()).output().unwrap();
@@ -1888,7 +1893,7 @@ fn pull_discard_resets_the_branch_and_worktree_to_remote() {
     assert_eq!(local.trim(), remote.trim());
 }
 
-/// A branch the remote deleted - Foundry deletes one after every merge - has no
+/// A branch the remote deleted - Fornax deletes one after every merge - has no
 /// remote tip to discard the local branch to. `fetch` drops the remote-tracking ref
 /// of a branch the remote no longer lists, so that ref being absent is the answer
 /// "the remote does not have this branch", not a failed read: `pull --discard` says
@@ -2833,8 +2838,8 @@ fn interaction_surfaces_and_flow_directory_round_trip() {
         "interaction/system/platform/page/home",
     ]);
 
-    let check = run(&["check", "interaction"]);
-    assert!(check.trim().is_empty(), "{check}");
+    let diagnostics = run(&["check", "interaction"]);
+    assert!(diagnostics.trim().is_empty(), "{diagnostics}");
 
     let page = run(&["show", "interaction/system/platform/page/home"]);
     assert!(page.contains("filters"), "{page}");
@@ -2916,7 +2921,7 @@ fn interaction_cli_elements_use_hierarchical_qnames() {
         "--position",
         "交互式命令行",
         "--prompt-text",
-        "foundry> ",
+        "fornax> ",
     ]);
     run(&[
         "update",
@@ -2925,8 +2930,8 @@ fn interaction_cli_elements_use_hierarchical_qnames() {
         "interaction/system/cli/command/issue",
     ]);
 
-    let check = run(&["check", "interaction"]);
-    assert!(check.trim().is_empty(), "{check}");
+    let diagnostics = run(&["check", "interaction"]);
+    assert!(diagnostics.trim().is_empty(), "{diagnostics}");
     let parent = run(&["show", "interaction/system/cli/command/issue"]);
     assert!(
         parent.contains("interaction/system/cli/command/issue/list"),
@@ -3597,4 +3602,527 @@ fn a_flow_naming_another_systems_element_is_reported() {
             && reported.contains("interaction/system/admin"),
         "a cross-system element was accepted: {reported}"
     );
+}
+
+/// The repeated interaction flags are whole-table replacements, not appends.
+///
+/// A case that changes one entry without repeating the others must lose them: the help
+/// pages say so, and this is the running evidence that the implementation still does it.
+#[test]
+fn repeated_interaction_flags_replace_the_whole_list() {
+    let temp = initialized_repo();
+    let run = |args: &[&str]| arche_in(temp.path(), args);
+
+    run(&[
+        "create",
+        "requirement-system",
+        "--name",
+        "platform",
+        "--display-name",
+        "平台",
+    ]);
+    run(&[
+        "create",
+        "interaction-system",
+        "--name",
+        "platform",
+        "--requirement-system",
+        "requirement/system/platform",
+        "--medium",
+        "ui",
+    ]);
+    let page = "interaction/system/platform/page/home";
+    run(&[
+        "create",
+        "interaction-page",
+        "--parent",
+        "interaction/system/platform",
+        "--name",
+        "home",
+        "--display-name",
+        "首页",
+        "--position",
+        "显示首页",
+    ]);
+    run(&["update", "interaction/system/platform", "--entry", page]);
+
+    let table = format!("{page}/element/tasks");
+    run(&[
+        "create",
+        "interaction-table",
+        "--parent",
+        page,
+        "--name",
+        "tasks",
+        "--display-name",
+        "任务表格",
+        "--position",
+        "展示任务",
+        "--column",
+        "任务",
+        "--column",
+        "状态",
+        "--column",
+        "执行者",
+        "--data-description",
+        "当前项目的任务。",
+    ]);
+    run(&["update", &table, "--column", "任务", "--column", "状态"]);
+    let shown = run(&["show", &table, "--format", "json"]);
+    assert!(
+        shown.contains(r#"\"columns\":[\"任务\",\"状态\"]"#),
+        "{shown}"
+    );
+    assert!(!shown.contains("执行者"), "{shown}");
+
+    let editor = format!("{page}/element/notes");
+    run(&[
+        "create",
+        "interaction-rich-text-editor",
+        "--parent",
+        page,
+        "--name",
+        "notes",
+        "--display-name",
+        "任务说明富文本编辑器",
+        "--position",
+        "编辑任务说明",
+        "--label",
+        "任务说明",
+        "--toolbar",
+        "bold",
+        "--toolbar",
+        "italic",
+        "--toolbar",
+        "link",
+    ]);
+    run(&["update", &editor, "--toolbar", "bold"]);
+    let shown = run(&["show", &editor, "--format", "json"]);
+    assert!(shown.contains(r#"\"toolbar\":[\"bold\"]"#), "{shown}");
+    assert!(!shown.contains("italic"), "{shown}");
+
+    let menu = format!("{page}/menu/actions");
+    run(&[
+        "create",
+        "interaction-menu",
+        "--parent",
+        page,
+        "--name",
+        "actions",
+        "--display-name",
+        "更多操作菜单",
+        "--position",
+        "打开操作",
+        "--note",
+        "快捷键 Ctrl+K",
+        "--note",
+        "空列表时不显示",
+    ]);
+    run(&["update", &menu, "--note", "新增说明"]);
+    let shown = run(&["show", &menu, "--format", "json"]);
+    assert!(shown.contains(r#""notes":"新增说明""#), "{shown}");
+    assert!(!shown.contains("快捷键"), "{shown}");
+}
+
+/// `--command` on a mode replaces the whole command table.
+#[test]
+fn a_mode_update_replaces_the_whole_command_table() {
+    let temp = initialized_repo();
+    let run = |args: &[&str]| arche_in(temp.path(), args);
+
+    run(&[
+        "create",
+        "requirement-system",
+        "--name",
+        "cli",
+        "--display-name",
+        "CLI",
+    ]);
+    run(&[
+        "create",
+        "interaction-system",
+        "--name",
+        "cli",
+        "--requirement-system",
+        "requirement/system/cli",
+        "--medium",
+        "cli",
+    ]);
+    for name in ["task", "issue"] {
+        run(&[
+            "create",
+            "interaction-command",
+            "--parent",
+            "interaction/system/cli",
+            "--name",
+            name,
+            "--display-name",
+            name,
+            "--position",
+            "管理对象",
+        ]);
+    }
+    let mode = "interaction/system/cli/mode/shell";
+    run(&[
+        "create",
+        "interaction-mode",
+        "--parent",
+        "interaction/system/cli",
+        "--name",
+        "shell",
+        "--display-name",
+        "Shell 模式",
+        "--position",
+        "持续接受命令",
+        "--prompt-text",
+        "fornax> ",
+        "--command",
+        "interaction/system/cli/command/task",
+        "--command",
+        "interaction/system/cli/command/issue",
+    ]);
+
+    run(&[
+        "update",
+        mode,
+        "--command",
+        "interaction/system/cli/command/task",
+    ]);
+    let shown = run(&["show", mode, "--format", "json"]);
+    assert!(
+        shown.contains(r#"\"commands\":[\"interaction/system/cli/command/task\"]"#),
+        "{shown}"
+    );
+    assert!(!shown.contains("command/issue"), "{shown}");
+}
+
+/// Every interaction element page's create -> check -> show path, including the
+/// `.../element/` naming under a tooltip parent.
+#[test]
+fn interaction_element_kinds_create_check_and_show() {
+    let temp = initialized_repo();
+    let run = |args: &[&str]| arche_in(temp.path(), args);
+
+    run(&[
+        "create",
+        "requirement-system",
+        "--name",
+        "platform",
+        "--display-name",
+        "平台",
+    ]);
+    run(&[
+        "create",
+        "interaction-system",
+        "--name",
+        "platform",
+        "--requirement-system",
+        "requirement/system/platform",
+        "--medium",
+        "ui",
+    ]);
+    let page = "interaction/system/platform/page/home";
+    run(&[
+        "create",
+        "interaction-page",
+        "--parent",
+        "interaction/system/platform",
+        "--name",
+        "home",
+        "--display-name",
+        "首页",
+        "--position",
+        "显示首页",
+    ]);
+    run(&["update", "interaction/system/platform", "--entry", page]);
+
+    let button = format!("{page}/element/save");
+    run(&[
+        "create",
+        "interaction-button",
+        "--parent",
+        page,
+        "--name",
+        "save",
+        "--display-name",
+        "保存按钮",
+        "--position",
+        "保存表单",
+        "--text",
+        "保存",
+    ]);
+    let tooltip = format!("{page}/tooltip/save-hint");
+    run(&[
+        "create",
+        "interaction-tooltip",
+        "--parent",
+        page,
+        "--name",
+        "save-hint",
+        "--display-name",
+        "保存提示",
+        "--position",
+        "说明保存的含义",
+        "--anchor",
+        &button,
+    ]);
+
+    // Each object is created without its own required field, so the check below has one
+    // diagnostic per kind to report.
+    let avatar = format!("{page}/element/avatar");
+    run(&[
+        "create",
+        "interaction-avatar",
+        "--parent",
+        page,
+        "--name",
+        "avatar",
+        "--display-name",
+        "当前用户头像",
+    ]);
+    let badge = format!("{page}/element/unread");
+    run(&[
+        "create",
+        "interaction-badge",
+        "--parent",
+        page,
+        "--name",
+        "unread",
+        "--display-name",
+        "未读徽标",
+    ]);
+    let chart = format!("{page}/element/releases");
+    run(&[
+        "create",
+        "interaction-chart",
+        "--parent",
+        page,
+        "--name",
+        "releases",
+        "--display-name",
+        "发布次数折线图",
+    ]);
+    let checkbox = format!("{page}/element/terms");
+    run(&[
+        "create",
+        "interaction-checkbox",
+        "--parent",
+        page,
+        "--name",
+        "terms",
+        "--display-name",
+        "服务条款同意复选框",
+    ]);
+    let link = format!("{page}/element/details");
+    run(&[
+        "create",
+        "interaction-link",
+        "--parent",
+        page,
+        "--name",
+        "details",
+        "--display-name",
+        "查看详情链接",
+    ]);
+    // `--page-size 0` is accepted and written, and the check reads it as "not set".
+    let pagination = format!("{page}/element/pages");
+    run(&[
+        "create",
+        "interaction-pagination",
+        "--parent",
+        page,
+        "--name",
+        "pages",
+        "--display-name",
+        "任务分页器",
+        "--position",
+        "翻页",
+        "--page-size",
+        "0",
+    ]);
+    // A tooltip host names its child under `.../element/` as well.
+    let tooltip_link = format!("{tooltip}/element/details");
+    run(&[
+        "create",
+        "interaction-link",
+        "--parent",
+        &tooltip,
+        "--name",
+        "details",
+        "--display-name",
+        "查看详情链接",
+        "--position",
+        "打开提示中的详情",
+        "--text",
+        "查看详情",
+    ]);
+
+    let diagnostics = check(temp.path(), &["check", "interaction"]);
+    for expected in [
+        "avatar.position: must not be empty",
+        "unread.properties.text: missing for kind badge",
+        "releases.properties.chart_type: missing for kind chart",
+        "terms.properties.label: missing for kind checkbox",
+        "details.properties.text: missing for kind link",
+        "pages.properties.page_size: missing for kind pagination",
+    ] {
+        assert!(diagnostics.contains(expected), "{expected}: {diagnostics}");
+    }
+
+    let updates: [(&str, &[&str]); 6] = [
+        (avatar.as_str(), &["--position", "显示当前用户头像"]),
+        (
+            badge.as_str(),
+            &["--position", "显示未读数", "--text", "未读"],
+        ),
+        (
+            chart.as_str(),
+            &[
+                "--position",
+                "按周展示发布次数",
+                "--chart-type",
+                "line",
+                "--data-description",
+                "每周发布次数。",
+            ],
+        ),
+        (
+            checkbox.as_str(),
+            &[
+                "--position",
+                "确认已阅读条款",
+                "--label",
+                "我已阅读并同意服务条款",
+            ],
+        ),
+        (
+            link.as_str(),
+            &["--position", "打开详情", "--text", "查看详情"],
+        ),
+        (pagination.as_str(), &["--page-size", "20"]),
+    ];
+    for (qname, flags) in updates {
+        let mut args = vec!["update", qname];
+        args.extend_from_slice(flags);
+        run(&args);
+    }
+
+    let diagnostics = check(temp.path(), &["check", "interaction"]);
+    assert!(diagnostics.trim().is_empty(), "{diagnostics}");
+
+    for (qname, expected) in [
+        (&avatar, "显示当前用户头像"),
+        (&badge, "未读"),
+        (&chart, "每周发布次数"),
+        (&checkbox, "我已阅读并同意服务条款"),
+        (&link, "查看详情"),
+        (
+            &tooltip_link,
+            "interaction/system/platform/page/home/tooltip/save-hint/element/details",
+        ),
+    ] {
+        let shown = run(&["show", qname, "--format", "json"]);
+        assert!(shown.contains(expected), "{qname}: {shown}");
+    }
+}
+
+/// The two SSH wrappers decide what a key can open, and the clone/push case above skips
+/// them (its `ssh` shim runs `serve --stdio` directly). These cases run the shipped
+/// scripts, so the refusal statuses and the forced-command line the host relies on are
+/// exercised where they are produced.
+#[test]
+fn ssh_wrappers_refuse_foreign_repositories_and_carry_the_admin_mode() {
+    let deploy = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../deploy");
+    let stdio = deploy.join("fornax-arche-stdio");
+    let authorized_keys = deploy.join("fornax-arche-authorized-keys");
+    let temp = TempDir::new().unwrap();
+    let repos = temp.path().join("repos");
+    fs::create_dir_all(repos.join("project/.arche")).unwrap();
+    fs::create_dir_all(repos.join("empty")).unwrap();
+
+    let stdio_run = |allowed: &str, command_line: &str| {
+        Command::new("sh")
+            .arg(&stdio)
+            .arg(&repos)
+            .arg(allowed)
+            .env("SSH_ORIGINAL_COMMAND", command_line)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap()
+    };
+
+    let permitted = stdio_run(
+        "project",
+        &format!(
+            "arche serve --stdio --root {}",
+            repos.join("project").display()
+        ),
+    );
+    // The wrapper starts `/usr/local/bin/arche`, which the test host does not have; the
+    // status still proves the repository checks were passed rather than refused.
+    assert!(
+        !matches!(permitted.status.code(), Some(64 | 77 | 78)),
+        "{permitted:?}"
+    );
+
+    let refused = stdio_run(
+        "project",
+        &format!(
+            "arche serve --stdio --root {}",
+            repos.join("empty").display()
+        ),
+    );
+    assert_eq!(refused.status.code(), Some(77), "{refused:?}");
+
+    let not_a_repository = stdio_run(
+        "empty",
+        &format!(
+            "arche serve --stdio --root {}",
+            repos.join("empty").display()
+        ),
+    );
+    assert_eq!(
+        not_a_repository.status.code(),
+        Some(78),
+        "{not_a_repository:?}"
+    );
+
+    let unsupported = stdio_run("project", "arche serve --stdio");
+    assert_eq!(unsupported.status.code(), Some(64), "{unsupported:?}");
+
+    let config = temp.path().join("config");
+    fs::create_dir_all(&config).unwrap();
+    fs::write(config.join("repos-root"), format!("{}\n", repos.display())).unwrap();
+    fs::write(
+        config.join("keys"),
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIBexample project admin\n\
+         ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAICexample project\n",
+    )
+    .unwrap();
+    let key_line = |key: &str| {
+        Command::new("sh")
+            .arg(&authorized_keys)
+            .args(["fornax-arche", "ssh-ed25519", key])
+            .env("ARCHE_CONFIG_DIR", &config)
+            .env_remove("ARCHE_KEY_MAP")
+            .env_remove("ARCHE_REPOS_ROOT")
+            .output()
+            .unwrap()
+    };
+
+    let admin = key_line("AAAAC3NzaC1lZDI1NTE5AAAAIBexample");
+    assert!(admin.status.success(), "{admin:?}");
+    let admin_line = String::from_utf8(admin.stdout).unwrap();
+    assert!(
+        admin_line.contains(r#"command="/usr/local/bin/fornax-arche-stdio"#),
+        "{admin_line}"
+    );
+    assert!(admin_line.contains("'project' admin\""), "{admin_line}");
+    assert_eq!(admin_line.lines().count(), 1, "{admin_line}");
+
+    let client = key_line("AAAAC3NzaC1lZDI1NTE5AAAAICexample");
+    assert!(client.status.success(), "{client:?}");
+    let client_line = String::from_utf8(client.stdout).unwrap();
+    assert!(client_line.contains(r#"'project'""#), "{client_line}");
+    assert!(!client_line.contains("'project' admin"), "{client_line}");
 }

@@ -53,7 +53,11 @@ fn source_fetch_uses_a_normal_git_directory() {
     );
     let ignore = fs::read_to_string(workspace.path().join(".gitignore")).unwrap();
     assert!(ignore.lines().any(|line| line.trim() == ".arche/"));
-    repo.source_status().unwrap();
+    assert_eq!(
+        repo.source_status().unwrap().trim(),
+        "",
+        "the .gitignore arche wrote itself is reported as an uncommitted change"
+    );
 }
 
 #[test]
@@ -312,4 +316,325 @@ fn an_edit_moves_every_reference_that_points_at_what_it_changed() {
         }
     }
     assert!(checked > 0, "the table holds no references to check");
+}
+
+/// Run git in `dir`; a refusal fails the test with git's own message.
+fn git_in(dir: &Path, args: &[&str]) {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&output.stderr).trim()
+    );
+}
+
+/// Run git in `dir` and return what it wrote.
+fn git_out(dir: &Path, args: &[&str]) -> String {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&output.stderr).trim()
+    );
+    String::from_utf8(output.stdout).unwrap()
+}
+
+/// A source repository: one commit on `main`, and a `feature` branch whose commit adds
+/// `feature.txt` on top of it.
+fn source_with_a_feature_branch() -> TempDir {
+    let source = TempDir::new().unwrap();
+    git_in(source.path(), &["init", "--quiet"]);
+    git_in(source.path(), &["symbolic-ref", "HEAD", "refs/heads/main"]);
+    git_in(source.path(), &["config", "user.email", "test@example.com"]);
+    git_in(source.path(), &["config", "user.name", "Tester"]);
+    fs::write(source.path().join("README.md"), "source\n").unwrap();
+    git_in(source.path(), &["add", "README.md"]);
+    git_in(source.path(), &["commit", "-q", "-m", "initial"]);
+    git_in(source.path(), &["checkout", "-q", "-b", "feature"]);
+    fs::write(source.path().join("feature.txt"), "feature\n").unwrap();
+    git_in(source.path(), &["add", "feature.txt"]);
+    git_in(source.path(), &["commit", "-q", "-m", "feature"]);
+    git_in(source.path(), &["checkout", "-q", "main"]);
+    source
+}
+
+/// An arche workspace recording `source` as its source URL, with the bare cache a
+/// linked layout is materialised from and no `.git` of its own yet.
+fn workspace_with_a_source_cache(source: &Path, workspace: &Path) -> Repository {
+    let repo = Repository::init(workspace).unwrap();
+    repo.set_source_url(source.to_str().unwrap()).unwrap();
+    drop(repo);
+    let repo = Repository::open(workspace).unwrap();
+    git_in(
+        workspace,
+        &[
+            "clone",
+            "--quiet",
+            "--bare",
+            source.to_str().unwrap(),
+            ".arche/source.git",
+        ],
+    );
+    repo
+}
+
+/// The workspace's `.git` pointer file, after the migration replaced a linked pointer
+/// with a normal git directory.
+#[test]
+fn a_landed_source_worktree_points_back_at_the_workspace() {
+    let source = source_with_a_feature_branch();
+    let workspace = TempDir::new().unwrap();
+    let repo = workspace_with_a_source_cache(source.path(), workspace.path());
+
+    assert_eq!(repo.source_worktree().unwrap(), workspace.path());
+    assert_eq!(
+        fs::read_to_string(workspace.path().join("README.md")).unwrap(),
+        "source\n"
+    );
+
+    let admin = workspace.path().join(".arche/source.git/worktrees/root");
+    let pointer = fs::read_to_string(admin.join("gitdir")).unwrap();
+    let pointer = admin.join(pointer.trim());
+    assert_eq!(
+        fs::canonicalize(&pointer).ok(),
+        fs::canonicalize(workspace.path().join(".git")).ok(),
+        "{} does not resolve to the workspace's .git",
+        pointer.display()
+    );
+    let listed = git_out(workspace.path(), &["worktree", "list", "--porcelain"]);
+    assert!(
+        !listed.contains("prunable"),
+        "git worktree list calls the source worktree prunable:\n{listed}"
+    );
+    git_in(workspace.path(), &["worktree", "prune"]);
+    assert!(
+        admin.join("HEAD").is_file(),
+        "git worktree prune removed the admin directory the workspace's .git points at"
+    );
+    git_in(workspace.path(), &["rev-parse", "HEAD"]);
+}
+
+/// Fetch, then check out: the flow `help/source.md` documents has to work with the
+/// exclude rule arche just wrote, while a change the user made still refuses it.
+#[test]
+fn a_fetched_source_can_be_checked_out_and_reports_clean() {
+    let source = source_with_a_feature_branch();
+    let workspace = TempDir::new().unwrap();
+    let repo = Repository::init(workspace.path()).unwrap();
+    repo.set_source_url(source.path().to_str().unwrap())
+        .unwrap();
+    drop(repo);
+    let repo = Repository::open(workspace.path()).unwrap();
+    repo.source_fetch().unwrap();
+
+    let ignore = fs::read_to_string(workspace.path().join(".gitignore")).unwrap();
+    assert!(ignore.lines().any(|line| line.trim() == ".arche/"));
+    assert_eq!(
+        repo.source_status().unwrap().trim(),
+        "",
+        "the exclude rule arche wrote itself is reported as an uncommitted change"
+    );
+
+    let main = git_out(workspace.path(), &["rev-parse", "HEAD"]);
+    repo.source_checkout("feature").unwrap();
+    assert_eq!(
+        fs::read_to_string(workspace.path().join("feature.txt")).unwrap(),
+        "feature\n"
+    );
+    assert_eq!(
+        repo.source_changes(Some(main.trim())).unwrap(),
+        "A\tfeature.txt\n",
+        "source changes did not report what the checkout brought"
+    );
+
+    fs::write(workspace.path().join("README.md"), "edited\n").unwrap();
+    let error = repo.source_checkout("main").unwrap_err().to_string();
+    assert!(error.contains("uncommitted changes"), "{error}");
+    fs::write(workspace.path().join("README.md"), "source\n").unwrap();
+
+    // A `.gitignore` edit that goes beyond arche's own rule is the user's change.
+    let mut ignore = fs::read_to_string(workspace.path().join(".gitignore")).unwrap();
+    ignore.push_str("node_modules/\n");
+    fs::write(workspace.path().join(".gitignore"), ignore).unwrap();
+    let error = repo.source_checkout("main").unwrap_err().to_string();
+    assert!(
+        error.contains("uncommitted changes"),
+        "a user's own .gitignore edit did not refuse the checkout: {error}"
+    );
+    assert!(
+        repo.source_status().unwrap().contains(".gitignore"),
+        "a user's own .gitignore edit is missing from source status"
+    );
+}
+
+/// A linked layout whose workspace moved to a commit no fetched ref names: the
+/// migration has to carry that commit over, not switch the files to a fetched branch.
+#[test]
+fn migrating_a_linked_source_keeps_the_commit_the_workspace_is_on() {
+    let source = source_with_a_feature_branch();
+    let workspace = TempDir::new().unwrap();
+    let repo = workspace_with_a_source_cache(source.path(), workspace.path());
+    repo.source_worktree().unwrap();
+    assert!(workspace.path().join(".git").is_file());
+    // The exclude rule committed, so the worktree is clean by plain `git status` as well:
+    // what refuses this migration is the commit, not arche's own `.gitignore`.
+    git_in(workspace.path(), &["add", ".gitignore"]);
+    git_in(
+        workspace.path(),
+        &[
+            "-c",
+            "user.email=test@example.com",
+            "-c",
+            "user.name=Tester",
+            "commit",
+            "-q",
+            "-m",
+            "arche exclude",
+        ],
+    );
+
+    fs::write(workspace.path().join("local.txt"), "local\n").unwrap();
+    git_in(workspace.path(), &["add", "local.txt"]);
+    git_in(
+        workspace.path(),
+        &[
+            "-c",
+            "user.email=test@example.com",
+            "-c",
+            "user.name=Tester",
+            "commit",
+            "-q",
+            "-m",
+            "local",
+        ],
+    );
+    let head = git_out(workspace.path(), &["rev-parse", "HEAD"]);
+
+    repo.source_fetch().unwrap();
+
+    assert!(
+        workspace.path().join(".git").is_dir(),
+        "the linked pointer was not replaced by a normal git directory"
+    );
+    assert_eq!(
+        git_out(workspace.path(), &["rev-parse", "HEAD"]),
+        head,
+        "the migration moved the workspace off its commit"
+    );
+    assert_eq!(
+        fs::read_to_string(workspace.path().join("local.txt")).unwrap(),
+        "local\n"
+    );
+    assert!(
+        !workspace.path().join(".arche/source.git").exists(),
+        "the cache the linked layout used is still there"
+    );
+    assert_eq!(repo.source_status().unwrap().trim(), "");
+    repo.source_checkout("feature").unwrap();
+}
+
+/// A migration that cannot carry the workspace's commit fails with the pointer, HEAD
+/// and files it found - never with `.git` already replaced and the files switched to a
+/// fetched branch.
+#[test]
+fn a_migration_that_cannot_carry_the_commit_leaves_the_linked_layout_alone() {
+    let source = source_with_a_feature_branch();
+    let workspace = TempDir::new().unwrap();
+    let repo = workspace_with_a_source_cache(source.path(), workspace.path());
+    repo.source_worktree().unwrap();
+    // Committed, so plain `git status` is clean too: what this migration refuses is the
+    // commit it cannot carry, not arche's own `.gitignore`.
+    git_in(workspace.path(), &["add", ".gitignore"]);
+    git_in(
+        workspace.path(),
+        &[
+            "-c",
+            "user.email=test@example.com",
+            "-c",
+            "user.name=Tester",
+            "commit",
+            "-q",
+            "-m",
+            "arche exclude",
+        ],
+    );
+
+    fs::write(workspace.path().join("local.txt"), "local\n").unwrap();
+    git_in(workspace.path(), &["add", "local.txt"]);
+    git_in(
+        workspace.path(),
+        &[
+            "-c",
+            "user.email=test@example.com",
+            "-c",
+            "user.name=Tester",
+            "commit",
+            "-q",
+            "-m",
+            "local",
+        ],
+    );
+    let head = git_out(workspace.path(), &["rev-parse", "HEAD"]);
+    let pointer = fs::read_to_string(workspace.path().join(".git")).unwrap();
+    let local = fs::read_to_string(workspace.path().join("local.txt")).unwrap();
+    // The commit is there, the file it contains is not: carrying it over is refused, and
+    // that is known before the linked pointer is touched.
+    let blob = git_out(workspace.path(), &["rev-parse", "HEAD:local.txt"]);
+    let blob = blob.trim();
+    let object = workspace.path().join(format!(
+        ".arche/source.git/objects/{}/{}",
+        &blob[..2],
+        &blob[2..]
+    ));
+    fs::remove_file(&object).unwrap();
+
+    let error = repo.source_fetch().unwrap_err().to_string();
+    assert!(
+        error.contains(head.trim()),
+        "the failure does not name the commit it could not carry: {error}"
+    );
+
+    assert!(
+        workspace.path().join(".git").is_file(),
+        "the migration replaced the linked pointer before it had the commit"
+    );
+    assert_eq!(
+        fs::read_to_string(workspace.path().join(".git")).unwrap(),
+        pointer
+    );
+    assert_eq!(git_out(workspace.path(), &["rev-parse", "HEAD"]), head);
+    assert_eq!(
+        fs::read_to_string(workspace.path().join("local.txt")).unwrap(),
+        local
+    );
+    assert!(
+        workspace
+            .path()
+            .join(".arche/source.git/worktrees/root")
+            .is_dir()
+    );
+    let staged = fs::read_dir(workspace.path().join(".arche"))
+        .unwrap()
+        .filter_map(|entry| entry.ok())
+        .any(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with("source-migrate")
+        });
+    assert!(
+        !staged,
+        "the failed migration left its staging directory behind"
+    );
+    repo.source_worktree().unwrap();
 }

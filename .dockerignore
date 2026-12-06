@@ -1,11 +1,11 @@
 # The build context is the repository root (`Dockerfile:1`) and the builder copies whole
-# directories (`COPY projects/foundry ./projects/foundry`), so this file is the only filter
+# directories (`COPY projects/fornax ./projects/fornax`), so this file is the only filter
 # between a developer's machine and the image: what it does not exclude is sent to the
 # builder and kept in its cache.
 .git
 **/target
 **/node_modules
-projects/foundry/web/workflow-editor/dist
+projects/fornax/web/workflow-editor/dist
 
 # Local-only state and secrets, mirroring the "these never leave this machine" part of
 # `.gitignore`: `.env` carries the database and provider credentials, `data/` and

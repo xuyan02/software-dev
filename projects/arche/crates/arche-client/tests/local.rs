@@ -2,6 +2,7 @@
 //! already on this disk, and what it still refuses to point at.
 //!
 //! The stub remotes and helpers are in `common`.
+
 mod common;
 
 use arche_core::Repository;

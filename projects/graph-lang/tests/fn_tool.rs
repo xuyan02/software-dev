@@ -29,7 +29,7 @@ async fn fn_node_can_call_a_tool() {
     let path = PathBuf::from("/tmp/graph-lang-fn-tool/main.graph");
 
     let source = r#"
-        schema foundry.code.number {
+        schema fornax.code.number {
           "type": "object",
           "required": ["value"],
           "properties": {
@@ -37,7 +37,7 @@ async fn fn_node_can_call_a_tool() {
           }
         }
 
-        schema foundry.code.incremented {
+        schema fornax.code.incremented {
           "type": "object",
           "required": ["value"],
           "properties": {
@@ -45,18 +45,18 @@ async fn fn_node_can_call_a_tool() {
           }
         }
 
-        def fn foundry.code.increment {
-          input foundry.code.number
-          output foundry.code.incremented
-          script foundry.code.number """
+        def fn fornax.code.increment {
+          input fornax.code.number
+          output fornax.code.incremented
+          script fornax.code.number """
           local result = tool("echo", { value = input.value })
           return { value = result.arguments.value + 1 }
           """
         }
 
-        node foundry.code.increment increment
+        node fornax.code.increment increment
         entry increment
-        exit foundry.code.incremented
+        exit fornax.code.incremented
         edge increment -> exit
     "#;
 
@@ -72,7 +72,7 @@ async fn fn_node_can_call_a_tool() {
         .run(
             &mut context,
             TypedValue {
-                schema: "foundry.code.number".to_owned(),
+                schema: "fornax.code.number".to_owned(),
                 value: json!({ "value": 9 }),
             },
         )

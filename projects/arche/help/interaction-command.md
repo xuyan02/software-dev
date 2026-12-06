@@ -26,12 +26,13 @@ interaction-command
 
   --parameter 的 JSON 字段：
     name          参数名；位置参数写值名，选项写 `--force` 或 `-f, --force`
-    kind          `argument` 或 `option`；不填默认 argument
+    kind          `argument` 或 `option`；省略时记为 `argument`
     description   参数说明
-    required      是否必填
+    required      是否必填；省略时记为 false（这个字段是非 Option 的 bool）
     value_name    带值选项的值名；flag 省略
     default       只用于非必填参数
-    multiple      是否可重复；不填默认 false
+    multiple      是否可重复；省略时记录里是 `null`，不是 false；要表达不可重复必须写
+                  `"multiple": false`
 
   创建：
     arche create interaction-command --parent interaction/system/<system> \

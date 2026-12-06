@@ -1,3 +1,19 @@
+//! Object records: what each object writes, and how an older record is read.
+//!
+//! A record is the object kind and record version carried by the envelope, followed by the
+//! fields `ObjectCodec::save` writes in the order `ObjectCodec::load_into` reads them. The
+//! envelope itself belongs to the store and not to this module: a loose file has a magic,
+//! a pack entry does not, which is why the codec only sees a [`crate::data::InputObject`]
+//! or [`crate::data::OutputObject`] and never raw record bytes.
+//!
+//! The version is chosen per kind (`crate::object::object_version`), and a reader
+//! normalizes every older version into the current inline form, so a loaded object always
+//! has the same shape whatever version its record was written at. The v1 records keep the
+//! fields that are now inline text, paragraph and topic lists as references to child
+//! objects; `load_v1` resolves them through the store, and that walk is depth-limited
+//! (`MAX_LEGACY_DOCUMENT_DEPTH`) because the length of the chain is chosen by whichever
+//! repository sent the record.
+
 use anyhow::{Result, bail};
 use base64::Engine;
 use sha2::{Digest, Sha256};
@@ -18,10 +34,30 @@ pub trait ObjectCodec: Sized {
     /// Write the object and return its object hash.
     ///
     /// Writing does not change the object: the fields a record holds are the fields the
-    /// object has, and a value the format does not store (an empty supporter list entry,
-    /// say) is left out of what is written rather than kept out of the object. That is
-    /// what lets [`Object::symbols`] read a record out of an object it may not change.
+    /// object has, and the name the write answers with is the [`crate::store::object_record_name`]
+    /// of the bytes it wrote. That is what lets [`Object::symbols`] read a record out of an
+    /// object it may not change, and what lets a repository check a record against the name
+    /// it is stored under.
     fn save(&self, output: &mut dyn OutputObject) -> Result<Hash32>;
+}
+
+/// The version a codec writes, or an error when `output` declares another one.
+///
+/// A codec implements exactly one layout: the one [`object_version`] names for its kind. The
+/// version in the record decides how a reader parses the fields that follow, so a record
+/// written under any other version is a record no reader can decode - `version + 1` used to be
+/// written with the v1 layout and stored under a valid content hash, and the failure only
+/// showed up later, at the read of a record that looked intact. The caller chooses the
+/// version (`crate::store::Store::create_object` accepts any), which is why the check belongs
+/// here, in the codec that knows which version it implements, and not only at the call sites
+/// that happen to pass `object_version(kind)`.
+fn ensure_writing_version(output: &dyn OutputObject, kind: ObjectKind) -> Result<u8> {
+    let version = output.version();
+    let expected = object_version(kind);
+    if version != expected {
+        bail!("{kind:?} v{version} is read-only; save it as v{expected}");
+    }
+    Ok(version)
 }
 
 struct ObjectHasher {
@@ -387,8 +423,9 @@ impl OutputObject for SymbolSink {
         self.symbols.extend_from_slice(values);
     }
 
-    fn commit(self: Box<Self>, _hash: ObjectHash) -> Result<()> {
-        Ok(())
+    fn commit(self: Box<Self>) -> Result<ObjectHash> {
+        // The collector keeps no record: it only asks a record what it names.
+        Ok(ObjectHash::ZERO)
     }
 }
 
@@ -455,19 +492,29 @@ impl Object {
         }
     }
 
+    /// Write this object's record into `store` and answer the name it is stored under.
+    ///
+    /// The record is written at the version `object_version(kind)` names, the object hash is
+    /// the hash of the bytes [`Self::write`] produced, and the store publishes the record
+    /// under that name - which is the value returned. This is [`Self::write`] plus a store
+    /// to publish into.
     pub fn save(&self, store: &dyn Store) -> Result<ObjectHash> {
         let mut output = store.create_object(object_version(self.kind()), self.kind())?;
-        let hash = ObjectHash(self.write(output.as_mut())?);
-        output.commit(hash)?;
-        Ok(hash)
+        self.write(output.as_mut())?;
+        // The name comes back from `commit`, which hashes the record it published: this
+        // method never names the record itself, so `save` / `symbols` / the record cannot
+        // disagree about what the object is called.
+        output.commit()
     }
 
     /// Write the record fields of this object through `output`, and answer the
-    /// hash they earn at the version the output states.
+    /// hash they earn.
     ///
     /// [`Self::save`] is this plus a store to publish into. A caller that wants
     /// what the record holds without storing it - the collection pass reading out
-    /// the symbol fields - brings an output of its own.
+    /// the symbol fields - brings an output of its own. The output's version has to be
+    /// `object_version(self.kind())`: a codec implements one layout, and one declared for
+    /// another version is refused before any field is written (`ensure_writing_version`).
     pub fn write(&self, output: &mut dyn OutputObject) -> Result<Hash32> {
         Ok(match self {
             Self::TechnicalRoot(value) => value.save(output)?,
@@ -539,13 +586,15 @@ impl Object {
         Ok(sink.into_symbols())
     }
 
+    /// The name this object's record earns, computed without storing anything.
+    ///
+    /// The name is `compute_object_hash(object_version(kind))`: [`Self::save`] writes a
+    /// record at that version, and [`crate::store::object_record_name`] hashes the payload
+    /// with the version it reads out of the record header. A name computed at any other
+    /// version is one the repository never stores, so a caller comparing this value with a
+    /// record name would never match - which is why the version is taken from the kind here
+    /// rather than from the caller.
     pub fn compute_object_hash(&self) -> Hash32 {
-        // The name an object earns is `compute_object_hash(object_version(kind))`:
-        // `Object::save` writes a record at that version, and
-        // `store::object_record_name` hashes the payload with the version it reads
-        // out of the record header. Hashing with any other version produces a
-        // name the repository never stores, so a caller comparing this value with
-        // a record name would never match.
         let version = object_version(self.kind());
         match self {
             Self::TechnicalRoot(value) => value.compute_object_hash(version),
@@ -610,6 +659,7 @@ impl ObjectCodec for TechnicalRoot {
     }
 
     fn save(&self, output: &mut dyn OutputObject) -> Result<Hash32> {
+        ensure_writing_version(output, ObjectKind::TechnicalRoot)?;
         let object_hash = self.compute_object_hash(output.version());
         output.symbol(self.qname);
         output.symbol(self.name);
@@ -656,6 +706,7 @@ impl ObjectCodec for RequirementRoot {
     }
 
     fn save(&self, output: &mut dyn OutputObject) -> Result<Hash32> {
+        ensure_writing_version(output, ObjectKind::RequirementRoot)?;
         let object_hash = self.compute_object_hash(output.version());
         output.symbol(self.qname);
         output.symbol(self.name);
@@ -699,6 +750,7 @@ impl ObjectCodec for ConceptDirectory {
     }
 
     fn save(&self, output: &mut dyn OutputObject) -> Result<Hash32> {
+        ensure_writing_version(output, ObjectKind::ConceptDirectory)?;
         let object_hash = self.compute_object_hash(output.version());
         output.symbol(self.qname);
         output.symbol(self.name);
@@ -740,10 +792,8 @@ impl ObjectCodec for TechnicalSystem {
     }
 
     fn save(&self, output: &mut dyn OutputObject) -> Result<Hash32> {
+        ensure_writing_version(output, ObjectKind::TechnicalSystem)?;
         let version = output.version();
-        if version < 2 {
-            bail!("TechnicalSystem v{version} is read-only; save it as v2");
-        }
         let object_hash = self.compute_object_hash(version);
         output.symbol(self.qname);
         output.symbol(self.name);
@@ -850,10 +900,8 @@ impl ObjectCodec for TechnicalModule {
     }
 
     fn save(&self, output: &mut dyn OutputObject) -> Result<Hash32> {
+        ensure_writing_version(output, ObjectKind::TechnicalModule)?;
         let version = output.version();
-        if version < 2 {
-            bail!("TechnicalModule v{version} is read-only; save it as v2");
-        }
         let object_hash = self.compute_object_hash(version);
         output.symbol(self.qname);
         output.symbol(self.name);
@@ -952,6 +1000,7 @@ impl ObjectCodec for Root {
     }
 
     fn save(&self, output: &mut dyn OutputObject) -> Result<Hash32> {
+        ensure_writing_version(output, ObjectKind::Root)?;
         let object_hash = self.compute_object_hash(output.version());
         output.symbol(self.qname);
         output.symbol(self.name);
@@ -1008,6 +1057,7 @@ impl ObjectCodec for ProjectRoot {
     }
 
     fn save(&self, output: &mut dyn OutputObject) -> Result<Hash32> {
+        ensure_writing_version(output, ObjectKind::ProjectRoot)?;
         let object_hash = self.compute_object_hash(output.version());
         output.symbol(self.qname);
         output.symbol(self.name);
@@ -1045,6 +1095,7 @@ impl ObjectCodec for ProjectDocument {
     }
 
     fn save(&self, output: &mut dyn OutputObject) -> Result<Hash32> {
+        ensure_writing_version(output, ObjectKind::ProjectDocument)?;
         let object_hash = self.compute_object_hash(output.version());
         output.symbol(self.qname);
         output.symbol(self.name);
@@ -1082,6 +1133,7 @@ impl ObjectCodec for ObjectList {
     }
 
     fn save(&self, output: &mut dyn OutputObject) -> Result<Hash32> {
+        ensure_writing_version(output, ObjectKind::ObjectList)?;
         let object_hash = self.compute_object_hash(output.version());
         output.symbol(self.qname);
         output.symbol(self.name);
@@ -1119,6 +1171,7 @@ impl ObjectCodec for DocumentText {
     }
 
     fn save(&self, output: &mut dyn OutputObject) -> Result<Hash32> {
+        ensure_writing_version(output, ObjectKind::DocumentText)?;
         let object_hash = self.compute_object_hash(output.version());
         output.symbol(self.qname);
         output.symbol(self.name);
@@ -1156,6 +1209,7 @@ impl ObjectCodec for DocumentList {
     }
 
     fn save(&self, output: &mut dyn OutputObject) -> Result<Hash32> {
+        ensure_writing_version(output, ObjectKind::DocumentList)?;
         let object_hash = self.compute_object_hash(output.version());
         output.symbol(self.qname);
         output.symbol(self.name);
@@ -1193,6 +1247,7 @@ impl ObjectCodec for DocumentParagraphList {
     }
 
     fn save(&self, output: &mut dyn OutputObject) -> Result<Hash32> {
+        ensure_writing_version(output, ObjectKind::DocumentParagraphList)?;
         let object_hash = self.compute_object_hash(output.version());
         output.symbol(self.qname);
         output.symbol(self.name);
@@ -1230,6 +1285,7 @@ impl ObjectCodec for DocumentTopic {
     }
 
     fn save(&self, output: &mut dyn OutputObject) -> Result<Hash32> {
+        ensure_writing_version(output, ObjectKind::DocumentTopic)?;
         let object_hash = self.compute_object_hash(output.version());
         output.symbol(self.qname);
         output.symbol(self.name);
@@ -1270,6 +1326,7 @@ impl ObjectCodec for DocumentCode {
     }
 
     fn save(&self, output: &mut dyn OutputObject) -> Result<Hash32> {
+        ensure_writing_version(output, ObjectKind::DocumentCode)?;
         let object_hash = self.compute_object_hash(output.version());
         output.symbol(self.qname);
         output.symbol(self.name);
@@ -1310,6 +1367,7 @@ impl ObjectCodec for DocumentMermaid {
     }
 
     fn save(&self, output: &mut dyn OutputObject) -> Result<Hash32> {
+        ensure_writing_version(output, ObjectKind::DocumentMermaid)?;
         let object_hash = self.compute_object_hash(output.version());
         output.symbol(self.qname);
         output.symbol(self.name);
@@ -1347,6 +1405,7 @@ impl ObjectCodec for DocumentHtml {
     }
 
     fn save(&self, output: &mut dyn OutputObject) -> Result<Hash32> {
+        ensure_writing_version(output, ObjectKind::DocumentHtml)?;
         let object_hash = self.compute_object_hash(output.version());
         output.symbol(self.qname);
         output.symbol(self.name);
@@ -1384,6 +1443,7 @@ impl ObjectCodec for DocumentImage {
     }
 
     fn save(&self, output: &mut dyn OutputObject) -> Result<Hash32> {
+        ensure_writing_version(output, ObjectKind::DocumentImage)?;
         // The payload is encoded once: the name is computed over the same bytes the record
         // carries, and an image is the largest field any record has, so encoding twice means
         // two copies of it and two places that decide how it is written.
@@ -1444,10 +1504,8 @@ impl ObjectCodec for Concept {
     }
 
     fn save(&self, output: &mut dyn OutputObject) -> Result<Hash32> {
+        ensure_writing_version(output, ObjectKind::Concept)?;
         let version = output.version();
-        if version < 2 {
-            bail!("Concept v{version} is read-only; save it as v2");
-        }
         let object_hash = self.compute_object_hash(version);
         output.symbol(self.qname);
         output.symbol(self.name);
@@ -1498,10 +1556,8 @@ impl ObjectCodec for RequirementUser {
     }
 
     fn save(&self, output: &mut dyn OutputObject) -> Result<Hash32> {
+        ensure_writing_version(output, ObjectKind::RequirementUser)?;
         let version = output.version();
-        if version < 3 {
-            bail!("RequirementUser v{version} is read-only; save it as v3");
-        }
         let object_hash = self.compute_object_hash(version);
         output.symbol(self.qname);
         output.symbol(self.name);
@@ -1579,19 +1635,14 @@ impl ObjectCodec for RequirementStory {
     }
 
     fn save(&self, output: &mut dyn OutputObject) -> Result<Hash32> {
-        // The protagonist is not one of their own supporters, and the record does not name
-        // them as one: filtered here, on the way out, so writing does not have to change the
-        // object (and [`Object::symbols`] does not have to copy it to write a record).
-        let supporters: Vec<SymbolHash> = self
-            .supporters
-            .iter()
-            .copied()
-            .filter(|user| *user != self.protagonist)
-            .collect();
+        ensure_writing_version(output, ObjectKind::RequirementStory)?;
         let version = output.version();
-        if version < 4 {
-            bail!("RequirementStory v{version} is read-only; save it as v4");
-        }
+        // The record and its name are the same fields: `compute_object_hash` hashes
+        // exactly what is written below, so nothing is dropped on the way out. A story
+        // whose supporters name its protagonist is a data error `arche check` reports
+        // ([`crate::requirement_check`], and [`crate::repo::Repository::check`] for the
+        // reference fields); dropping the entry here hid it and stored the object's
+        // name as the hash of bytes that were not its content.
         let object_hash = self.compute_object_hash(version);
         output.symbol(self.qname);
         output.symbol(self.name);
@@ -1600,7 +1651,7 @@ impl ObjectCodec for RequirementStory {
         output.u8(self.frequency);
         output.object(self.narrative);
         write_texts(output, &self.requirement);
-        output.symbols(&supporters);
+        output.symbols(&self.supporters);
         output.symbols(&self.functions);
         output.symbol(self.protagonist);
         output.text(&self.display_name);
@@ -1628,7 +1679,9 @@ impl RequirementStory {
     fn load_v2(&mut self, input: &mut dyn InputObject, store: &dyn Store) -> Result<()> {
         self.load_v1(input, store)?;
         self.protagonist = input.symbol()?;
-        self.supporters.retain(|user| *user != self.protagonist);
+        // The supporters are kept as the record wrote them, protagonist included: the
+        // record is the object, and "the protagonist is also a supporter" is a data
+        // error `arche check` reports rather than one a read may silently rewrite.
         // Old v2 stories stored a trailing flow document.
         match input.remaining() {
             0 => {}
@@ -1645,7 +1698,6 @@ impl RequirementStory {
     fn load_v3(&mut self, input: &mut dyn InputObject, store: &dyn Store) -> Result<()> {
         self.load_v1(input, store)?;
         self.protagonist = input.symbol()?;
-        self.supporters.retain(|user| *user != self.protagonist);
         self.display_name = input.text()?;
         if input.remaining() != 0 {
             bail!(
@@ -1667,7 +1719,6 @@ impl RequirementStory {
         self.supporters = input.symbols()?;
         self.functions = input.symbols()?;
         self.protagonist = input.symbol()?;
-        self.supporters.retain(|user| *user != self.protagonist);
         self.display_name = input.text()?;
         Ok(())
     }
@@ -1704,10 +1755,8 @@ impl ObjectCodec for RequirementSystem {
     }
 
     fn save(&self, output: &mut dyn OutputObject) -> Result<Hash32> {
+        ensure_writing_version(output, ObjectKind::RequirementSystem)?;
         let version = output.version();
-        if version < 3 {
-            bail!("RequirementSystem v{version} is read-only; save it as v3");
-        }
         let object_hash = self.compute_object_hash(version);
         output.symbol(self.qname);
         output.symbol(self.name);
@@ -1786,10 +1835,8 @@ impl ObjectCodec for RequirementModule {
     }
 
     fn save(&self, output: &mut dyn OutputObject) -> Result<Hash32> {
+        ensure_writing_version(output, ObjectKind::RequirementModule)?;
         let version = output.version();
-        if version < 2 {
-            bail!("RequirementModule v{version} is read-only; save it as v2");
-        }
         let object_hash = self.compute_object_hash(version);
         output.symbol(self.qname);
         output.symbol(self.name);
@@ -1852,10 +1899,8 @@ impl ObjectCodec for RequirementFunction {
     }
 
     fn save(&self, output: &mut dyn OutputObject) -> Result<Hash32> {
+        ensure_writing_version(output, ObjectKind::RequirementFunction)?;
         let version = output.version();
-        if version < 7 {
-            bail!("RequirementFunction v{version} is read-only; save it as v7");
-        }
         let object_hash = self.compute_object_hash(version);
         output.symbol(self.qname);
         output.symbol(self.name);
@@ -2031,6 +2076,7 @@ impl ObjectCodec for TechnicalDirectory {
     }
 
     fn save(&self, output: &mut dyn OutputObject) -> Result<Hash32> {
+        ensure_writing_version(output, ObjectKind::TechnicalDirectory)?;
         let object_hash = self.compute_object_hash(output.version());
         output.symbol(self.qname);
         output.symbol(self.name);
@@ -2074,6 +2120,7 @@ impl ObjectCodec for TechnicalFile {
     }
 
     fn save(&self, output: &mut dyn OutputObject) -> Result<Hash32> {
+        ensure_writing_version(output, ObjectKind::TechnicalFile)?;
         let object_hash = self.compute_object_hash(output.version());
         output.symbol(self.qname);
         output.symbol(self.name);
@@ -2117,6 +2164,7 @@ impl ObjectCodec for TechnicalLayer {
     }
 
     fn save(&self, output: &mut dyn OutputObject) -> Result<Hash32> {
+        ensure_writing_version(output, ObjectKind::TechnicalLayer)?;
         let object_hash = self.compute_object_hash(output.version());
         output.symbol(self.qname);
         output.symbol(self.name);
@@ -2160,6 +2208,7 @@ impl ObjectCodec for TechnicalNamespace {
     }
 
     fn save(&self, output: &mut dyn OutputObject) -> Result<Hash32> {
+        ensure_writing_version(output, ObjectKind::TechnicalNamespace)?;
         let object_hash = self.compute_object_hash(output.version());
         output.symbol(self.qname);
         output.symbol(self.name);
@@ -2209,12 +2258,7 @@ impl ObjectCodec for TechnicalClass {
     }
 
     fn save(&self, output: &mut dyn OutputObject) -> Result<Hash32> {
-        if output.version() < 2 {
-            bail!(
-                "TechnicalClass v{} is read-only; save it as v2",
-                output.version()
-            );
-        }
+        ensure_writing_version(output, ObjectKind::TechnicalClass)?;
         let object_hash = self.compute_object_hash(output.version());
         output.symbol(self.qname);
         output.symbol(self.name);
@@ -2336,12 +2380,7 @@ impl ObjectCodec for TechnicalStruct {
     }
 
     fn save(&self, output: &mut dyn OutputObject) -> Result<Hash32> {
-        if output.version() < 2 {
-            bail!(
-                "TechnicalStruct v{} is read-only; save it as v2",
-                output.version()
-            );
-        }
+        ensure_writing_version(output, ObjectKind::TechnicalStruct)?;
         let object_hash = self.compute_object_hash(output.version());
         output.symbol(self.qname);
         output.symbol(self.name);
@@ -2413,6 +2452,7 @@ impl ObjectCodec for TechnicalEnum {
     }
 
     fn save(&self, output: &mut dyn OutputObject) -> Result<Hash32> {
+        ensure_writing_version(output, ObjectKind::TechnicalEnum)?;
         let object_hash = self.compute_object_hash(output.version());
         output.symbol(self.qname);
         output.symbol(self.name);
@@ -2468,12 +2508,7 @@ impl ObjectCodec for TechnicalInterface {
     }
 
     fn save(&self, output: &mut dyn OutputObject) -> Result<Hash32> {
-        if output.version() < 2 {
-            bail!(
-                "TechnicalInterface v{} is read-only; save it as v2",
-                output.version()
-            );
-        }
+        ensure_writing_version(output, ObjectKind::TechnicalInterface)?;
         let object_hash = self.compute_object_hash(output.version());
         output.symbol(self.qname);
         output.symbol(self.name);
@@ -2563,12 +2598,7 @@ impl ObjectCodec for TechnicalMethod {
     }
 
     fn save(&self, output: &mut dyn OutputObject) -> Result<Hash32> {
-        if output.version() < 2 {
-            bail!(
-                "TechnicalMethod v{} is read-only; save it as v2",
-                output.version()
-            );
-        }
+        ensure_writing_version(output, ObjectKind::TechnicalMethod)?;
         let object_hash = self.compute_object_hash(output.version());
         output.symbol(self.qname);
         output.symbol(self.name);
@@ -2647,12 +2677,7 @@ impl ObjectCodec for TechnicalFunction {
     }
 
     fn save(&self, output: &mut dyn OutputObject) -> Result<Hash32> {
-        if output.version() < 2 {
-            bail!(
-                "TechnicalFunction v{} is read-only; save it as v2",
-                output.version()
-            );
-        }
+        ensure_writing_version(output, ObjectKind::TechnicalFunction)?;
         let object_hash = self.compute_object_hash(output.version());
         output.symbol(self.qname);
         output.symbol(self.name);
@@ -2728,12 +2753,7 @@ impl ObjectCodec for TechnicalMixin {
     }
 
     fn save(&self, output: &mut dyn OutputObject) -> Result<Hash32> {
-        if output.version() < 2 {
-            bail!(
-                "TechnicalMixin v{} is read-only; save it as v2",
-                output.version()
-            );
-        }
+        ensure_writing_version(output, ObjectKind::TechnicalMixin)?;
         let object_hash = self.compute_object_hash(output.version());
         output.symbol(self.qname);
         output.symbol(self.name);
@@ -2838,6 +2858,7 @@ impl ObjectCodec for TechnicalPart {
     }
 
     fn save(&self, output: &mut dyn OutputObject) -> Result<Hash32> {
+        ensure_writing_version(output, ObjectKind::TechnicalPart)?;
         let object_hash = self.compute_object_hash(output.version());
         output.symbol(self.qname);
         output.symbol(self.name);
@@ -2890,6 +2911,7 @@ impl ObjectCodec for TechnicalVariable {
     }
 
     fn save(&self, output: &mut dyn OutputObject) -> Result<Hash32> {
+        ensure_writing_version(output, ObjectKind::TechnicalVariable)?;
         let object_hash = self.compute_object_hash(output.version());
         output.symbol(self.qname);
         output.symbol(self.name);
@@ -2933,6 +2955,7 @@ impl ObjectCodec for TechnicalConstant {
     }
 
     fn save(&self, output: &mut dyn OutputObject) -> Result<Hash32> {
+        ensure_writing_version(output, ObjectKind::TechnicalConstant)?;
         let object_hash = self.compute_object_hash(output.version());
         output.symbol(self.qname);
         output.symbol(self.name);
@@ -2976,6 +2999,7 @@ impl ObjectCodec for TechnicalMember {
     }
 
     fn save(&self, output: &mut dyn OutputObject) -> Result<Hash32> {
+        ensure_writing_version(output, ObjectKind::TechnicalMember)?;
         let object_hash = self.compute_object_hash(output.version());
         output.symbol(self.qname);
         output.symbol(self.name);
@@ -3025,6 +3049,7 @@ impl ObjectCodec for TechnicalProperty {
     }
 
     fn save(&self, output: &mut dyn OutputObject) -> Result<Hash32> {
+        ensure_writing_version(output, ObjectKind::TechnicalProperty)?;
         let object_hash = self.compute_object_hash(output.version());
         output.symbol(self.qname);
         output.symbol(self.name);
@@ -3071,6 +3096,7 @@ impl ObjectCodec for TechnicalEnumValue {
     }
 
     fn save(&self, output: &mut dyn OutputObject) -> Result<Hash32> {
+        ensure_writing_version(output, ObjectKind::TechnicalEnumValue)?;
         let object_hash = self.compute_object_hash(output.version());
         output.symbol(self.qname);
         output.symbol(self.name);
@@ -3111,6 +3137,7 @@ impl ObjectCodec for TechnicalArgument {
     }
 
     fn save(&self, output: &mut dyn OutputObject) -> Result<Hash32> {
+        ensure_writing_version(output, ObjectKind::TechnicalArgument)?;
         let object_hash = self.compute_object_hash(output.version());
         output.symbol(self.qname);
         output.symbol(self.name);
@@ -3154,6 +3181,7 @@ impl ObjectCodec for TechnicalReturnValue {
     }
 
     fn save(&self, output: &mut dyn OutputObject) -> Result<Hash32> {
+        ensure_writing_version(output, ObjectKind::TechnicalReturnValue)?;
         let object_hash = self.compute_object_hash(output.version());
         output.symbol(self.qname);
         output.symbol(self.name);
@@ -3201,6 +3229,7 @@ impl ObjectCodec for InteractionRoot {
         Ok(())
     }
     fn save(&self, output: &mut dyn OutputObject) -> Result<Hash32> {
+        ensure_writing_version(output, ObjectKind::InteractionRoot)?;
         let hash = self.compute_object_hash(output.version());
         output.symbol(self.qname);
         output.symbol(self.name);
@@ -3237,6 +3266,7 @@ impl ObjectCodec for InteractionSystemRoot {
         Ok(())
     }
     fn save(&self, output: &mut dyn OutputObject) -> Result<Hash32> {
+        ensure_writing_version(output, ObjectKind::InteractionSystemRoot)?;
         let hash = self.compute_object_hash(output.version());
         output.symbol(self.qname);
         output.symbol(self.name);
@@ -3272,6 +3302,7 @@ impl ObjectCodec for InteractionFlowRoot {
         Ok(())
     }
     fn save(&self, output: &mut dyn OutputObject) -> Result<Hash32> {
+        ensure_writing_version(output, ObjectKind::InteractionFlowRoot)?;
         let hash = self.compute_object_hash(output.version());
         output.symbol(self.qname);
         output.symbol(self.name);
@@ -3309,6 +3340,7 @@ impl ObjectCodec for InteractionFlowDirectory {
         Ok(())
     }
     fn save(&self, output: &mut dyn OutputObject) -> Result<Hash32> {
+        ensure_writing_version(output, ObjectKind::InteractionFlowDirectory)?;
         let hash = self.compute_object_hash(output.version());
         output.symbol(self.qname);
         output.symbol(self.name);
@@ -3345,6 +3377,7 @@ impl ObjectCodec for InteractionSystem {
         Ok(())
     }
     fn save(&self, output: &mut dyn OutputObject) -> Result<Hash32> {
+        ensure_writing_version(output, ObjectKind::InteractionSystem)?;
         let hash = self.compute_object_hash(output.version());
         output.symbol(self.qname);
         output.symbol(self.name);
@@ -3414,12 +3447,7 @@ impl ObjectCodec for InteractionElement {
         Ok(())
     }
     fn save(&self, output: &mut dyn OutputObject) -> Result<Hash32> {
-        if output.version() < 3 {
-            bail!(
-                "InteractionElement v{} is read-only; save it as v3",
-                output.version()
-            );
-        }
+        ensure_writing_version(output, ObjectKind::InteractionElement)?;
         let hash = self.compute_object_hash(output.version());
         output.symbol(self.common.qname);
         output.symbol(self.common.name);
@@ -3467,6 +3495,7 @@ impl ObjectCodec for InteractionFlow {
         Ok(())
     }
     fn save(&self, output: &mut dyn OutputObject) -> Result<Hash32> {
+        ensure_writing_version(output, ObjectKind::InteractionFlow)?;
         let hash = self.compute_object_hash(output.version());
         output.symbol(self.qname);
         output.symbol(self.name);
@@ -3504,6 +3533,154 @@ mod tests {
 
     fn zero_refs<const N: usize>() -> [ObjectHash; N] {
         [ObjectHash::ZERO; N]
+    }
+
+    /// An output that declares the version and kind a test gives it and publishes nothing: what
+    /// these cases exercise is the check inside a codec, not what a store would keep.
+    struct MisdeclaredOutput {
+        version: u8,
+        kind: ObjectKind,
+    }
+
+    impl OutputObject for MisdeclaredOutput {
+        fn version(&self) -> u8 {
+            self.version
+        }
+
+        fn kind(&self) -> ObjectKind {
+            self.kind
+        }
+
+        fn u8(&mut self, _value: u8) {}
+        fn u16(&mut self, _value: u16) {}
+        fn u32(&mut self, _value: u32) {}
+        fn u64(&mut self, _value: u64) {}
+        fn u128(&mut self, _value: u128) {}
+        fn i8(&mut self, _value: i8) {}
+        fn i16(&mut self, _value: i16) {}
+        fn i32(&mut self, _value: i32) {}
+        fn i64(&mut self, _value: i64) {}
+        fn i128(&mut self, _value: i128) {}
+        fn f32(&mut self, _value: f32) {}
+        fn f64(&mut self, _value: f64) {}
+        fn hash(&mut self, _value: Hash32) {}
+        fn object(&mut self, _value: ObjectHash) {}
+        fn symbol(&mut self, _value: SymbolHash) {}
+        fn text(&mut self, _value: &str) {}
+        fn objects(&mut self, _values: &[ObjectHash]) {}
+        fn symbols(&mut self, _values: &[SymbolHash]) {}
+
+        fn commit(self: Box<Self>) -> Result<ObjectHash> {
+            Ok(ObjectHash::ZERO)
+        }
+    }
+
+    /// A codec implements one layout: the version `object_version(kind)` names. An output that
+    /// declares another version has to be refused by the codec itself. Written anyway, the
+    /// record is stored under the content hash of bytes no reader can decode (`version + 1`
+    /// used to be written with the current layout, and the failure only appeared later, at the
+    /// read of an otherwise intact record).
+    #[test]
+    fn a_codec_refuses_to_write_a_version_it_does_not_implement() {
+        let objects = vec![
+            Object::TechnicalRoot(TechnicalRoot::default()),
+            Object::RequirementRoot(RequirementRoot::default()),
+            Object::ConceptDirectory(ConceptDirectory::default()),
+            Object::ObjectList(ObjectList::default()),
+            Object::DocumentText(DocumentText::default()),
+            Object::DocumentList(DocumentList::default()),
+            Object::DocumentParagraphList(DocumentParagraphList::default()),
+            Object::DocumentTopic(DocumentTopic::default()),
+            Object::DocumentCode(DocumentCode::default()),
+            Object::DocumentMermaid(DocumentMermaid::default()),
+            Object::DocumentHtml(DocumentHtml::default()),
+            Object::DocumentImage(DocumentImage::default()),
+            Object::ProjectRoot(ProjectRoot::default()),
+            Object::ProjectDocument(ProjectDocument::default()),
+            Object::InteractionRoot(InteractionRoot::default()),
+            Object::InteractionSystemRoot(InteractionSystemRoot::default()),
+            Object::InteractionFlowRoot(InteractionFlowRoot::default()),
+            Object::InteractionSystem(InteractionSystem::default()),
+            Object::InteractionElement(InteractionElement::default()),
+            Object::InteractionFlow(InteractionFlow::default()),
+            Object::InteractionFlowDirectory(InteractionFlowDirectory::default()),
+        ];
+        for object in objects {
+            let kind = object.kind();
+            let expected = object_version(kind);
+            let mut output = MisdeclaredOutput {
+                version: expected,
+                kind,
+            };
+            object
+                .write(&mut output)
+                .unwrap_or_else(|error| panic!("{} refused v{expected}: {error:#}", kind.name()));
+            let mut output = MisdeclaredOutput {
+                version: expected + 1,
+                kind,
+            };
+            let error = object.write(&mut output).expect_err(&format!(
+                "{} wrote v{} although its layout is v{expected}",
+                kind.name(),
+                expected + 1
+            ));
+            assert!(
+                format!("{error:#}").contains("read-only"),
+                "{}: unexpected error {error:#}",
+                kind.name()
+            );
+        }
+    }
+
+    /// The name a record is stored under is the name of the bytes that were written: `save`
+    /// asks the store for it instead of naming the record itself, so a field list that drifted
+    /// from a second name computation can no longer publish a record under a name its content
+    /// does not hash to.
+    #[test]
+    fn a_saved_record_is_stored_under_the_name_of_its_own_bytes() {
+        use crate::listing::relative_record;
+        use crate::store::object_record_name;
+
+        let temp = TempDir::new().unwrap();
+        let repo = Repository::init(temp.path()).unwrap();
+        let objects = vec![
+            Object::TechnicalRoot(TechnicalRoot::default()),
+            Object::ObjectList(ObjectList::default()),
+            Object::DocumentText(DocumentText {
+                qname: sym("technical/app/position"),
+                name: sym("position"),
+                parent: sym("technical/app"),
+                content: "the text the record holds".to_owned(),
+            }),
+            Object::InteractionSystem(InteractionSystem {
+                qname: sym("interaction/system/app"),
+                name: sym("app"),
+                parent: sym("interaction/system"),
+                requirement_system: sym("requirement/system/app"),
+                medium: 1,
+                top_level: Vec::new(),
+                entry: SymbolHash::ZERO,
+            }),
+        ];
+        for object in objects {
+            let hash = object.save(&repo).unwrap();
+            let record = repo
+                .record_bytes(&relative_record("objects", hash.0))
+                .unwrap()
+                .expect("the saved record is stored");
+            assert_eq!(
+                object_record_name(&record).unwrap(),
+                hash,
+                "{} was stored under a name its bytes do not hash to",
+                object.kind().name()
+            );
+            assert_eq!(
+                Object::load(&repo, hash).unwrap(),
+                object,
+                "{} did not load back from the record it wrote",
+                object.kind().name()
+            );
+        }
     }
 
     #[test]
@@ -4087,14 +4264,7 @@ mod tests {
         output.symbol(SymbolHash::of("concept/domain"));
         output.text(display_name);
         output.object(list_hash);
-        let mut hasher = ObjectHasher::new(ObjectKind::Concept, 1);
-        hasher.symbol(qname);
-        hasher.symbol(name);
-        hasher.symbol(SymbolHash::of("concept/domain"));
-        hasher.text(display_name);
-        hasher.hash(list_hash);
-        let hash = ObjectHash(hasher.finish());
-        output.commit(hash).unwrap();
+        let hash = output.commit().unwrap();
 
         let loaded = Object::load(&repo, hash).unwrap();
         let Object::Concept(concept) = loaded else {
@@ -4160,27 +4330,19 @@ mod tests {
 
         let mut output = repo.create_object(1, ObjectKind::TechnicalSystem).unwrap();
         let zero = ObjectHash::ZERO;
-        let mut hasher = ObjectHasher::new(ObjectKind::TechnicalSystem, 1);
         for value in [qname, SymbolHash::of("app"), SymbolHash::of("technical")] {
             output.symbol(value);
-            hasher.symbol(value);
         }
         for value in [zero; 6] {
             output.object(value);
-            hasher.hash(value);
         }
         output.object(responsibilities_hash);
-        hasher.hash(responsibilities_hash);
         for value in [zero; 7] {
             output.object(value);
-            hasher.hash(value);
         }
         output.object(usage_hash);
-        hasher.hash(usage_hash);
         output.object(zero);
-        hasher.hash(zero);
-        let hash = ObjectHash(hasher.finish());
-        output.commit(hash).unwrap();
+        let hash = output.commit().unwrap();
 
         let loaded = Object::load(&repo, hash).unwrap();
         let Object::TechnicalSystem(system) = loaded else {
@@ -4190,5 +4352,78 @@ mod tests {
         assert_eq!(system.usage().items().len(), 1);
         assert_eq!(system.usage().items()[0].title(), "用法");
         assert_eq!(system.usage().items()[0].body().items(), ["用法段落。"]);
+    }
+
+    /// The name a story is stored under is the name of the bytes it wrote. A story
+    /// whose supporters named its protagonist used to be written with the protagonist
+    /// filtered out while its name was computed over the unfiltered list, so the record
+    /// did not hash to the name it was stored under: [`Repository::serves_record`]
+    /// refused it, and the "protagonist in supporters" rules in `arche check`
+    /// ([`crate::requirement_check`] and [`Repository::check`]) could never fire on real
+    /// data. The record and the object answer the same fields, so both hold again.
+    #[test]
+    fn a_story_whose_supporters_name_its_protagonist_is_stored_under_its_own_name() {
+        use crate::listing::relative_record;
+        use crate::pack::PackKind;
+        use crate::store::object_record_name;
+
+        let temp = TempDir::new().unwrap();
+        let repo = Repository::init(temp.path()).unwrap();
+        let (alice, _) = repo.create_requirement_user("alice", "Alice").unwrap();
+        let alice = repo.resolve(alice).unwrap();
+        let (story, _) = repo.create_requirement_story("journey").unwrap();
+        let story = repo.resolve(story).unwrap();
+
+        repo.set_refs(&story, "supporters", std::slice::from_ref(&alice))
+            .unwrap();
+        // The same user as the protagonist: a data error, not a write error - the help
+        // says `arche check` reports it, so the write has to keep it.
+        repo.set_refs(&story, "protagonist", std::slice::from_ref(&alice))
+            .unwrap();
+
+        let hash = repo.find_by_qname(&story).unwrap();
+        let record = repo
+            .record_bytes(&relative_record("objects", hash.0))
+            .unwrap()
+            .expect("the story record is stored");
+        assert_eq!(
+            object_record_name(&record).unwrap(),
+            hash,
+            "the record is not stored under the name of its own bytes"
+        );
+        assert!(
+            repo.serves_record(PackKind::Object, hash.0).unwrap(),
+            "the repository does not serve the record it just wrote"
+        );
+
+        let object = repo.read(hash).unwrap();
+        assert_eq!(
+            object.compute_object_hash(),
+            hash.0,
+            "the object's own hash is not the name its record is stored under"
+        );
+        let Object::RequirementStory(read) = object else {
+            panic!("not a requirement story");
+        };
+        assert!(
+            read.supporters().contains(&read.protagonist().get()),
+            "the read dropped the supporter entry the record holds: {:?}",
+            read.supporters()
+        );
+
+        let errors = repo.check().unwrap();
+        assert!(
+            errors
+                .iter()
+                .any(|error| error.contains("protagonist must not be in supporters")),
+            "arche check does not report the record it just read: {errors:?}"
+        );
+        let errors = crate::requirement_check::check(&repo).unwrap();
+        assert!(
+            errors
+                .iter()
+                .any(|error| error.contains("protagonist-in-supporters")),
+            "the requirement check does not report the record: {errors:?}"
+        );
     }
 }

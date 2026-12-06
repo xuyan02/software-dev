@@ -16,10 +16,20 @@ impl Writer {
         self.bytes.push(value);
     }
 
+    /// Write `bytes` verbatim: no count, no framing.
+    ///
+    /// This is the one way to put bytes into a record without a length prefix, so the
+    /// record layout a reader decodes is the layout this method wrote.
     pub fn raw(&mut self, bytes: &[u8]) {
         self.bytes.extend_from_slice(bytes);
     }
 
+    /// An alias of [`Writer::raw`], kept because "write these bytes" also reads naturally.
+    ///
+    /// The two names do the same thing and either may be used; new code should prefer
+    /// [`Writer::raw`], which is also what every record layout in this crate calls. The
+    /// matching [`Reader::bytes`] is not an alias of anything: it reads `len` bytes and
+    /// returns them, so the name always names the raw bytes and never a count plus contents.
     pub fn bytes(&mut self, bytes: &[u8]) {
         self.raw(bytes);
     }
@@ -108,6 +118,8 @@ impl<'a> Reader<'a> {
         ))
     }
 
+    /// Read the next `len` bytes and return them: the raw bytes, not a count followed by
+    /// that many bytes. This is the counterpart of [`Writer::raw`].
     pub fn bytes(&mut self, len: usize) -> Result<&'a [u8]> {
         self.take(len)
     }

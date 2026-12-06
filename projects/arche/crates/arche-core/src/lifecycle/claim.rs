@@ -206,7 +206,8 @@ pub(crate) struct Initialisation {
     dir: PathBuf,
     /// The use of the directory, shared, held for as long as the build fills it: a build is one of
     /// the users of the directory it fills, and the removal that empties one is the same use alone
-    /// ([`CloneLeftover::take_back`], [`take_back_a_build_nobody_is_using`], [`Self::take_back`]) -
+    /// ([`super::clone::CloneLeftover::take_back`],
+    /// [`super::removal::take_back_a_build_nobody_is_using`], [`Self::take_back`]) -
     /// so what a removal holds a command out of is what it holds a build out of as well. Taken
     /// before any name of the directory is published ([`Self::claim`]).
     ///
@@ -236,7 +237,7 @@ pub(crate) enum ClaimOfADirectory {
     /// caller may fill.
     NotAClaim,
     /// Another holder of the directory has it right now: an initialisation filling the claim, or the
-    /// removal that takes a clone's leftover back ([`CloneLeftover`]), which holds the same claim and
+    /// removal that takes a clone's leftover back ([`super::clone::CloneLeftover`]), which holds the same claim and
     /// the directory's use alone. The answer a second initialisation is given while the directory is
     /// somebody's, and the one answer a caller waiting for the directory retries.
     HeldByAnotherInitialisation,
@@ -263,7 +264,7 @@ impl Initialisation {
     /// the directory may have finished in between.
     ///
     /// This lease is also what a clone takes a directory back with, when the directory is what a
-    /// killed clone left ([`clone_leftover`]): whoever holds the name is the one filling the
+    /// killed clone left ([`super::clone::clone_leftover`]): whoever holds the name is the one filling the
     /// directory, so an initialisation and a clone's takeover of one `.arche` are one step - each
     /// is answered [`ClaimOfADirectory::HeldByAnotherInitialisation`] (and `already exists`) about a
     /// directory the other one is filling or emptying.
@@ -290,8 +291,8 @@ impl Initialisation {
             return Ok(ClaimOfADirectory::NotAClaim);
         }
         // The directory's use, shared, before any name of it is written: the removal that empties a
-        // `.arche` holds this alone for the whole of itself ([`CloneLeftover::take_back`],
-        // [`take_back_a_build_nobody_is_using`], [`Self::drop`]), and it moves the whole tree away -
+        // `.arche` holds this alone for the whole of itself ([`super::clone::CloneLeftover::take_back`],
+        // [`super::removal::take_back_a_build_nobody_is_using`], [`Self::drop`]), and it moves the whole tree away -
         // this claim and everything it published included - so "the name is free" is not an answer a
         // removal leaves behind, while the directory this take is refused by is.
         let Some(use_of_the_directory) =

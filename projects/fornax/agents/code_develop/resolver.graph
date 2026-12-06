@@ -1,0 +1,53 @@
+# code_develop:resolver
+
+capsule shell
+
+import "../agent.lib"
+
+def fn fornax.agent.code.resolver.prepare {
+  input lang.string
+  output lang.string
+  script lang.string """
+  local url = tool("shell", { command = "cat /run/fornax/git_url" }).stdout:gsub("%s+$", "")
+  local mr = tool("git_merge_request", { action = "get_for_task" })
+  local branch = mr.source_branch
+  local ws = "/home/project"
+  local cleanup = string.format(
+    "git -C %s merge --abort >/dev/null 2>&1 || true; "
+    .. "git -C %s rebase --abort >/dev/null 2>&1 || true; "
+    .. "git -C %s cherry-pick --abort >/dev/null 2>&1 || true; "
+    .. "git -C %s reset --hard >/dev/null 2>&1 || true",
+    ws, ws, ws, ws
+  )
+  local command = string.format(
+    "if [ -d %s/.git ]; then git -C %s remote set-url origin '%s'; else rm -rf %s; git clone '%s' %s; fi && %s && git -C %s fetch origin --prune && (git -C %s checkout -f '%s' || git -C %s checkout -b '%s' origin/%s)",
+    ws, ws, url, ws, url, ws, cleanup, ws, ws, branch, ws, branch, branch
+  )
+  local result = tool("shell", { command = command })
+  if result.exit_code ~= 0 then
+    error("workspace preparation failed: " .. (result.stderr or result.stdout or ""))
+  end
+  return input
+  """
+}
+
+def llm fornax.agent.code.resolver {
+  input lang.string
+  output fornax.agent.result
+  llm fornax.agent.result
+  system "../prompts/context.md"
+  system "../prompts/code_task_resolver.md"
+  user lang.string """
+  {{input}}
+  """
+  transform {
+    message: llm.message
+  }
+}
+
+node fornax.agent.code.resolver.prepare prepare
+node fornax.agent.code.resolver agent
+entry prepare
+exit fornax.agent.result
+edge prepare -> agent
+edge agent -> exit

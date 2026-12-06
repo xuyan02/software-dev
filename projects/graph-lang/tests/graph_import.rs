@@ -11,7 +11,7 @@ async fn loads_imported_libraries_once() {
     let lib_path = PathBuf::from("/tmp/graph-lang-import/code.lib");
 
     let library_source = r#"
-        schema foundry.code.number {
+        schema fornax.code.number {
           "type": "object",
           "required": ["value"],
           "properties": {
@@ -19,7 +19,7 @@ async fn loads_imported_libraries_once() {
           }
         }
 
-        schema foundry.code.incremented {
+        schema fornax.code.incremented {
           "type": "object",
           "required": ["value"],
           "properties": {
@@ -27,10 +27,10 @@ async fn loads_imported_libraries_once() {
           }
         }
 
-        def fn foundry.code.increment {
-          input foundry.code.number
-          output foundry.code.incremented
-          script foundry.code.number """
+        def fn fornax.code.increment {
+          input fornax.code.number
+          output fornax.code.incremented
+          script fornax.code.number """
           return { value = input.value + 1 }
           """
         }
@@ -39,9 +39,9 @@ async fn loads_imported_libraries_once() {
     let graph_source = r#"
         import "code.lib"
 
-        node foundry.code.increment increment
+        node fornax.code.increment increment
         entry increment
-        exit foundry.code.incremented
+        exit fornax.code.incremented
         edge increment -> exit
     "#;
 
@@ -60,7 +60,7 @@ async fn loads_imported_libraries_once() {
         .run(
             &mut context,
             TypedValue {
-                schema: "foundry.code.number".to_owned(),
+                schema: "fornax.code.number".to_owned(),
                 value: json!({ "value": 1 }),
             },
         )

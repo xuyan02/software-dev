@@ -12,7 +12,7 @@ interaction-notification
   写法：
     - display_name 写控件名称，如“保存成功通知”；标题和正文仍用 text 子元素。
     - children 只放基础元素。
-    - 不设 level；严重程度写在 position 或 notes。
+    - 不设 level；严重程度写在 `--note`，position 只写用户在这里看到什么。
     - 不设 duration、dismissible、placement、channel、anchor。
 
   创建：
@@ -21,5 +21,7 @@ interaction-notification
       --position <一句话作用>
 
   更新：
-    arche update <notification> --position <一句话作用> [--note <说明>]
+    # --note 是整表替换：这里给出的备注就是全部备注，旧备注不会保留，
+    # 要保留就必须全部重写。
+    arche update <notification> --position <一句话作用> --note <说明>
 

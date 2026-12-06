@@ -11,18 +11,27 @@ use arche_core::pack::PackKind;
 use arche_core::protocol::{read_ref_file, validate_branch_name};
 use arche_core::repo::{ARCHE_DIR, DEFAULT_BRANCH};
 
+use crate::fetch::complete_every_branch;
+use crate::local::LocalCopy;
+use crate::local::repack_quiet;
+use crate::progress::Progress;
+use crate::transport::http::http_fetch;
+use crate::transport::is_http;
+use crate::transport::is_ssh;
+use crate::transport::ssh::ssh_fetch;
+
 /// The directory a clone creates, while the clone may still fail.
 ///
-/// A clone's first action is [`Repository::clone_claiming`], which makes `.arche` under
-/// an initialisation's claim and takes the clone's own lease on it
-/// ([`CloneLease`]); the transfer, the branches it completes and the branches it points
-/// all follow that call and can fail. Every one of those errors asks the caller to run
-/// the clone again, and a rerun only works in a directory that holds no repository:
-/// `init` answers `.arche already exists`, and the leftover opens as a repository
+/// A clone's first action is [`Repository::clone_claiming`], which makes `.arche` under an
+/// initialisation's claim and takes the clone's own lease on it
+/// ([`arche_core::CloneLease`]); the transfer, the branches it completes and the branches it
+/// points all follow that call and can fail. Every one of those errors asks the caller to run
+/// the clone again, and a rerun only works in a directory that holds no repository: `init`
+/// answers `.arche already exists`, and the leftover opens as a repository
 /// ([`Repository::open`]), so nothing but the clone's lease tells it apart from a clone
 /// that finished. What a clone that returns an error created is therefore taken back -
 /// and what a clone that was killed created is taken back by the rerun, which finds the
-/// lease free and reads the directory as that clone's leftover ([`CloneLease`]).
+/// lease free and reads the directory as that clone's leftover ([`arche_core::CloneLease`]).
 ///
 /// What it created is what it made itself, told by the two steps that make it: the
 /// root ([`Self::claim_root`]) and the claim on `.arche` ([`Self::claimed`]), each of
@@ -130,7 +139,7 @@ pub fn clone_from(
     let path = dir.as_ref().to_path_buf();
     // A clone carries the whole repository and ends with a repack of it, so it is the
     // longest silent command there is (`agentd` ends a command after five minutes
-    // without output, and Foundry clones for every new workspace).
+    // without output, and Fornax clones for every new workspace).
     let progress = Progress::new("clone");
     // Whatever this clone creates under `path` is dropped again unless it finishes:
     // the directory it makes is not a repository anyone can use, and the error paths
@@ -149,16 +158,20 @@ pub fn clone_from(
         created.claimed(&path);
         repo.set_remote(remote_path)?;
         let repo = Repository::open(&path)?;
-        // The branch this clone is to be built around: a remote that does not name it
-        // has nothing to build, and that is not a transfer to take again.
+        // The transfer a clone starts from is taken here rather than by `fetch_branches`,
+        // so the command that asked for it is named here: a record the listing gave and
+        // the remote no longer has is reported by `carry`, which names the command it was
+        // handed, and a clone failure has to read as a clone's.
         let transfer = if is_http(remote_path) {
-            http_fetch(&repo, remote_path, None)?
+            http_fetch(&repo, remote_path, None).context("clone: read the remote's listing")?
         } else {
-            ssh_fetch(&repo, remote_path, None)?
+            ssh_fetch(&repo, remote_path, None).context("clone: read the remote's listing")?
         };
         if let Some(source) = transfer.source.clone() {
             repo.set_source_url(&source)?;
         }
+        // The branch this clone is to be built around: a remote that does not name it
+        // has nothing to build, and that is not a transfer to take again.
         if let Some(branch) = branch
             && !transfer.refs.iter().any(|(name, _)| name == branch)
         {
@@ -215,7 +228,7 @@ pub fn clone_from(
         let cloned = Repository::open(&path)?;
         // The repository it published is the one that stays: the lease says the clone
         // finished before it is taken down, so no rerun reads this directory as the
-        // leftover of a clone that was killed ([`CloneLease::finish`]).
+        // leftover of a clone that was killed ([`arche_core::CloneLease::finish`]).
         lease.finish();
         created.keep();
         return Ok(cloned);
@@ -276,15 +289,6 @@ pub fn clone_from(
     created.keep();
     Ok(cloned)
 }
-
-use crate::fetch::complete_every_branch;
-use crate::local::LocalCopy;
-use crate::local::repack_quiet;
-use crate::progress::Progress;
-use crate::transport::http::http_fetch;
-use crate::transport::is_http;
-use crate::transport::is_ssh;
-use crate::transport::ssh::ssh_fetch;
 
 /// The branch a clone that was not told one is built around.
 ///
