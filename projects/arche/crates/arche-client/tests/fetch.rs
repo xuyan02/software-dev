@@ -17,7 +17,7 @@ use common::*;
 
 #[test]
 fn a_stalled_fetch_does_not_hold_a_collection_pass_off() {
-    let (address, gate) = stalling_remote();
+    let (address, gate, arrived) = stalling_remote_signalling_arrival();
     let temp = TempDir::new().unwrap();
     let url = format!("http://{address}/repo");
     open_with_remote(temp.path(), &url);
@@ -29,8 +29,26 @@ fn a_stalled_fetch_does_not_hold_a_collection_pass_off() {
             arche_client::fetch(&repo)
         })
     };
-    // Let the transfer reach the response the remote is holding.
-    thread::sleep(Duration::from_millis(300));
+    // The transfer is in the answer the remote holds, not "300 ms in": how long a machine
+    // takes to get there is not something this test may guess. With a sleep, a machine
+    // that was slower than the sleep let `gc` run before the transfer had asked for
+    // anything, so the assertion below held without the property having been exercised
+    // once - a false pass, which is harder to notice than a false failure.
+    assert_eq!(
+        arrived
+            .recv_timeout(Duration::from_secs(30))
+            .expect("the transfer never reached the answer the remote holds"),
+        StalledRead::Arrived,
+        "the transfer is not stalled in the read this test is about"
+    );
+    // A bounded look for the answer the remote must not have written yet: the gate is
+    // closed, so a stub that honours it cannot answer, and one that does not says so here -
+    // this is the negative half of the case, not the way the test waits for the transfer.
+    assert!(
+        arrived.recv_timeout(Duration::from_millis(200)).is_err(),
+        "the remote answered without waiting: the transfer was not stalled in its read, so \
+         the pass below would not have competed for anything"
+    );
 
     let (done, collected) = mpsc::channel();
     let collector = {
@@ -41,14 +59,24 @@ fn a_stalled_fetch_does_not_hold_a_collection_pass_off() {
         })
     };
     let collected = collected.recv_timeout(Duration::from_secs(2));
-    // Release the transfer either way, so a failure does not leave it stuck.
-    let (lock, condvar) = &*gate;
-    *lock.lock().unwrap() = true;
-    condvar.notify_all();
     assert!(
         collected.is_ok(),
         "gc waited for a transfer that was still in a network read"
     );
+    // The gate is still closed, so the transfer cannot have finished: the pass that
+    // returned did so while the transfer was still in the remote's read. That is the
+    // property, and it is what a stub that answers without waiting takes away - the
+    // transfer is then done before the pass starts, and this assertion is what says the
+    // test would have measured nothing.
+    assert!(
+        !fetcher.is_finished(),
+        "the collection pass returned after the transfer it was supposed not to wait for \
+         had already finished"
+    );
+    // Release the transfer either way, so a failure does not leave it stuck.
+    let (lock, condvar) = &*gate;
+    *lock.lock().unwrap() = true;
+    condvar.notify_all();
     fetcher.join().unwrap().unwrap();
     collector.join().unwrap();
 }

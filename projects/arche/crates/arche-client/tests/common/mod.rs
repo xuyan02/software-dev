@@ -10,6 +10,7 @@ use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 
@@ -26,17 +27,55 @@ pub fn served_record() -> String {
     format!("symbols/{}/{}/{}", &hex[..2], &hex[2..4], hex)
 }
 
+/// The gate a [`stalling_remote`] holds its `/comments` answer behind: the test sets the
+/// flag to `true` and wakes the waiter to let the transfer go on.
+pub type RemoteGate = Arc<(Mutex<bool>, Condvar)>;
+
 /// A remote that answers a fetch, except for `/comments`: that response waits
 /// until the test releases it, which keeps the transfer in flight.
-pub fn stalling_remote() -> (SocketAddr, Arc<(Mutex<bool>, Condvar)>) {
+///
+/// [`stalling_remote_signalling_arrival`] is the same remote with a way to know that the
+/// transfer has actually reached that answer.
+pub fn stalling_remote() -> (SocketAddr, RemoteGate) {
+    let (address, gate, _arrived) = stalling_remote_signalling_arrival();
+    (address, gate)
+}
+
+/// What a transfer's `/comments` read is doing, as [`stalling_remote_signalling_arrival`]
+/// reports it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StalledRead {
+    /// The request arrived and the stub is about to wait on the gate: the transfer is
+    /// stalled in that read.
+    Arrived,
+    /// The gate was opened and the answer written: the transfer is not in that read any
+    /// more.
+    Answered,
+}
+
+/// [`stalling_remote`], and a signal that says a transfer has arrived at the answer the
+/// remote holds.
+///
+/// A test that needs the transfer to be stalled *in that read* - the one that checks a
+/// collection pass does not wait for a stalled transfer - cannot guess how long a machine
+/// takes to get there. A fixed sleep passes on the machine that got there in time and
+/// silently tests nothing on one that did not: `gc` runs while the transfer has not asked
+/// for the held answer yet, succeeds at once, and every assertion holds although the
+/// property was never exercised. A value on the returned channel is that answer: the
+/// request arrived and the stub is about to wait on the gate, so the test knows which
+/// state the transfer is in instead of assuming one.
+pub fn stalling_remote_signalling_arrival() -> (SocketAddr, RemoteGate, mpsc::Receiver<StalledRead>)
+{
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
     let gate = Arc::new((Mutex::new(false), Condvar::new()));
+    let (arrive, arrived) = mpsc::channel();
     let remote_gate = Arc::clone(&gate);
     thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(mut stream) = stream else { break };
             let gate = Arc::clone(&remote_gate);
+            let arrive = arrive.clone();
             thread::spawn(move || {
                 let mut reader = BufReader::new(stream.try_clone().unwrap());
                 let mut request_line = String::new();
@@ -57,12 +96,18 @@ pub fn stalling_remote() -> (SocketAddr, Arc<(Mutex<bool>, Condvar)>) {
                 // the route is what is matched and the query what is read.
                 let route = path.split('?').next().unwrap_or_default();
                 if path.ends_with("/comments") {
+                    // Say that this transfer is here before waiting: a test that starts a
+                    // collection pass on a guess instead of on this signal is the one this
+                    // exists for.
+                    let _ = arrive.send(StalledRead::Arrived);
                     // The transfer sits in this read until the test lets go.
                     let (lock, condvar) = &*gate;
                     let mut released = lock.lock().unwrap();
                     while !*released {
                         released = condvar.wait(released).unwrap();
                     }
+                    drop(released);
+                    let _ = arrive.send(StalledRead::Answered);
                 }
                 let listing = format!("{}\n", served_record());
                 let (status, body): (&str, &[u8]) = if route.contains("/files/") {
@@ -83,7 +128,7 @@ pub fn stalling_remote() -> (SocketAddr, Arc<(Mutex<bool>, Condvar)>) {
             });
         }
     });
-    (address, gate)
+    (address, gate, arrived)
 }
 
 pub fn open_with_remote(root: &std::path::Path, url: &str) -> Repository {
@@ -782,6 +827,63 @@ pub fn listing_remote(
         }
     });
     (address, unscoped_asked)
+}
+
+/// A remote whose record listing names one record that it does not have, and a different
+/// one on every listing: no listing names the name the one before it lost, so a transfer
+/// takes it again and again until its relist budget is spent - what a collection pass that
+/// keeps running under a transfer looks like, and what a message about a transfer's lost
+/// names is about. `refs` is what its ref listing says, so a test can point a branch at it.
+///
+/// The listings it served are counted: a test says from that how many the budget allowed.
+pub fn vanishing_remote(refs: String) -> (SocketAddr, Arc<AtomicUsize>) {
+    let listings = Arc::new(AtomicUsize::new(0));
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let count = Arc::clone(&listings);
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { break };
+            let count = Arc::clone(&count);
+            let refs = refs.clone();
+            thread::spawn(move || {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut request_line = String::new();
+                if reader.read_line(&mut request_line).unwrap_or(0) == 0 {
+                    return;
+                }
+                loop {
+                    let mut header = String::new();
+                    if reader.read_line(&mut header).unwrap_or(0) == 0 {
+                        return;
+                    }
+                    if header.trim().is_empty() {
+                        break;
+                    }
+                }
+                let path = request_line.split_whitespace().nth(1).unwrap_or_default();
+                let route = path.split('?').next().unwrap_or_default();
+                let (status, body): (&str, Vec<u8>) = if route.ends_with("/refs") {
+                    ("200 OK", refs.clone().into_bytes())
+                } else if route.ends_with("/files") {
+                    // A name nothing answers for, and a new one on every listing.
+                    let served = count.fetch_add(1, Ordering::SeqCst);
+                    let hex = Hash32::sha256(format!("vanished {served}").as_bytes()).to_hex();
+                    let name = format!("symbols/{}/{}/{}", &hex[..2], &hex[2..4], hex);
+                    ("200 OK", format!("{name}\n").into_bytes())
+                } else {
+                    ("404 Not Found", Vec::new())
+                };
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(&body);
+            });
+        }
+    });
+    (address, listings)
 }
 
 pub fn open_pulling(root: &std::path::Path, url: &str) -> Repository {

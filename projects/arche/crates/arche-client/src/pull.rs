@@ -20,6 +20,53 @@ pub enum PullOutcome {
     },
 }
 
+/// How many names a manual rebase tries for the branch that keeps the local work.
+const BACKUP_NAME_ATTEMPTS: usize = 8;
+
+/// The branch a manual rebase leaves the local tip on, created at that tip.
+///
+/// `rebase-backup/{branch}-{seconds}`, the name `help/remote.md` documents, is only as
+/// unique as the clock: `agent-runtime` runs `pull --rebase` and `pull --rebase
+/// --manual` back to back, so two rebases within the same second used to ask for the same
+/// ref. `branch_create` refuses an existing name, so the second pull failed on the backup
+/// (the local work untouched, and the user had to guess which branch to delete before
+/// retrying), or - had it overwritten - the only record of the earlier local work would
+/// have been replaced by the later one. The seconds stay, because that is the name the
+/// help text describes; what makes the name unique is the local tip's short hash, which
+/// is content addressed and therefore different for two different tips. The same tip
+/// twice - two rebases of one workspace racing, which naming cannot rule out - is given
+/// the next free numbered name.
+fn backup_branch(repo: &Repository, branch: &str, tip: CommitHash) -> Result<String> {
+    let seconds = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or_default();
+    let short = tip.0.to_hex();
+    let base = format!("rebase-backup/{branch}-{seconds}-{}", &short[..12]);
+    for attempt in 0..BACKUP_NAME_ATTEMPTS {
+        let name = if attempt == 0 {
+            base.clone()
+        } else {
+            format!("{base}-{}", attempt + 1)
+        };
+        // The existence test is the retry this needs: a rerun in the same second is what
+        // the name used to collide on, and it is answered here rather than by the failed
+        // create. A second process that takes the name between this test and the create
+        // makes `branch_create` fail with "already exists", and that failure is reported:
+        // the local work is still where it was, so nothing is lost by not retrying the
+        // race.
+        if repo.ref_hash(&format!("refs/heads/{name}"))?.is_some() {
+            continue;
+        }
+        repo.branch_create(&name)?;
+        return Ok(name);
+    }
+    bail!(
+        "manual rebase: the local work of {branch} cannot be put on a backup branch: \
+         {base} and its numbered names are all taken; delete one of them and run it again"
+    )
+}
+
 fn local_snapshot_changes(
     repo: &Repository,
     local: CommitHash,
@@ -84,13 +131,8 @@ pub fn pull(repo: &Repository, rebase: bool, manual: bool) -> Result<PullOutcome
                 repo.adopt_commit(remote_head)?;
                 return Ok(PullOutcome::Normal);
             }
-            let seconds = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|duration| duration.as_secs())
-                .unwrap_or_default();
             let local_changes = local_snapshot_changes(repo, local_head, remote_head)?;
-            let backup = format!("rebase-backup/{branch}-{seconds}");
-            repo.branch_create(&backup)?;
+            let backup = backup_branch(repo, &branch, local_head)?;
             repo.set_ref(&format!("refs/heads/{branch}"), remote_head)?;
             repo.adopt_commit(remote_head)?;
             repack_quiet(repo, "manual rebase");

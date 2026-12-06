@@ -91,14 +91,60 @@ pub(crate) fn build_push_bundle(repo: &Repository, force: bool) -> Result<PushBu
         });
     }
 
-    // Send only commits and objects reachable from the pushed commit. The
-    // remote already has everything up to `expected`, so stop there. Symbols
-    // are small and shared across branches; send them all.
+    // Send only what the remote does not already have, and stop the walk at the commits
+    // this workspace knows it has: the tips of `refs/remotes/origin/*`, plus the ref
+    // update's own `expected` when it names one. The two used to be one value - the walk
+    // stopped at `expected` - so a new branch (`expected == ZERO`, the value the remote
+    // must still have) had `hash.is_zero()` as its only stop: the first push of a
+    // `code/<task-id>` branch, created from `main` in a workspace that has
+    // `refs/remotes/origin/main`, read and uploaded the whole history, every commit and
+    // every object of every snapshot. The cost of that push was the size of the
+    // repository, and a repository whose history is larger than the server's
+    // `MAX_BUNDLE_BODY` could never push the branch at all - no `force` would help,
+    // because the bundle is what the server refuses. What the remote has is what its refs
+    // name, so that is where the walk stops; the value the remote must still have in the
+    // ref is `ZERO` and stays that ([`RefCommand::expected`]).
+    //
+    // The walk goes down the parents, so the first known commit it reaches is the deepest
+    // one on this history; no ancestor test is needed, because a commit that is not an
+    // ancestor of `new` is never reached by it.
+    //
+    // A stop point is a commit this workspace knows the remote serves, and a ref may only
+    // name a commit the remote serves in full: every object its snapshot names is there
+    // too (design §14.3). The objects of that commit therefore need not travel again -
+    // what is sent is the difference this branch adds, which is what makes a push cost
+    // what it publishes instead of what the repository holds. The remote-tracking refs are
+    // as old as the last transfer: if one names a tip the remote no longer serves (another
+    // client force-pushed that branch and the remote collected the objects), this push is
+    // refused for the records it did not send, and the `arche pull` that repairs the ref
+    // is the same repair the "ref changed" answer asks for.
+    //
+    // Symbols are small, shared across branches and not reachable from any ref; send them
+    // all.
+    let mut known: HashSet<CommitHash> = repo
+        .remote_branches()?
+        .into_iter()
+        .map(|(_, tip)| tip)
+        .collect();
+    if !expected.is_zero() {
+        known.insert(expected);
+    }
     let mut commits = HashSet::new();
     let mut objects = HashSet::new();
+    // The objects of the commit the walk stops at: the remote serves them (see above).
+    let mut served_objects: HashSet<Hash32> = HashSet::new();
     let mut cursor = Some(new);
     while let Some(hash) = cursor {
-        if hash.is_zero() || hash == expected || !commits.insert(hash) {
+        if hash.is_zero() {
+            break;
+        }
+        if known.contains(&hash) {
+            let commit = repo.read_commit(hash)?;
+            served_objects.insert(commit.root.0);
+            served_objects.extend(commit.objects.iter().map(|(_, object)| object.0));
+            break;
+        }
+        if !commits.insert(hash) {
             break;
         }
         let commit = repo.read_commit(hash)?;
@@ -108,6 +154,7 @@ pub(crate) fn build_push_bundle(repo: &Repository, force: bool) -> Result<PushBu
         }
         cursor = commit.parent;
     }
+    objects.retain(|object| !served_objects.contains(&object.0));
 
     // What is sent is read record by record, by name. A record is content addressed, and
     // `Repository::record_bytes` serves it through that name whether it is loose or
@@ -429,6 +476,77 @@ mod tests {
         assert!(!bundle.records.iter().any(|record| {
             record.kind == PackKind::Object && record.hash == unrelated_object.0
         }));
+    }
+
+    /// A push of a new branch carries what the branch adds, not the repository it was
+    /// created in. The ref update still names `ZERO` as the value the remote must have for
+    /// the branch (it has none), but that value used to be the walk's stop as well: with
+    /// `ZERO` as the only stop, the first push of a `code/<task-id>` branch - created from
+    /// `main` in a workspace that has `refs/remotes/origin/main` - read and uploaded every
+    /// commit of the history and every object of their snapshots. The cost of that push was
+    /// the size of the repository, and a repository whose history is larger than the
+    /// server's `MAX_BUNDLE_BODY` could never push the branch at all.
+    ///
+    /// The walk now stops at the tips this workspace knows the remote has, and the objects
+    /// that tip's commit names need not travel again either: a ref may only name a commit
+    /// whose snapshot the remote serves in full (design §14.3). What is asserted here is
+    /// the difference: one commit, and none of the objects the remote's `main` already
+    /// names.
+    #[test]
+    fn a_push_of_a_new_branch_uploads_what_the_branch_adds() {
+        use tempfile::TempDir;
+
+        let temp = TempDir::new().unwrap();
+        let repo = Repository::init(temp.path()).unwrap();
+        repo.create_technical_system("main").unwrap();
+        repo.add_all().unwrap();
+        let main = repo.commit_index("on main", false).unwrap();
+        // What an earlier transfer left: the remote's `main`, and the objects it serves.
+        repo.set_ref("refs/remotes/origin/main", main).unwrap();
+        // The branch a task pushes: created from `main`, one commit of its own.
+        repo.branch_create("code/task").unwrap();
+        repo.checkout("code/task", false).unwrap();
+        let (_, added) = repo.create_technical_system("on-task").unwrap();
+        repo.add_all().unwrap();
+        let tip = repo.commit_index("on task", false).unwrap();
+
+        let bundle = build_push_bundle(&repo, false).unwrap();
+        assert_eq!(bundle.refs.len(), 1);
+        assert_eq!(bundle.refs[0].branch, "code/task");
+        assert_eq!(
+            bundle.refs[0].expected,
+            CommitHash::ZERO,
+            "the value the remote must have for a new branch changed with the walk's stop"
+        );
+        assert_eq!(bundle.refs[0].new, tip);
+        let commits: Vec<Hash32> = bundle
+            .records
+            .iter()
+            .filter(|record| record.kind == PackKind::Commit)
+            .map(|record| record.hash)
+            .collect();
+        assert_eq!(
+            commits,
+            vec![tip.0],
+            "the push carried the history the remote already has (`main` included)"
+        );
+        let main_objects = repo.read_commit(main).unwrap().objects;
+        for (_, object) in &main_objects {
+            assert!(
+                !bundle
+                    .records
+                    .iter()
+                    .any(|record| record.kind == PackKind::Object && record.hash == object.0),
+                "an object the remote's `main` already names was uploaded again"
+            );
+        }
+        assert!(
+            bundle
+                .records
+                .iter()
+                .any(|record| record.kind == PackKind::Object && record.hash == added.0),
+            "an object the branch added was not uploaded"
+        );
     }
 
     /// A push reads the records it sends by name, so a record that lives in a pack - what

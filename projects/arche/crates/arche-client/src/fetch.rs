@@ -337,7 +337,10 @@ impl Drop for FetchStaging<'_> {
 /// why a move is not worth a listing of the whole repository).
 pub fn fetch(repo: &Repository) -> Result<()> {
     let _progress = Progress::new("fetch");
-    let transfer = fetch_branches(repo, None)?;
+    // The transfer this command starts from is not one a completion pass takes, so it is
+    // named here: what a transfer fails at is a record its listing gave, and the command
+    // that asked for it says so in the message.
+    let transfer = fetch_branches(repo, None).context("fetch: read the remote's listing")?;
     complete_every_branch(repo, "fetch", transfer)
 }
 
@@ -395,7 +398,11 @@ pub(crate) fn complete_every_branch(
 /// caller then finds is a branch the remote does not have - which is what a
 /// `pull --discard` of a branch Foundry deleted after a merge is.
 pub(crate) fn transfer_carrying(repo: &Repository, branch: &str, what: &str) -> Result<()> {
-    let transfer = fetch_branches(repo, Some(branch))?;
+    // The command and the branch are named here: the transfer below reports the records a
+    // listing handed it that the remote does not have, and a message that hardcoded one
+    // command name read a `pull` or `pull --discard` failure as a `fetch` one.
+    let transfer = fetch_branches(repo, Some(branch))
+        .with_context(|| format!("{what}: read origin/{branch}"))?;
     complete_refs(repo, what, Some(branch), transfer)
 }
 
@@ -461,6 +468,9 @@ fn complete_refs(
     only: Option<&str>,
     first: FetchTransfer,
 ) -> Result<()> {
+    // Whether the transfer this pass starts from was scoped to one branch, read before
+    // the transfer is taken apart below: it decides how the counters start.
+    let first_scoped = first.scoped;
     // The newest ref listing this client read: the branches the remote had at that
     // moment, and the tip each of them must have here.
     let mut listing = first.refs;
@@ -473,12 +483,21 @@ fn complete_refs(
     // branch of its listing as left
     // ([`FetchStaging::publish_and_point_at`]).
     let handed = listing.len();
-    // How many transfers were taken for one branch.
+    // How many transfers were taken for one branch, the first one included: `>` below reads
+    // that as [`MAX_RELISTS`] takes again (see there for the rule).
     let mut attempts: HashMap<String, usize> = HashMap::new();
-    // How many walks of the listing of every record were taken: a remote without a
-    // branch-scoped listing answers every request with one, and it answers for every
-    // branch at once.
-    let mut walks = 0;
+    if let Some(branch) = only {
+        // The transfer this pass starts from was taken for this branch
+        // ([`transfer_carrying`]), so it is that branch's first take and not the first
+        // one taken again: counted from zero here, `>` below would allow one take again
+        // more than [`MAX_RELISTS`] documents and the message would undercount them.
+        attempts.insert(branch.to_owned(), 1);
+    }
+    // How many walks of the listing of every record were taken, this pass's first transfer
+    // included: a remote without a branch-scoped listing answers every request with one,
+    // and it answers for every branch at once. `>` below reads the count the same way
+    // [`MAX_RELISTS`] documents.
+    let mut walks = usize::from(!first_scoped);
     // How many transfers this pass may take, all branches together: the branches it was
     // handed, plus the ones that may appear while it repairs them. A pass whose work list
     // the remote keeps extending is bounded here, not by the per-branch budget
@@ -504,7 +523,8 @@ fn complete_refs(
         // The first branch left: a walk that answers for every branch is taken because of
         // one of them, and its answer is judged for all of them.
         let branch = pending[0].clone();
-        let transfer = fetch_branches(repo, Some(&branch))?;
+        let transfer = fetch_branches(repo, Some(&branch))
+            .with_context(|| format!("{what}: read origin/{branch}"))?;
         transfers += 1;
         let taken = {
             let taken = attempts.entry(branch.clone()).or_insert(0);
@@ -514,30 +534,19 @@ fn complete_refs(
         if !transfer.scoped {
             walks += 1;
         }
+        // What this transfer left on disk, in the map ([`update_here`]): a transfer taken
+        // for one branch points that branch's ref or names it in `stale`, and a transfer
+        // whose listing is not scoped points every branch the listing names. What the map
+        // may not keep is an entry the transfer changed - the branches it pointed would be
+        // taken for pending, and the pass would spend its walk budget taking refs again
+        // that already name the remote's tips.
+        update_here(&mut here, &transfer, &branch);
         // The listing this transfer read is the work list: the branches the remote names
         // now, the ones it gained under these repairs included. A branch it gained is a
         // branch the next reading takes, not one of this client's failures: the budget is
         // per branch and per walk, so what the remote's branch set costs is one transfer
         // per branch it names, never the failure of a transfer that completed its own.
         listing = transfer.refs;
-        // What this transfer did to the branch it was taken for, in the map: a transfer
-        // taken for one branch points that branch's ref, or names it in `stale` - it is the
-        // only ref it was asked for, so every other entry of the map is still what the
-        // directories said at the start of the pass, and every other branch of the listing
-        // is judged by `stale` and by the listing itself.
-        match (
-            listing.iter().find(|(name, _)| *name == branch),
-            transfer.stale.contains(&branch),
-        ) {
-            (Some((_, tip)), false) => {
-                here.insert(branch.clone(), *tip);
-            }
-            // A branch the transfer could not point is one whose ref this pass may not
-            // claim to have: it is taken again or reported, and the map says so.
-            _ => {
-                here.remove(&branch);
-            }
-        }
         let now = not_at_the_remote(&listing, &here, &transfer.stale, only);
         if now.is_empty() {
             // The transfer that spent the last of a budget is the one that completed the
@@ -548,6 +557,62 @@ fn complete_refs(
             return Err(not_carried(what, &now));
         }
         left = transfer.stale;
+    }
+}
+
+/// Bring the pass's map of `refs/remotes/origin/*` to what one transfer left on disk.
+///
+/// A branch-scoped transfer points the branch it was taken for and skips every other ref
+/// of its listing ([`point_at_listing`] is given `scope`), so the others are still what
+/// the directories said at the start of the pass. A transfer whose record listing is not
+/// scoped carries every branch of its listing - over HTTP and SSH because the server
+/// answered the branch-scoped request with the listing of every record, and on a local
+/// remote because it copies the record trees rather than reading a record listing -
+/// and `finish` then passes no `scope` at all, so it points every branch the listing
+/// names. What the map has to say is what the transfer wrote, not the branch it was taken
+/// for: a branch a transfer pointed while the map kept its pass-start value is pending to
+/// [`not_at_the_remote`], so the pass takes another transfer for it - one that points the
+/// same refs again - and enough of them walk the listing of every record past
+/// [`MAX_RELISTS`], which ends a fetch that had every ref right with an
+/// [`not_carried`] error naming branches that are the remote's.
+///
+/// Every transfer, scoped or not, prunes the refs its listing does not name
+/// ([`prune_remote_refs`] runs on the whole ref listing), so a branch the listing dropped
+/// is dropped here too: the map kept it as ready because it was at the start of the pass,
+/// and a branch the remote deletes and recreates at the same tip in one pass would then
+/// be read as pointed while its ref file is gone.
+fn update_here(here: &mut HashMap<String, CommitHash>, transfer: &FetchTransfer, branch: &str) {
+    // The refs of a branch the listing does not name went with the prune.
+    let named: HashSet<&str> = transfer
+        .refs
+        .iter()
+        .map(|(name, _)| name.as_str())
+        .collect();
+    here.retain(|name, _| named.contains(name.as_str()));
+    if transfer.scoped {
+        // One branch was asked for, so one branch was pointed or left: every other ref of
+        // the listing is what the pass already had, and is judged against it.
+        match transfer.refs.iter().find(|(name, _)| name == branch) {
+            Some((_, tip)) if !transfer.stale.iter().any(|left| left == branch) => {
+                here.insert(branch.to_owned(), *tip);
+            }
+            // A branch the transfer could not point is one whose ref this pass may not
+            // claim to have: it is taken again or reported, and the map says so.
+            _ => {
+                here.remove(branch);
+            }
+        }
+        return;
+    }
+    // The listing was the whole remote and the transfer pointed all of it: what it named
+    // is at the tip it named, except the branches it could not point, and nothing else is
+    // on disk.
+    for (name, tip) in &transfer.refs {
+        if transfer.stale.iter().any(|left| left == name) {
+            here.remove(name);
+        } else {
+            here.insert(name.clone(), *tip);
+        }
     }
 }
 
@@ -588,8 +653,8 @@ fn not_at_the_remote(
 fn branch_not_carried(what: &str, branch: &str) -> anyhow::Error {
     anyhow::anyhow!(
         "{what}: the transfer did not carry origin/{branch} although the remote names \
-         it: after {MAX_RELISTS} transfers the ref it would read is still not the \
-         remote's tip; run it again"
+         it: after taking it again {MAX_RELISTS} times the ref it would read is still \
+         not the remote's tip; run it again"
     )
 }
 
@@ -605,8 +670,8 @@ fn not_carried(what: &str, branches: &[String]) -> anyhow::Error {
     }
     anyhow::anyhow!(
         "{what}: the transfer did not carry {} although the remote names them: after \
-         {MAX_RELISTS} transfers the refs they would be read as are still not the \
-         remote's tips; run it again",
+         taking them again {MAX_RELISTS} times the refs they would be read as are still \
+         not the remote's tips; run it again",
         named_branches(branches)
     )
 }
@@ -657,6 +722,56 @@ fn named_branches(branches: &[String]) -> String {
         named.push_str(&format!(", and {} more", branches.len() - NAMED));
     }
     named
+}
+
+/// The records an error names, as a caller reads them.
+///
+/// What a transfer lost is a set: one collection pass takes every record of a branch it
+/// collected, so the first few names say which pass it was and the rest are counted.
+fn named_records(missing: &HashSet<String>) -> String {
+    // How many records an error names before it counts the rest.
+    const NAMED: usize = 4;
+    let mut names: Vec<&str> = missing.iter().map(String::as_str).collect();
+    names.sort_unstable();
+    let mut named = names
+        .iter()
+        .take(NAMED)
+        .copied()
+        .collect::<Vec<_>>()
+        .join(", ");
+    if names.len() > NAMED {
+        named.push_str(&format!(", and {} more", names.len() - NAMED));
+    }
+    named
+}
+
+/// The answer a transfer gives when the names a listing handed it keep being gone.
+///
+/// A name a listing gives that the remote does not have is a collection pass on the other
+/// end, and one fresh listing answers for a whole batch of them ([`MAX_RELISTS`]): the
+/// listing taken again no longer names what the pass took, and the transfer goes on. What
+/// is left here is a remote whose names keep disappearing under the transfer, so no
+/// listing it takes can be followed, and the records that are missing are named with the
+/// remote they were asked of. The command the transfer was taken for names itself
+/// ([`complete_refs`], [`transfer_carrying`]) - the message does not pick one of
+/// `fetch`/`pull`/`clone`, which is what made a `pull` failure read as a `fetch` one.
+fn names_gone(repo: &Repository, branch: Option<&str>, missing: &HashSet<String>) -> anyhow::Error {
+    let count = missing.len();
+    let records = if count == 1 { "record" } else { "records" };
+    let verb = if count == 1 { "was" } else { "were" };
+    let remote = repo.remote_url().unwrap_or("<no remote>");
+    // The branch is the one this transfer was scoped to, and a transfer that read the
+    // listing of every record is not scoped to one: what it asked for is the record set,
+    // and the branch a caller reads the answer for is the one the caller names.
+    let asked = match branch {
+        Some(branch) => format!("origin/{branch}"),
+        None => "the remote".to_owned(),
+    };
+    anyhow::anyhow!(
+        "{count} {records} the listing gave for {asked} ({remote}) {verb} gone, and the \
+         listing was taken again {MAX_RELISTS} times: {}; run it again",
+        named_records(missing)
+    )
 }
 
 fn fetch_branches(repo: &Repository, branch: Option<&str>) -> Result<FetchTransfer> {
@@ -771,7 +886,26 @@ pub(crate) fn branch_named_by_the_remote(
 /// Those callers are the only place that can ask again, because they are the ones
 /// that know which branch their answer is about. Per branch is not a bound on the pass
 /// itself - its work list is the ref listing the remote answers with, and a remote that
-/// keeps naming branches extends it - so the pass has [`MAX_COMPLETION_GROWTH`].
+/// keeps naming it extends it - so the pass has [`MAX_COMPLETION_GROWTH`].
+///
+/// The rule every counter that spends this budget follows, written once so the four of
+/// them cannot drift apart again: **a thing is taken again at most this many times**. A
+/// transfer reads its listing once and takes a fresh one for each batch of names the
+/// remote says it no longer has (`relists`, in [`carry`]); a branch a completion pass
+/// repairs is taken once and at most this many times again (`taken`, in
+/// [`complete_refs`]); a listing of every record is walked once and at most this many
+/// times again in one pass (`walks`, the same place); and a branch-scoped walk whose
+/// branch moved under it is taken again at most this many times (`restarts`, in
+/// [`carry`]). Every one of them is compared with `>` against this value.
+///
+/// Two of them count the takes again (`relists`, `restarts`), so the take after
+/// [`MAX_RELISTS`] is the one refused; the other two count every take of the pass
+/// (`taken`, `walks`, whose first take is the pass's own first transfer), so the take
+/// that spends the last of the budget still happens and what it left decides whether the
+/// pass ends as complete or as an error ([`not_carried`]). Both readings allow
+/// [`MAX_RELISTS`] takes again, which is why the messages say "taken again
+/// {MAX_RELISTS} times": counting transfers instead is what made "after {MAX_RELISTS}
+/// transfers" one short of the transfers actually taken.
 pub(crate) const MAX_RELISTS: usize = 4;
 
 /// How many branches a completion pass may take beyond the ones its first listing named.
@@ -962,14 +1096,15 @@ fn carry(
     let mut refs = refs;
     let mut awaiting: HashSet<String> = HashSet::new();
     let mut downloaded = false;
-    // How many fresh listings this transfer has taken after names it was given turned out
-    // to be gone: one collection pass can remove a batch of records at once, so the budget
-    // counts listings taken, never names lost ([`MAX_RELISTS`]).
+    // How many fresh listings this transfer has taken again after names it was given turned
+    // out to be gone: one collection pass can remove a batch of records at once, so the
+    // budget counts listings taken again, never names lost - [`MAX_RELISTS`] of them, its
+    // rule read the way that counter is documented there.
     let mut relists = 0;
     // How many times a branch-scoped walk found its branch moved under it, so the listing
-    // was taken again from the tip it has now: the same bound as [`MAX_RELISTS`] and for
-    // the same reason - a transfer that cannot follow a remote moving under it ends
-    // without pointing, instead of looping.
+    // was taken again from the tip it has now: [`MAX_RELISTS`] takes again, the same bound
+    // and the same rule as `relists` - a transfer that cannot follow a remote moving under
+    // it ends without pointing, instead of looping.
     let mut restarts = 0;
     loop {
         let walk = walk(
@@ -1036,10 +1171,7 @@ fn carry(
         }
         relists += 1;
         if relists > MAX_RELISTS {
-            bail!(
-                "fetch: names the listing gave were gone, and the listing was taken \
-                 again {MAX_RELISTS} times"
-            );
+            return Err(names_gone(repo, branch, &awaiting));
         }
     }
 }
@@ -1131,7 +1263,10 @@ fn walk(
                 // satisfy. Asking again would never end, and dropping it would end the
                 // transfer as if it had carried everything it was given.
                 if listed_now {
-                    bail!("fetch {relative}: gone, and a fresh listing still names it");
+                    // The caller this transfer was taken for names the command it is part
+                    // of, so a message that hardcoded one of them read a `pull` or a
+                    // `clone` failure as a `fetch` one.
+                    bail!("{relative}: gone, and a fresh listing still names it");
                 }
                 // One fresh listing answers for every name lost under this one, so the walk
                 // goes on and the listing is taken again after it ends.
