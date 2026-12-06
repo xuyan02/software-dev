@@ -720,13 +720,18 @@ impl OutputObject for LooseOutputObject<'_> {
         }
     }
 
-    fn commit(self: Box<Self>, object_hash: ObjectHash) -> Result<()> {
+    fn commit(self: Box<Self>) -> Result<ObjectHash> {
         let mut record = Vec::with_capacity(6 + self.bytes.len());
         record.extend_from_slice(LOOSE_MAGIC);
         record.push(self.version);
         record.push(self.kind.tag());
         record.extend_from_slice(&self.bytes);
-        self.objects.write_record(object_hash, &record)
+        // The name is the hash of the bytes that were just written, not an answer handed in
+        // by the codec: a record is content addressed, and a second name computation beside
+        // the field list of `save` is a way for the two to disagree without any error.
+        let hash = object_record_name(&record)?;
+        self.objects.write_record(hash, &record)?;
+        Ok(hash)
     }
 }
 

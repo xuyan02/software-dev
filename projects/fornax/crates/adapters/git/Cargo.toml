@@ -6,7 +6,7 @@ license.workspace = true
 rust-version.workspace = true
 
 # Nothing yet: this crate is the declared home of the Git adapter
-# (`docs/adr/0002-git-content-store.md`) and exports no item, so it must not carry a
+# (`docs/adr/0003-git-content-postgres-state.md`) and exports no item, so it must not carry a
 # dependency edge either - `fornax-domain` was listed here while no line of this crate
 # used it, which turned "this adapter does not exist yet" into a resolvable dependency
 # for every workspace member.

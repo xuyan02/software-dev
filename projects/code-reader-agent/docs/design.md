@@ -6,8 +6,9 @@
 >
 > - 设计对象、版本与评审：`projects/arche/docs/design.md`；
 > - 「拉取源码 → 逐文件阅读并产出总结 → 写入设计空间」这条链路：Fornax 的 code summary 工作流
->   （`projects/fornax/crates/agent-runtime/src/codesummary.rs`、`prompts/code-summary/*`、
->   `skills/code-summary.md`）；
+>   （技能说明 `projects/fornax/crates/agent-runtime/skills/code-summary.md`、任务定义
+>   `projects/fornax/crates/domain/src/task/definitions/code_summary_group.json`；该组工作流已在
+>   `projects/fornax/docs/domain/builtin-workflows.md` 中标记为「已停用」）；
 > - 内置的生命周期流程（谁在什么时候总结、评审、合入）：`projects/fornax/docs/domain/builtin-workflows.md`。
 >
 > `projects/code-reader-agent/` 下没有 `Cargo.toml`、没有 `src/`，也没有任何入口能运行本文描述的东西。

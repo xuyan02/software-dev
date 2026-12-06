@@ -1037,6 +1037,60 @@ mod tests {
         assert_eq!(published.get(theirs), Some(theirs_hash));
     }
 
+    /// A whole-table write and an edit publish under the same lock, and the write waits for
+    /// the edit that holds it: without the lock the write lands in the middle of the edit's
+    /// read-modify-write, and the edit's publish overwrites it (or the write replaces the
+    /// entries the edit added) - the interleaving the lock exists to prevent. The case is the
+    /// mirror of [`an_edit_waits_for_the_writer_that_holds_the_table`]: there an edit waits for
+    /// a writer, here a writer waits for an edit.
+    #[test]
+    fn a_write_waits_for_the_edit_that_holds_the_table() {
+        let temp = TempDir::new().unwrap();
+        let path = temp.path().join("worktree");
+        let cache = SnapshotCache::new();
+        fs::write(&path, snapshot_of(&["technical"]).encode()).unwrap();
+        let (mine, mine_hash) = entry("requirement/story/mine", "mine");
+        let replacement = snapshot_of(&["replacement"]);
+
+        let mut edit = cache.edit(&path).unwrap();
+        edit.insert(mine, mine_hash);
+
+        let written = Arc::new(AtomicBool::new(false));
+        let (started, attempted) = mpsc::channel();
+        let writer = {
+            let path = path.clone();
+            let tmp = temp.path().to_path_buf();
+            let replacement = replacement.clone();
+            let written = Arc::clone(&written);
+            thread::spawn(move || {
+                let cache = SnapshotCache::new();
+                started.send(()).unwrap();
+                cache
+                    .write(SnapshotName::Worktree, &path, &tmp, &replacement)
+                    .unwrap();
+                written.store(true, Ordering::SeqCst);
+            })
+        };
+        attempted.recv().unwrap();
+        thread::sleep(Duration::from_millis(100));
+        assert!(
+            !written.load(Ordering::SeqCst),
+            "a whole-table write published while an edit held the table"
+        );
+
+        cache
+            .update(SnapshotName::Worktree, temp.path(), &edit, keep)
+            .unwrap();
+        drop(edit);
+        writer.join().unwrap();
+
+        // The write landed last, so its table is the one the file holds - and the next edit
+        // reads that table, not the one the earlier edit published.
+        assert_eq!(read_snapshot(&path).unwrap(), replacement);
+        let after = cache.edit(&path).unwrap();
+        assert_eq!(after.get(mine), None);
+    }
+
     /// The writer's own preparation step runs on the table the edit built, so the
     /// invariant it enforces (the repository normalises references) holds for the
     /// table that is published.
