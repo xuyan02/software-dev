@@ -35,6 +35,13 @@ pub(crate) struct MemoryTasks {
     /// `Vec` across all tasks, the page was computed by filtering the whole store and sorting
     /// every match, so its cost grew with comments of unrelated tasks.
     pub(crate) comments: HashMap<Uuid, Vec<TaskCommentDAO>>,
+    /// `task_comments.id` -> the task whose rows hold it, the table's primary key.
+    ///
+    /// `comments` is keyed by task, so a second write of an id that another task's list holds
+    /// would not be seen there: Postgres refuses it (`id uuid primary key`, SQLSTATE 23505) and
+    /// this store has to answer the same. Only `add_comment` and the task delete touch it - a
+    /// partition neither reads nor writes comments.
+    pub(crate) comment_ids: HashMap<Uuid, Uuid>,
     pub(crate) inputs: HashSet<(Uuid, String)>,
     /// The event log, ascending by sequence number - the history `operations()` pages through.
     pub(crate) events: Vec<(u64, DomainEvent)>,
@@ -159,7 +166,11 @@ impl MemoryTasks {
         self.children.remove(&id);
         self.dependencies.remove(&id);
         self.actors.remove(&id);
-        self.comments.remove(&id);
+        if let Some(comments) = self.comments.remove(&id) {
+            for comment in &comments {
+                self.comment_ids.remove(&comment.id);
+            }
+        }
         self.inputs.retain(|(task_id, _)| *task_id != id);
         self.drop_events_of(id);
         self.cursors.remove(&id);

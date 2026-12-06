@@ -294,26 +294,31 @@ fn backend(error: sqlx::Error) -> RepoError {
 /// Turns a failed write into the error class the callers above the ports reason with.
 ///
 /// Every write path that maps its errors through this function - accounts, agents, issues,
-/// tasks, projects, code comments, review rows, task links and file quality scores - classifies
-/// the three SQLSTATEs the schema uses to refuse a write, instead of each one reading the code
-/// itself. The memory adapter answers the same writes the same way wherever it re-checks the
-/// reference, so the two backends agree where the crate's contract says they do:
+/// tasks, projects, code comments, review rows, task relations and file quality scores -
+/// classifies the three SQLSTATEs the schema uses to refuse a write, instead of each one reading
+/// the code itself. The memory adapter answers the same writes the same way wherever it
+/// re-checks the reference, so the two backends agree where the crate's contract says they do:
 ///
 /// - 23505 (unique violation) -> `RepoError::Duplicate`, the memory adapter's answer for a
 ///   repeated key; the service layer answers 409.
 /// - 23503 (foreign key violation) -> `RepoError::NotFound`, the memory adapter's answer for a
 ///   write that names a row that is not there (a project, task, comment or author). A `Backend`
-///   here would have been a 500 for a request the other adapter rejects as a 404. Two known
-///   exceptions are foreign keys the memory adapter does not re-check yet: `task_links.task_id`
-///   (Issue 01a247b4-5c1d-755e-987d-f5f91b8018d3) and
-///   `code_comments.resolved_by`/`closed_by`, so a link or a state change naming a missing row
-///   is `NotFound` here while that adapter still stores it; mapping them here at least keeps
-///   the write from being a 500, and the gap closes when those checks land.
-///   `project_members.account_id` is outside this mapping altogether: `insert_members` keeps
-///   `backend()` (see its note).
+///   here would have been a 500 for a request the other adapter rejects as a 404. The memory
+///   adapter re-checks the keys these writes name (`code_comments.resolved_by`/`closed_by`
+///   included, see its `save_state`), so both answer the same class. The one exception is
+///   `project_members.account_id`, which is outside this mapping altogether: `insert_members`
+///   keeps `backend()` on purpose (see its note).
 /// - 23514 (check violation) -> `RepoError::Invalid`, the memory adapter's answer for a value the
-///   schema refuses (`file_quality_scores.level` outside 1..=4). The constraint name travels in
-///   the message when Postgres reports one, the way `Duplicate` already carries it.
+///   schema refuses: `file_quality_scores.level` outside 1..=4, `code_comments.line` below 1,
+///   an `author_kind` outside its table's allowed set (`code_comments`, `code_comment_replies`,
+///   `git_review_threads`, `git_review_comments`) and `arche_merge_requests` whose source and
+///   target branch are the same. The constraint name travels in the message when Postgres
+///   reports one, the way `Duplicate` already carries it.
+///
+/// One rule both adapters answer `Ok(())` to rather than a refusal: a replay of the same
+/// `(task_id, idempotency_key)` on `task_operations`, which each dispatcher pre-checks before the
+/// insert, so the unique key is only the guard against two writers racing (see the memory
+/// adapter's `task::partition`).
 ///
 /// Anything else stays a `Backend` error: a lost connection or a malformed statement is not a
 /// request the memory adapter could answer, and must keep reaching the caller as a 500.

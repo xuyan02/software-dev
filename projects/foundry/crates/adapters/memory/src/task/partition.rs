@@ -246,6 +246,15 @@ impl InMemoryStore {
                 operation,
                 idempotency_key,
             } => {
+                // `state.inputs` is the memory side of `task_operations` (renamed from
+                // `task_inputs` in 0008), where `unique (task_id, idempotency_key)` is a unique
+                // key. Sending the same key twice is idempotent, not a conflict, on both
+                // adapters: `PostgresTaskDispatcher::apply_command` runs the same `select 1 from
+                // task_operations where task_id = $1 and idempotency_key = $2` and answers
+                // `Ok(())` when it finds the row, and only a concurrent writer that slips past
+                // that check sees SQLSTATE 23505 (`Duplicate`). Answering `Duplicate` here for
+                // the ordinary replay would make the two backends disagree on the one request
+                // the key exists for; the unique index stays the race guard on both sides.
                 if state.inputs.contains(&(task_id, idempotency_key.clone())) {
                     return Ok(());
                 }
@@ -254,6 +263,12 @@ impl InMemoryStore {
                         "completed tasks accept no operation".to_string(),
                     ));
                 }
+                // `task_operations.actor_id references accounts (id)` (`0008`), and an unknown
+                // actor is `Forbidden` on both adapters: `load_actor(actor_id).await?` answering
+                // `None` is `TaskDispatchError::Forbidden` in
+                // `PostgresTaskDispatcher::apply_command`, not the `NotFound` a foreign key
+                // would be. The dispatcher's error is the one the API turns into a status code,
+                // so it stays the same class here.
                 let actor = self
                     .task_actor(actor_id)
                     .ok_or_else(|| TaskDispatchError::Forbidden("unknown actor".to_string()))?;
