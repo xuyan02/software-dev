@@ -1741,6 +1741,17 @@ mod tests {
         // A `project` action rather than a tool name; the test asserts it is in
         // that tool's action enum.
         "quality_get",
+        // Workflow-definition vocabulary a skill quotes: the `created` entry
+        // key that creates a child from a stage, the child input fields a group
+        // task reads, the task field `task_get` reports, and the operations a
+        // skill tells the model to send. None of these is a tool.
+        "create_child",
+        "dispatch_failed",
+        "groups_created",
+        "no_changes",
+        "source_git_commit",
+        "target_branch",
+        "workflow_version",
         // Workflow, stage, role and group names (`code_develop`,
         // `design_iteration`, `style_inspection`, ...).
         "architecture_design_iteration",
@@ -1760,6 +1771,8 @@ mod tests {
         "in_progress",
         "logic_inspection",
         "requirements_analysis",
+        "structure_survey",
+        "structure_synthesis",
         "style_inspection",
     ];
 
