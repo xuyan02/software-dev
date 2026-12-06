@@ -1,10 +1,11 @@
 //! Bringing this branch up to date with the remote.
 //!
-//! A pull either applies the remote on its own ([`PullOutcome::Normal`]) or, for
-//! `--rebase --manual` on a branch whose local commits the remote does not have, stops with
-//! the local work kept on a backup branch ([`PullOutcome::ManualRebase`]). A branch that
-//! diverged and was not given `--rebase` is neither: it is an error, so a caller is never
-//! handed a half-applied pull.
+//! A pull either leaves the branch in step with the remote on its own
+//! ([`PullOutcome::Normal`], which also covers the pulls where there was nothing to apply)
+//! or, for `--rebase --manual` on a branch whose local commits the remote does not have,
+//! stops with the local work kept on a backup branch ([`PullOutcome::ManualRebase`]). A
+//! branch that diverged and was not given `--rebase` is neither: it is an error, so a
+//! caller is never handed a half-applied pull.
 
 use std::collections::BTreeSet;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -20,10 +21,12 @@ use crate::progress::Progress;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PullOutcome {
-    /// The pull brought the branch to the remote on its own: the two tips were already the
-    /// same, the local branch was ahead of the remote (nothing came in, and a later push
-    /// fast-forwards the remote), or the remote's commits were applied - by the
-    /// fast-forward of a plain pull or the rebase of `--rebase`.
+    /// The pull left the branch in step with the remote without asking the caller: the two
+    /// tips were already the same; the local branch was ahead of the remote (nothing came
+    /// in, and a later push fast-forwards the remote); the local branch had no remote
+    /// counterpart yet (nothing came in, and a later push creates the remote branch); or the
+    /// remote's commits were applied - by the fast-forward of a plain pull or the rebase of
+    /// `--rebase`.
     Normal,
     /// The current branch was reset to the remote tip. Local work is preserved
     /// on `backup`; the caller should reapply it manually and commit.

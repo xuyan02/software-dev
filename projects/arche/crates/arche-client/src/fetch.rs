@@ -795,8 +795,10 @@ fn names_gone(repo: &Repository, branch: Option<&str>, missing: &HashSet<String>
 ///
 /// `branch` is what a caller that reads one ref asks for: only that branch's records are
 /// carried, and the ref listing is scoped to it (see [`transfer_carrying`]). `None` is a
-/// whole-repository transfer - what [`fetch`] and [`clone_from`] run - and carries every
-/// branch the remote names. The transport is picked by the URL alone: `http(s)` is
+/// whole-repository transfer, which is what [`fetch`] runs, and carries every branch the
+/// remote names. `clone_from` asks for the same transfer with `None` but takes it itself
+/// rather than through this function, so that a clone's failure reads as the clone's (see
+/// `clone.rs`). The transport is picked by the URL alone: `http(s)` is
 /// [`http_fetch`], an `ssh` URL is [`ssh_fetch`], and anything else is a path on this
 /// machine, which is the same-host copy ([`LocalCopy`]) rather than a network transfer.
 fn fetch_branches(repo: &Repository, branch: Option<&str>) -> Result<FetchTransfer> {
