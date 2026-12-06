@@ -29,7 +29,7 @@ use arche_core::{AlreadyExists, NoSuchRepository, Repository, is_unfinished_init
 use crate::answers::{
     CommentsAnswer, INVALID_RECORD_NAME, ListingAnswer, ListingRequest, RecordAnswer, RefListing,
     answer_room_message, comments_answer, listing_answer, listing_query, listing_too_large_message,
-    record_answer, ref_listing, too_large_message,
+    query_pairs, query_value, record_answer, ref_listing_answer, too_large_message,
 };
 use crate::body::{AnswerBody, Body, HeldBytes, MAX_ANSWER_BODY, text};
 use crate::push::{
@@ -280,17 +280,16 @@ fn create_repository(repositories: &Repositories, ask: &Ask<'_>) -> Result<Answe
     let query = ask.path.split_once('?').map(|(_, q)| q).unwrap_or("");
     let mut name = None;
     let mut source = None;
-    for pair in query.split('&') {
-        let Some((key, value)) = pair.split_once('=') else {
-            continue;
-        };
+    // The query is read through the crate's one parser (`query_pairs`, `query_value`), the
+    // same one a listing and the `?push=` of a record write are read with: one rule for how a
+    // pair is split, and one sentence for a value that is not valid percent-encoding.
+    for (key, value) in query_pairs(query) {
         // Both are the client's text, and a source URL holds `://` and often `?` and `&`:
         // the value is decoded here, so the repository is created with what the client
         // meant and not with what a URL escaping layer turned it into.
-        let Some(value) = decode_query_value(value) else {
-            return Ok(Answer::Refused(format!(
-                "query parameter {key} is not correctly encoded"
-            )));
+        let value = match query_value(key, value) {
+            Ok(value) => value,
+            Err(error) => return Ok(Answer::Refused(format!("{error:#}"))),
         };
         match key {
             "name" => name = Some(value),
@@ -329,7 +328,7 @@ fn about_a_repository(
         // The three read paths below are one implementation each, and the same ones the
         // stdio commands run: what a transport adds is the encoding of the answer, never the
         // rule that produced it.
-        ("GET", "refs") => Ok(match ref_listing(repo, ask.answers)? {
+        ("GET", "refs") => Ok(match ref_listing_answer(repo, ask.answers)? {
             RefListing::Body(body) => Answer::Body(body),
             RefListing::TooLarge => Answer::TooLarge(too_large_message()),
             RefListing::Busy => Answer::Busy(answer_room_message()),
@@ -539,9 +538,11 @@ fn write_record(
     // published or given up ([`PushSessions::stage`]).
     match repositories.sessions.stage(repo, &name, relative, ask.body) {
         Ok(()) => Ok(Answer::Body(AnswerBody::bounded(Vec::new()))),
-        // Which of the three ways this write can end it is - too large for one upload, an
-        // upload that was given up, the request's own name, or this server failing to write
-        // the area - is [`staging_answer`]'s, by the error's type.
+        // Which of the four outcomes this write has - too large for one upload (`413`), an
+        // upload that was given up (`409`), the request's own errors (`400`: a session name
+        // this server never opened, or a record in the bundle that does not parse), or this
+        // server failing to write the area (`Err`, which the transport answers `500`) - is
+        // [`staging_answer`]'s, by the error's type.
         Err(error) => staging_answer(error),
     }
 }
@@ -550,15 +551,14 @@ fn write_record(
 ///
 /// It is the name the server answered when it opened the session ([`PushSessions::open`]),
 /// carried back by the client, so reading it here is only ever comparing it with the names
-/// the registry holds - it is never a path.
+/// the registry holds - it is never a path. The query is read with the crate's one parser
+/// ([`query_pairs`], [`query_value`]); only the `push` pair is decoded, and a name that is not
+/// valid percent-encoding is no name this server answered - the write is refused as one that
+/// named no session at all.
 pub(crate) fn push_id(path: &str) -> Option<String> {
     let query = path.split_once('?')?.1;
-    for pair in query.split('&') {
-        if let Some(("push", value)) = pair.split_once('=') {
-            return decode_query_value(value);
-        }
-    }
-    None
+    let (_, value) = query_pairs(query).find(|(key, _)| *key == "push")?;
+    query_value("push", value).ok()
 }
 
 /// The answer to a request that asked for a push session.
