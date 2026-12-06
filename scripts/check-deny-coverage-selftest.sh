@@ -2,10 +2,11 @@
 #
 # Self-test for `scripts/check-deny-coverage.sh`.
 #
-# The check is only worth its exit code if it reads every dependency Cargo accepts: it derives
-# the workspace-internal closure from the member manifests, and an edge it cannot read is an
-# edge the layer lists are never compared against - the gate stays green while a reversed edge
-# passes. Cargo writes the same edge in several shapes (`[dependencies]`,
+# The check is only worth its exit code if it reads every dependency shape it claims to read (the
+# reader note in `scripts/check-deny-coverage.sh` lists them, and says what a shape outside that
+# list costs): it derives the workspace-internal closure from the member manifests, and an edge it
+# cannot read is an edge the layer lists are never compared against - the gate stays green while a
+# reversed edge passes. Cargo writes the same edge in several shapes (`[dependencies]`,
 # `[target.'cfg(unix)'.dependencies]`, `[dependencies.<name>]`, a rename inherited from the root's
 # `[workspace.dependencies]`, ...), so each shape is pinned here against a fixture workspace: a
 # shape the parser loses breaks the chain, so that link's case below and the covered case both
@@ -50,10 +51,10 @@ fixture() {
   # spanned shapes below, where an inline table stays on one line but an array value inside it
   # continues on the following lines (the shape the root `Cargo.toml`'s `sqlx` uses). The fixture
   # as a whole is not a workspace Cargo loads - the members have no targets (no `src/lib.rs`, no
-  # `[lib]`), so a `cargo metadata` based reader would have to add them first. That is a fact
-  # about this fixture, not the reason the check reads TOML itself; the reader notes in
-  # `scripts/check-deny-coverage.sh` say why the gate keeps its own reader, and the same notes
-  # say what adding a shape here costs (a chain link *and* a `deny` case).
+  # `[lib]`), so a `cargo metadata` based reader would have to add them first. That is a property
+  # of this fixture; the reader notes in `scripts/check-deny-coverage.sh` give it as the second of
+  # the two reasons the gate keeps its own reader (the first being that the gate has no jq/python),
+  # and the same notes say what adding a shape here costs (a chain link *and* a `deny` case).
   cat >"$dir/Cargo.toml" <<'EOF'
 [workspace]
 resolver = "3"

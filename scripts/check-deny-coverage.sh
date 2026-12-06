@@ -45,11 +45,12 @@ set -euo pipefail
 # The one place the contract is spelled out: the workspace directory is the only argument, and an
 # argument that is not understood is a different error from a directory that does not exist, so the
 # two are not merged. The text goes to stderr for an error and to stdout when the argument is
-# `stdout`, because help is the one path whose output is the point - a caller that pipes it
-# (`| grep`, `| less`) gets nothing otherwise. `scripts/check-migrations.sh` deliberately differs,
-# writing both its `usage()` and its `-h` output to stderr; aligning the two scripts belongs to a
-# change of its own. The name is spelled out below instead of taken from `$(basename "$0")` as that
-# script does, so the line a caller reads is the same however the check was reached.
+# `stdout`, the only word this function reads - every other value, including none, writes stderr;
+# help is the one path whose output is the point, because a caller that pipes it (`| grep`,
+# `| less`) gets nothing otherwise. `scripts/check-migrations.sh` deliberately differs, writing
+# both its `usage()` and its `-h` output to stderr; aligning the two scripts belongs to a change
+# of its own. The name is spelled out below instead of taken from `$(basename "$0")` as that script
+# does, so the line a caller reads is the same however the check was reached.
 usage() {
   local fd=2
   [[ "${1:-}" == stdout ]] && fd=1
@@ -419,7 +420,7 @@ dep_reader_awk="$(cat <<'AWK'
     # would depend on the spacing inside the array, which is why both paths share the scan.
     function inherits_workspace(rest) {
       if (rest ~ /^[[:space:]]*\.[[:space:]]*workspace[[:space:]]*=[[:space:]]*true/) return 1
-      if (rest ~ /=[[:space:]]*\{/ && inherits_in_continuation(rest)) return 1
+      if (rest ~ /=[[:space:]]*\{/ && inherits_in_value(rest)) return 1
       return 0
     }
     # Whether a line of a dependency's value - the declaration line itself or a continuation line,
@@ -432,7 +433,7 @@ dep_reader_awk="$(cat <<'AWK'
     #   - it stands outside quotes: a `features` array may hold the string "workspace = true", and
     #     reading that element as inheritance would run the root's rename over a dependency the
     #     member declares itself - the same silent lost edge this reader exists to avoid.
-    function inherits_in_continuation(line,   i, c, quote, prev, rest) {
+    function inherits_in_value(line,   i, c, quote, prev, rest) {
       quote = ""
       prev = ""
       for (i = 1; i <= length(line); i++) {
@@ -511,13 +512,13 @@ dep_reader_awk="$(cat <<'AWK'
       # A continuation line of a row whose inline table is still open (an array value spans
       # lines) is not a dependency row: the only thing it can still say about the edge is
       # `package = "..."` or `workspace = true`, and both are read wherever on such a line they
-      # stand as a key (see `inherits_in_continuation` for the quote handling).
+      # stand as a key (see `inherits_in_value` for the quote handling).
       if (row_open > 0) {
         if (row_pkg == "") {
           pkg = package_name(line)
           if (pkg != "") row_pkg = pkg
         }
-        if (!row_inherit && inherits_in_continuation(line)) row_inherit = 1
+        if (!row_inherit && inherits_in_value(line)) row_inherit = 1
         row_open += bracket_delta(line)
         if (row_open <= 0) flush_row()
         next
