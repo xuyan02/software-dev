@@ -107,17 +107,19 @@ workflow-editor SPA：它是 npm 包、需要 node 而不是 Rust 工具链，�
 `cargo deny check` 判定所用的 advisory 数据库同样是钉住的，不是「运行那一刻的最新版」。唯一读取位置是
 `deny.toml` 的 `[advisories] db-path = ".cache/cargo-deny"`（已被 `.gitignore` 忽略）：根 workspace 与
 每个独立 workspace 共用这一份快照，路径由 `scripts/check-deny.sh` 在仓库根解析后传给 cargo-deny。
-`scripts/check-deny.sh` 是门禁里唯一的调用者，它只在快照缺失时联网 fetch（3 次、指数退避，逐次打印
-尝试次数），随后以 `--offline` 执行检查——快照在手时这一步不访问网络，结论只取决于树的内容。CI 用
-`actions/cache` 按固定 key 缓存该目录，只有缓存未命中才会走那条联网路径。
+`scripts/check-deny.sh` 是门禁里唯一的调用者，只在快照缺失或不可用（checkout 的 git HEAD 读不出来，或里面
+没有任何公告）时联网 fetch（3 次、指数退避，逐次打印尝试次数），随后以 `--offline` 执行检查——快照在手时
+这一步不访问网络，结论只取决于树的内容；它会把读到的那份快照及其 HEAD 打印出来，脚本头部列出所依赖的目录
+布局、git 命令、公告文件标记与退出码（都按 0.22.3 观察）。CI 用 `actions/cache` 按固定 key 缓存该目录，
+只有缓存未命中才会走那条联网路径。
 
-刷新快照是独立动作，不是每次门禁的副作用：`scripts/check-deny.sh --refresh` 拉取一次，再 bump
-`.github/workflows/ci.yml` 里该缓存的 key，并删掉上一代条目（`gh cache delete
-cargo-deny-advisory-db-v1`，或在 Actions 缓存页面删除）——固定 key 让 CI 读的就是这棵树验证过的那份快照，
-删除旧条目则避免 `restore-keys` 把同一份旧快照又挂到新 key 下。`[advisories] maximum-db-staleness` 负责让
-长期没刷新的快照失败，而不是一直静悄悄用下去。失败时先看输出里的那一类：`advisory database unavailable: ...`（脚本退出码 3，含快照
-缺失、拉取失败或已过期）表示问题在数据库/网络/缓存，与这次改动无关；cargo-deny 自己打印的策略错误（如
-`error[rejected]`，退出码 4）才是这次改动需要处理的。
+快照没有过期时间：它一直是这棵树被判定的那份数据库，不会因为某个日期到了而变红。刷新是独立动作，不是每次
+门禁的副作用：本地 `scripts/check-deny.sh --refresh` 只刷新本机这份 checkout（用来先看新快照会怎么说），
+CI 不读它；让 CI 换一份快照要 bump `.github/workflows/ci.yml` 里该缓存的 key，并删掉上一代条目（`gh cache
+delete cargo-deny-advisory-db-v1`，或在 Actions 缓存页面删除）——删除旧条目是为了避免 `restore-keys` 把同一份
+旧快照又挂到新 key 下。多久刷新一次是 review 决定的事情。失败时先看输出和退出码：`advisory database
+unavailable: ...`（脚本退出码 3，指快照缺失/损坏且拉不到，或检查无法对着它跑完）表示问题在数据库/网络/缓存，
+与这次改动无关；cargo-deny 自己打印的策略错误（如 `error[rejected]: ...`，退出码 4）才是这次改动需要处理的。
 
 ### 数据库迁移
 

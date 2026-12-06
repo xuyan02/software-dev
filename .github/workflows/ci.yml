@@ -56,20 +56,22 @@ jobs:
         run: rustup show
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       # `cargo deny check` reads the advisory-database snapshot in `.cache/cargo-deny`
-      # (declared by `[advisories] db-path` in `deny.toml`), not whatever GitHub serves during
-      # the run: a gate verdict must depend on the tree, and fetching it three times per run
-      # made an unchanged tree fail on a network error. The key is fixed on purpose - a cache
-      # entry is immutable, so a later run cannot silently replace the snapshot this one
-      # checked against. `restore-keys` only matters while an older entry still exists: it then
-      # lets a bumped key start from that snapshot instead of fetching.
-      # Refreshing is a reviewable change, not something a run does: `scripts/check-deny.sh
-      # --refresh` locally (one fetch), bump `-v1` here, and delete the previous entry
-      # (`gh cache delete cargo-deny-advisory-db-v1`) so the new key really fetches instead of
-      # restoring the old snapshot. `[advisories] maximum-db-staleness` fails a snapshot that
-      # nobody refreshed as `advisory database unavailable`, not as a policy failure.
-      # On a miss there is no snapshot and `scripts/check-deny.sh` fetches it once (3 attempts,
-      # exponential backoff, each printed): that is the only network access the deny step
-      # makes, and the check itself runs with `--offline`.
+      # (declared by `[advisories] db-path` in `deny.toml`), not whatever GitHub serves
+      # during the run: a gate verdict must depend on the tree, and fetching it three times
+      # per run made an unchanged tree fail on a network error. The key is fixed on purpose -
+      # a cache entry is immutable, so the run that populates it fetches once and every
+      # later run reads that same snapshot, whatever it is. `restore-keys` only matters
+      # while an older entry still exists: it then lets a bumped key start from that
+      # snapshot instead of fetching. On a miss there is no snapshot and
+      # `scripts/check-deny.sh` fetches it once (3 attempts, exponential backoff, each
+      # printed): that is the only network access the deny step makes, and the check itself
+      # runs with `--offline`.
+      # The snapshot has no expiry, so nothing in this file turns the gate red because a
+      # date passed. When a refresh is wanted, bump `-v1` here and delete the previous entry
+      # (`gh cache delete cargo-deny-advisory-db-v1`) so `restore-keys` does not hand it back
+      # under the new key; the next run then fetches a new snapshot itself.
+      # `scripts/check-deny.sh --refresh` is for a local checkout only - CI never reads it,
+      # so it shows what a new snapshot would say, it does not update this cache.
       - name: Advisory database cache
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:

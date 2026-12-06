@@ -14,24 +14,26 @@ yanked = "warn"
 #     read the same snapshot (their directories carry no `deny.toml` of their own, and the
 #     script selects them with `--manifest-path` instead of relying on config discovery).
 #   * `scripts/check-deny.sh` is the only caller in the gate. It fetches the database only
-#     when the snapshot is missing (3 attempts, exponential backoff, each attempt printed -
-#     that is the one path that uses the network) and then checks with `--offline`, so a
-#     populated cache makes no advisory-db request at all.
-#   * Refreshing is deliberate, never a side effect of running the gate: run
-#     `scripts/check-deny.sh --refresh`, then bump the cache key of the `.cache/cargo-deny`
-#     step in `.github/workflows/ci.yml` and delete the previous entry
-#     (`gh cache delete cargo-deny-advisory-db-v1`, or the Actions cache page). The fixed
-#     key is what keeps CI reading the snapshot this tree was tested against; the deletion
-#     is what stops the step's `restore-keys` from handing the old snapshot back under the
-#     new key.
-#   * `maximum-db-staleness` bounds how old the snapshot may be, so a cache that nobody
-#     refreshed does not silently keep checking against old advisories: cargo-deny reports
-#     `repository is stale`, and `scripts/check-deny.sh` reports it as
-#     `advisory database unavailable: ...` (exit code 3) - distinct from a policy failure,
-#     which is cargo-deny's own error (exit code 4). `docs/conventions.md` says how to read
-#     the two.
+#     when the snapshot is missing or unusable (3 attempts, exponential backoff, each
+#     attempt printed - that is the one path that uses the network) and then checks with
+#     `--offline`, so a populated cache makes no advisory-db request at all. Which checkout
+#     it read is printed together with that checkout's git HEAD; the directory layout, the
+#     git command, the "a snapshot must contain advisories" rule and the exit codes it
+#     relies on are listed in that script's header.
+#   * There is no expiry: a snapshot stays the database this tree is judged against until
+#     someone refreshes it, so the verdict never changes because a date passed. Refreshing
+#     is a deliberate change, not a side effect of a run: `scripts/check-deny.sh --refresh`
+#     refreshes the local checkout, and CI picks up a new snapshot by bumping the cache key
+#     of the `.cache/cargo-deny` step in `.github/workflows/ci.yml` (deleting the previous
+#     entry with `gh cache delete cargo-deny-advisory-db-v1` stops `restore-keys` from
+#     handing the old snapshot back under the new key). How often that is worth doing is a
+#     review decision, not something a run decides.
+#   * Failures are classified by exit code, so a database problem and a policy failure do
+#     not look alike: exit code 3 with `advisory database unavailable: ...` means the
+#     database (no usable snapshot and it could not be fetched, or the check could not run
+#     against it), while exit code 4 is cargo-deny's own rejection
+#     (`error[rejected]: ...`). `docs/conventions.md` says how to read the two.
 db-path = ".cache/cargo-deny"
-maximum-db-staleness = "P90D"
 
 [licenses]
 version = 2
