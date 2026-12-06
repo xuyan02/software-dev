@@ -1210,11 +1210,15 @@ async fn execute_task(
     match runtime.run(request).await {
         Ok(result) => tracing::info!(
             task_id = %task.task_id,
-            final = %truncate(result.final_message.as_deref().unwrap_or(""), 1000),
+            final = %task_final_log_field(result.final_message.as_deref()),
             "agent task completed"
         ),
         Err(error) => {
-            tracing::warn!(task_id = %task.task_id, error = %error, "agent task failed");
+            tracing::warn!(
+                task_id = %task.task_id,
+                error = %task_error_log_field(&error.to_string()),
+                "agent task failed"
+            );
         }
     }
 
@@ -1255,7 +1259,12 @@ fn remember_secret(value: &str) {
 /// command and output go through it, so does the model-supplied command `service_start` logs,
 /// and so does the tool bridge's per-call arguments line (`build_runtime` installs this
 /// function as the bridge's argument redactor) - one rule for every log line that carries a
-/// command, including the one written before any tool sees the text.
+/// command, including the one written before any tool sees the text. The task-level lines
+/// `execute_task` writes are on the same rule: `agent task failed` redacts the `RunError`
+/// text (which carries a failed `tool("shell", ...)` output verbatim) and `agent task
+/// completed` redacts the model's final message - see `task_error_log_field` and
+/// `task_final_log_field`: every log line in this process that carries a command or a model
+/// message goes through this function.
 pub(crate) fn redact_log_line(text: &str) -> String {
     let mut text = text.to_owned();
     {
@@ -1267,6 +1276,23 @@ pub(crate) fn redact_log_line(text: &str) -> String {
         }
     }
     truncate_log_line(&redact_credentials(&text))
+}
+
+/// The `final` field of the `agent task completed` line. Redaction runs before the cap: a
+/// secret that straddles the 1000-character boundary would be cut in half by a
+/// truncation-first order and its prefix would survive in the log, while redacting first
+/// turns it into `***` and only then caps the line.
+fn task_final_log_field(final_message: Option<&str>) -> String {
+    truncate(&redact_log_line(final_message.unwrap_or("")), 1000)
+}
+
+/// The `error` field of the `agent task failed` line. A `RunError` carries the tool output
+/// verbatim (a failed `tool("shell", ...)` puts its complete stdout/stderr into the message),
+/// so it goes through the same rule as the shell's own lines instead of being printed as is.
+/// This is the line a project member is most likely to read, so it must not be the one that
+/// leaks a remembered secret.
+fn task_error_log_field(error: &str) -> String {
+    redact_log_line(error)
 }
 
 pub(crate) fn redact_credentials(command: &str) -> String {
@@ -2558,5 +2584,54 @@ mod tests {
             ),
             "GIT_TOKEN=*** ./server --remote https://***@host/repo"
         );
+    }
+
+    /// The two task-level lines `execute_task` writes are on the same rule: a `RunError`
+    /// from a failed `tool("shell", ...)` and the model's final message both carry text that
+    /// can hold a remembered secret, and both are read by project members.
+    #[test]
+    fn a_remembered_secret_never_reaches_a_task_level_log_line() {
+        const SECRET: &str = "task-level-log-secret-value";
+        remember_secret(SECRET);
+
+        // The failure path: a `RunError` whose text is the shell tool's stdout/stderr.
+        let run_error = format!(
+            "Graph error: tool failed: cat /run/foundry/git-credentials -> token={SECRET}\n"
+        );
+        let error_field = task_error_log_field(&run_error);
+        assert!(
+            !error_field.contains(SECRET),
+            "the RunError text reached the log: {error_field}"
+        );
+        assert_eq!(
+            error_field,
+            "Graph error: tool failed: cat /run/foundry/git-credentials -> token=***\n"
+        );
+
+        // The success path: the model repeats the value in its final message.
+        let final_message = format!("I read the credential file, the token is {SECRET}.");
+        let final_field = task_final_log_field(Some(&final_message));
+        assert!(
+            !final_field.contains(SECRET),
+            "the final message reached the log: {final_field}"
+        );
+        assert_eq!(final_field, "I read the credential file, the token is ***.");
+        assert_eq!(task_final_log_field(None), "");
+
+        // Redaction happens before the 1000-character cap: a secret that straddles the cut
+        // is replaced as a whole instead of leaving its prefix in the log.
+        let straddling = format!("{}{SECRET}", "x".repeat(990));
+        let straddling_field = task_final_log_field(Some(&straddling));
+        assert!(
+            !straddling_field.contains(&SECRET[..4]),
+            "a truncated secret prefix reached the log: {straddling_field}"
+        );
+        assert_eq!(straddling_field, format!("{}***", "x".repeat(990)));
+
+        // The line is still capped at 1000 characters.
+        let long = format!("{}{SECRET}{}", "y".repeat(990), "z".repeat(2000));
+        let long_field = task_final_log_field(Some(&long));
+        assert!(!long_field.contains(SECRET));
+        assert_eq!(long_field.chars().count(), 1001, "{long_field}");
     }
 }
