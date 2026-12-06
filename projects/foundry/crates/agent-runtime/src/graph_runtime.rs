@@ -12,11 +12,43 @@ use std::path::Path;
 use std::rc::Rc;
 use std::sync::Arc;
 
-/// Convert Foundry's tool registry into graph-lang's.
+/// How the bridge redacts the text it writes about a call: the arguments, and a
+/// tool's failure message.
+///
+/// The bridge is the first log line a model-supplied command reaches - earlier
+/// than `shell` or `service_start` see the same text - so the process that owns
+/// the secrets has to supply the rule. agentd passes its `redact_log_line`; the
+/// default only truncates, which keeps this crate free of credential knowledge.
+pub type LogRedactor = Arc<dyn Fn(&str) -> String + Send + Sync>;
+
+/// The redactor `tools_for_graph` uses when the caller has no secret-aware one.
+/// A model can put a whole file into `arguments`, so the line is still bounded.
+pub fn default_log_redactor() -> LogRedactor {
+    Arc::new(|text: &str| {
+        const MAX_CHARS: usize = 4096;
+        if text.chars().count() <= MAX_CHARS {
+            return text.to_owned();
+        }
+        let mut truncated: String = text.chars().take(MAX_CHARS).collect();
+        truncated.push('\u{2026}');
+        truncated
+    })
+}
+
+/// Convert Foundry's tool registry into graph-lang's, logging arguments with the
+/// default redactor.
 ///
 /// Foundry tools stay `Send + Sync`; graph-lang's registry uses `Rc` because a
 /// graph runs on one thread.
 pub fn tools_for_graph(tools: &crate::ToolRegistry) -> Rc<gl::llm::ToolRegistry> {
+    tools_for_graph_with(tools, default_log_redactor())
+}
+
+/// As `tools_for_graph`, with the caller's rule for the per-call log line.
+pub fn tools_for_graph_with(
+    tools: &crate::ToolRegistry,
+    redact_log: LogRedactor,
+) -> Rc<gl::llm::ToolRegistry> {
     let mut registry = gl::llm::ToolRegistry::new();
 
     for name in tools.names() {
@@ -28,6 +60,7 @@ pub fn tools_for_graph(tools: &crate::ToolRegistry) -> Rc<gl::llm::ToolRegistry>
             .register(Rc::new(FoundryTool {
                 name: name.clone(),
                 tool,
+                redact_log: Arc::clone(&redact_log),
             }))
             .is_err()
         {
@@ -65,6 +98,7 @@ impl gl::runtime::ToolRuntime for FoundryToolRuntime {
 struct FoundryTool {
     name: String,
     tool: Arc<dyn crate::Tool>,
+    redact_log: LogRedactor,
 }
 
 #[async_trait(?Send)]
@@ -84,9 +118,12 @@ impl gl::llm::Tool for FoundryTool {
         context: &gl::llm::ToolContext,
     ) -> Result<gl::llm::ToolOutput, gl::llm::ToolError> {
         // Both graph-lang tool paths (the LLM loop and Lua's `tool`) end here,
-        // so this is the one place that can log every call an agent makes.
+        // so this is the one place that can log every call an agent makes. The
+        // arguments and any failure message go through `redact_log` first: a
+        // command lives in them, and a token must not survive this hop when
+        // `shell` redacts the very same text one hop later.
         let started = std::time::Instant::now();
-        let arguments_log = arguments.to_string();
+        let arguments_log = (self.redact_log)(&arguments.to_string());
         let output = self
             .tool
             .call(
@@ -115,7 +152,7 @@ impl gl::llm::Tool for FoundryTool {
                 self.name,
                 arguments_log,
                 elapsed_ms,
-                output.content
+                (self.redact_log)(&output.content)
             ),
             Err(error) => tracing::warn!(
                 target: "foundry_agent_runtime::tool",
@@ -123,7 +160,7 @@ impl gl::llm::Tool for FoundryTool {
                 self.name,
                 arguments_log,
                 elapsed_ms,
-                error.message
+                (self.redact_log)(&error.message)
             ),
         }
         let output = output.map_err(|error| gl::llm::ToolError::new(error.code, error.message))?;
@@ -305,6 +342,36 @@ mod tests {
         }
     }
 
+    /// A log sink that keeps every byte the subscriber writes, so a test can
+    /// assert what a call actually logged instead of trusting the format string.
+    #[derive(Clone, Default)]
+    struct CapturedLogs(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for CapturedLogs {
+        fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().expect("log lock").extend_from_slice(buffer);
+            Ok(buffer.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for CapturedLogs {
+        type Writer = CapturedLogs;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    impl CapturedLogs {
+        fn contents(&self) -> String {
+            String::from_utf8(self.0.lock().expect("log lock").clone()).expect("utf8 log")
+        }
+    }
+
     /// A graph that calls `tool(name, { value = 9 })` and answers with the
     /// `value` the tool returned. The fake tools below answer `value + 1` for
     /// the 9 they receive, so a wrong argument cannot pass as a right one.
@@ -412,6 +479,7 @@ edge call -> exit
         let foundry_tool = FoundryTool {
             name: "fake_image".to_string(),
             tool: tool.clone(),
+            redact_log: default_log_redactor(),
         };
 
         let output = foundry_tool
@@ -437,6 +505,7 @@ edge call -> exit
         let foundry_tool = FoundryTool {
             name: "fake_fail".to_string(),
             tool,
+            redact_log: default_log_redactor(),
         };
         let error: GraphToolError = foundry_tool
             .call(json!({}), &graph_context())
@@ -458,5 +527,72 @@ edge call -> exit
             .await
             .expect_err("an unregistered tool must fail the graph");
         assert!(error.to_string().contains("not_a_tool"), "{error}");
+    }
+
+    /// The bridge logs the arguments of every call, so it is the first line a
+    /// model-supplied command reaches - earlier than `shell` redacts the same
+    /// text. The redactor it is given has to own that line, otherwise a token
+    /// one hop away from a redacted log ends up verbatim in the agent log.
+    #[test]
+    fn tool_arguments_are_redacted_before_the_call_is_logged() {
+        const TOKEN: &str = "token-that-must-not-be-logged";
+        let captured = CapturedLogs::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(captured.clone())
+            .with_ansi(false)
+            .with_max_level(tracing::Level::INFO)
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("runtime")
+                .block_on(async {
+                    let (tool, _) =
+                        recording_tool("fake_shell", Outcome::Success(ToolOutput::success("ok")));
+                    let redact: LogRedactor = Arc::new(|text: &str| text.replace(TOKEN, "***"));
+                    FoundryTool {
+                        name: "fake_shell".to_string(),
+                        tool,
+                        redact_log: Arc::clone(&redact),
+                    }
+                    .call(
+                        json!({ "command": format!("GIT_TOKEN={TOKEN} ./server") }),
+                        &graph_context(),
+                    )
+                    .await
+                    .expect("tool answers");
+
+                    let (tool, _) = recording_tool(
+                        "fake_failing_shell",
+                        Outcome::Failure(crate::ToolError::new(
+                            1,
+                            format!("stderr: GIT_TOKEN={TOKEN}"),
+                        )),
+                    );
+                    FoundryTool {
+                        name: "fake_failing_shell".to_string(),
+                        tool,
+                        redact_log: redact,
+                    }
+                    .call(
+                        json!({ "command": format!("GIT_TOKEN={TOKEN} ./server") }),
+                        &graph_context(),
+                    )
+                    .await
+                    .expect_err("the fake tool fails");
+                });
+        });
+
+        let logs = captured.contents();
+        assert!(
+            logs.contains("fake_shell"),
+            "the call line was not logged: {logs}"
+        );
+        assert!(!logs.contains(TOKEN), "the token reached the log: {logs}");
+        assert!(
+            logs.contains("GIT_TOKEN=***"),
+            "the redactor was not applied: {logs}"
+        );
     }
 }

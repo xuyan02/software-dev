@@ -78,6 +78,7 @@ pub struct AgentRuntime {
     graph: PathBuf,
     model: Arc<dyn gl::llm::ModelGateway + Send + Sync>,
     tools: Arc<crate::ToolRegistry>,
+    redact_log: crate::graph_runtime::LogRedactor,
 }
 
 impl AgentRuntime {
@@ -92,7 +93,19 @@ impl AgentRuntime {
             graph,
             model,
             tools,
+            redact_log: crate::graph_runtime::default_log_redactor(),
         }
+    }
+
+    /// Replace how the tool bridge redacts the text it logs about a call.
+    ///
+    /// The bridge logs every call's arguments before any tool sees them, so the
+    /// process that owns the secrets has to supply this rule: agentd passes its
+    /// `redact_log_line`, which is also what `shell` and `service_start` use.
+    /// The default only truncates.
+    pub fn with_log_redactor(mut self, redact_log: crate::graph_runtime::LogRedactor) -> Self {
+        self.redact_log = redact_log;
+        self
     }
 
     pub async fn run(&self, request: AgentRunRequest) -> Result<RunResult, RunError> {
@@ -100,7 +113,8 @@ impl AgentRuntime {
         // it directly keeps it on the caller's task: agentd runs its workers on
         // one current-thread runtime with `LocalSet`, so this never blocks a
         // thread and never migrates to another one.
-        let graph_tools = crate::graph_runtime::tools_for_graph(&self.tools);
+        let graph_tools =
+            crate::graph_runtime::tools_for_graph_with(&self.tools, Arc::clone(&self.redact_log));
         crate::graph_runtime::run_graph(
             &self.name,
             &self.graph,

@@ -1251,9 +1251,11 @@ fn remember_secret(value: &str) {
 }
 
 /// The single place a log line about a command is produced: every secret this process knows
-/// about is removed, URL credentials are removed, and the line is truncated. Command and
-/// output of the shell go through it, and so does the model-supplied command `service_start`
-/// logs - one rule for every log line that carries a command.
+/// about is removed, URL credentials are removed, and the line is truncated. The shell's
+/// command and output go through it, so does the model-supplied command `service_start` logs,
+/// and so does the tool bridge's per-call arguments line (`build_runtime` installs this
+/// function as the bridge's argument redactor) - one rule for every log line that carries a
+/// command, including the one written before any tool sees the text.
 pub(crate) fn redact_log_line(text: &str) -> String {
     let mut text = text.to_owned();
     {
@@ -1574,7 +1576,8 @@ fn build_runtime(
         agents_dir().join(relative),
         model,
         Arc::new(tools),
-    ))
+    )
+    .with_log_redactor(Arc::new(redact_log_line)))
 }
 
 /// Every agent gets the same tools. Whether the shell-backed tools exist depends
