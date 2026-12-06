@@ -14,7 +14,7 @@ time.workspace = true
 thiserror.workspace = true
 async-trait.workspace = true
 sqlx.workspace = true
-mlua = { version = "0.10", features = ["lua54", "serialize", "vendored"] }
+mlua.workspace = true
 
 [dev-dependencies]
 tokio.workspace = true

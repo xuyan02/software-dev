@@ -16,4 +16,4 @@ data-core = { workspace = true }
 template-core = { workspace = true }
 reqwest = { workspace = true }
 regex = "1"
-mlua = { version = "0.10", features = ["lua54", "serialize", "vendored", "async"] }
+mlua = { workspace = true, features = ["async"] }

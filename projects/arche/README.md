@@ -7,7 +7,8 @@ The v2 design is in [`docs/design.md`](docs/design.md).
 
 ## Status
 
-Initial implementation slice:
+Implemented (the detailed status and remaining work are recorded in
+[`docs/design.md` §23](docs/design.md#23-当前实现与剩余工作)):
 
 - canonical object records (`DSO2`) and commit records (`CMT2`);
 - SHA-256 object/symbol/commit addressing;
@@ -93,7 +94,7 @@ cargo test -p arche -p arche-core -p arche-client -p arche-server
 ```bash
 cargo run -p arche -- init /tmp/design
 cd /tmp/design
-cargo run --manifest-path /path/to/software-dev/Cargo.toml -p arche -- create technical-system app
+cargo run --manifest-path /path/to/software-dev/Cargo.toml -p arche -- create technical-system --name app
 cargo run --manifest-path /path/to/software-dev/Cargo.toml -p arche -- update technical/app --position '应用入口。'
 cargo run --manifest-path /path/to/software-dev/Cargo.toml -p arche -- add -A
 cargo run --manifest-path /path/to/software-dev/Cargo.toml -p arche -- commit -m 'add app'
