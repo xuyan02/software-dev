@@ -290,6 +290,11 @@ where
                 .set_skip_human_review(skip_human_review)
                 .map_err(|error| ServiceError::Validation(error.to_string()))?;
         }
+        if let Some(development_concurrency) = command.development_concurrency {
+            project
+                .set_development_concurrency(development_concurrency)
+                .map_err(|error| ServiceError::Validation(error.to_string()))?;
+        }
         if let Some(test_capsule) = command.test_capsule {
             project
                 .set_test_capsule(test_capsule)

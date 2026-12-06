@@ -12,12 +12,11 @@
 #![recursion_limit = "512"]
 
 use foundry_app::{
-    AddTaskLink, CommentIssue, CreateIssue, IssueFilter, IssueUseCases, RemoveTaskLink,
-    TaskLinkUseCases, TaskUseCases, TransitionIssue, WorkflowUseCases,
+    CommentIssue, CreateIssue, IssueFilter, IssueUseCases, TransitionIssue, WorkflowUseCases,
 };
 use foundry_domain::{
     Actor, IssueKind, IssuePool, IssueSeverity, IssueSource, IssueSourceKind, IssueStatus,
-    TaskLinkKind, TaskLinkRelation, WorkflowId,
+    WorkflowId,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -41,10 +40,6 @@ pub struct Caller<'a> {
 pub struct Services<'a> {
     pub issues: &'a dyn IssueUseCases,
     pub workflows: &'a dyn WorkflowUseCases,
-    pub task_links: &'a dyn TaskLinkUseCases,
-    /// Used to keep task ids inside the connection's project: the task link use
-    /// cases only check that the caller is a member of the task's own project.
-    pub tasks: &'a dyn TaskUseCases,
 }
 
 pub async fn handle(services: &Services<'_>, caller: &Caller<'_>, request: Value) -> Value {
@@ -112,22 +107,6 @@ pub async fn handle(services: &Services<'_>, caller: &Caller<'_>, request: Value
 /// Reject a task id that belongs to another project: this connection is scoped
 /// to `caller.project_id`, and `TaskLinkService` only checks membership of the
 /// task's own project.
-async fn require_task_in_project(
-    services: &Services<'_>,
-    caller: &Caller<'_>,
-    task_id: uuid::Uuid,
-) -> Result<(), String> {
-    let project_id = services
-        .tasks
-        .project_id(task_id)
-        .await
-        .map_err(|error| error.to_string())?;
-    if project_id != caller.project_id {
-        return Err(format!("task {task_id} is not in this project"));
-    }
-    Ok(())
-}
-
 async fn call_tool(
     services: &Services<'_>,
     caller: &Caller<'_>,
@@ -136,7 +115,6 @@ async fn call_tool(
 ) -> Result<Value, String> {
     let issues = services.issues;
     let workflows = services.workflows;
-    let task_links = services.task_links;
     match name {
         "create_issue" => {
             require_contribute(caller)?;
@@ -250,60 +228,6 @@ async fn call_tool(
                 .await
                 .map_err(|error| error.to_string())?;
             serde_json::to_value(issue).map_err(|error| error.to_string())
-        }
-        "list_task_links" => {
-            let args: TaskIdArgs =
-                serde_json::from_value(arguments).map_err(|error| error.to_string())?;
-            require_task_in_project(services, caller, args.task_id).await?;
-            let links = task_links
-                .list(caller.actor.clone(), args.task_id)
-                .await
-                .map_err(|error| error.to_string())?;
-            serde_json::to_value(links).map_err(|error| error.to_string())
-        }
-        "add_task_link" => {
-            require_contribute(caller)?;
-            let args: AddTaskLinkArgs =
-                serde_json::from_value(arguments).map_err(|error| error.to_string())?;
-            let kind = TaskLinkKind::parse(&args.kind)
-                .ok_or_else(|| format!("unknown task link kind {}", args.kind))?;
-            let relation = TaskLinkRelation::parse(&args.relation)
-                .ok_or_else(|| format!("unknown task link relation {}", args.relation))?;
-            require_task_in_project(services, caller, args.task_id).await?;
-            let link = task_links
-                .add(
-                    caller.actor.clone(),
-                    AddTaskLink {
-                        task_id: args.task_id,
-                        kind,
-                        target_id: args.target_id,
-                        url: args.url,
-                        title: args.title,
-                        relation,
-                        active: args.active,
-                        metadata: args.metadata,
-                    },
-                )
-                .await
-                .map_err(|error| error.to_string())?;
-            serde_json::to_value(link).map_err(|error| error.to_string())
-        }
-        "remove_task_link" => {
-            require_contribute(caller)?;
-            let args: RemoveTaskLinkArgs =
-                serde_json::from_value(arguments).map_err(|error| error.to_string())?;
-            require_task_in_project(services, caller, args.task_id).await?;
-            task_links
-                .remove(
-                    caller.actor.clone(),
-                    RemoveTaskLink {
-                        task_id: args.task_id,
-                        link_id: args.link_id,
-                    },
-                )
-                .await
-                .map_err(|error| error.to_string())?;
-            Ok(json!({ "removed": true }))
         }
         "list_workflows" => {
             let items = workflows
@@ -498,75 +422,7 @@ fn tool_definitions() -> Value {
                 }
             }
         },
-        {
-            "name": "list_task_links",
-            "description": "List links attached to a Task: Issues, documents, artifacts or URLs.",
-            "inputSchema": {
-                "type": "object",
-                "required": ["task_id"],
-                "properties": { "task_id": { "type": "string", "format": "uuid" } }
-            }
-        },
-        {
-            "name": "add_task_link",
-            "description": "Attach a link to a Task. Use kind=url with url for external links, \
-                            or kind=issue/requirement/design/adr/contract/decision/task/artifact \
-                            with target_id for internal links.",
-            "inputSchema": {
-                "type": "object",
-                "required": ["task_id", "kind", "title", "relation"],
-                "properties": {
-                    "task_id": { "type": "string", "format": "uuid" },
-                    "kind": { "type": "string" },
-                    "target_id": { "type": "string", "format": "uuid" },
-                    "url": { "type": "string" },
-                    "title": { "type": "string" },
-                    "relation": { "type": "string" },
-                    "active": { "type": "boolean" },
-                    "metadata": { "type": "object" }
-                }
-            }
-        },
-        {
-            "name": "remove_task_link",
-            "description": "Remove a link from a Task.",
-            "inputSchema": {
-                "type": "object",
-                "required": ["task_id", "link_id"],
-                "properties": {
-                    "task_id": { "type": "string", "format": "uuid" },
-                    "link_id": { "type": "string", "format": "uuid" }
-                }
-            }
-        },
     ])
-}
-
-#[derive(Debug, Deserialize)]
-struct TaskIdArgs {
-    task_id: uuid::Uuid,
-}
-
-#[derive(Debug, Deserialize)]
-struct AddTaskLinkArgs {
-    task_id: uuid::Uuid,
-    kind: String,
-    #[serde(default)]
-    target_id: Option<uuid::Uuid>,
-    #[serde(default)]
-    url: Option<String>,
-    title: String,
-    relation: String,
-    #[serde(default)]
-    active: bool,
-    #[serde(default)]
-    metadata: Value,
-}
-
-#[derive(Debug, Deserialize)]
-struct RemoveTaskLinkArgs {
-    task_id: uuid::Uuid,
-    link_id: uuid::Uuid,
 }
 
 #[derive(Debug, Deserialize)]

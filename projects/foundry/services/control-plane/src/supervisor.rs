@@ -483,6 +483,30 @@ impl AgentSupervisor {
         Ok(())
     }
 
+    /// Ask a started worker to rescan its assigned tasks now. A worker that is
+    /// not running is started instead; its first scan picks the task up.
+    pub async fn wake(self: &Arc<Self>, id: Uuid) -> Result<(), String> {
+        let process_id = self.agent_process.lock().await.get(&id).copied();
+        let Some(process_id) = process_id else {
+            return self.start(id).await;
+        };
+        let socket = foundry_shared::default_foundry_dir()
+            .join("run")
+            .join(format!("agentd-{process_id}.sock"));
+        if !socket.exists() {
+            return self.start(id).await;
+        }
+        send_command(
+            &socket,
+            &AgentdCommand::WakeAgent {
+                agent_id: id.to_string(),
+            },
+            Duration::from_secs(2),
+        )
+        .await
+        .map(|_| ())
+    }
+
     pub async fn stop(self: &Arc<Self>, id: Uuid) -> Result<(), String> {
         let _lifecycle = self.lifecycle.lock().await;
         self.stopping.lock().await.insert(id);

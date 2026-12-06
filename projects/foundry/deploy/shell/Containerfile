@@ -15,6 +15,7 @@ RUN rm -f /etc/apt/sources.list.d/ubuntu.sources && \
       > /etc/apt/sources.list
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
+        build-essential \
         ca-certificates \
         coreutils \
         curl \
@@ -22,8 +23,54 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         nodejs \
         npm \
         openssh-client \
+        pkg-config \
         python3-pil \
     && rm -rf /var/lib/apt/lists/*
+
+# Rust toolchain matching rust-toolchain.toml in the project workspace.
+# Agent shells compile and test code locally instead of installing a toolchain
+# per task. The default Rust CDN is very slow from this network, so fetch the
+# installer and toolchain from rsproxy.
+ENV RUSTUP_HOME=/usr/local/rustup \
+    CARGO_HOME=/usr/local/cargo \
+    PATH=/usr/local/cargo/bin:$PATH \
+    RUST_VERSION=1.93.1 \
+    RUSTUP_DIST_SERVER=https://rsproxy.cn \
+    RUSTUP_UPDATE_ROOT=https://rsproxy.cn/rustup
+RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs -o /tmp/rustup-init.sh \
+    && sh /tmp/rustup-init.sh -y --no-modify-path --profile minimal \
+        --default-toolchain "$RUST_VERSION" \
+        --component rustfmt --component clippy \
+    && rm -f /tmp/rustup-init.sh \
+    && rustc --version \
+    && cargo --version
+
+# `cargo deny` is part of the gate (`scripts/check-all.sh`). The repository's
+# deny.toml uses the version-2 config format, which needs cargo-deny 0.22+;
+# that release requires rustc 1.95, newer than the toolchain pinned for the
+# workspace. Build it with a temporary 1.95 toolchain, then drop the toolchain
+# again so the image keeps only the binary. crates.io is very slow from this
+# network; fetch the index and crates through rsproxy for this build, then drop
+# the caches so the image stays small.
+RUN printf '%s\n' \
+      '[source.crates-io]' \
+      'replace-with = "rsproxy-sparse"' \
+      '[source.rsproxy-sparse]' \
+      'registry = "sparse+https://rsproxy.cn/index/"' \
+      > /usr/local/cargo/config.toml \
+    && rustup toolchain install 1.95.0 --profile minimal \
+    && cargo +1.95.0 install cargo-deny --version 0.22.3 --locked \
+    && rustup toolchain uninstall 1.95.0 \
+    && rm -f /usr/local/cargo/config.toml \
+    && rm -rf /usr/local/cargo/registry /usr/local/cargo/git /usr/local/cargo/target \
+    && cargo deny --version
+
+# Mount points for the host cargo cache shared with capsules. agentd binds the
+# host registry, git db and cargo lock/global-cache files over these paths.
+RUN mkdir -p /usr/local/cargo/git \
+    && touch /usr/local/cargo/.package-cache \
+             /usr/local/cargo/.package-cache-mutate \
+             /usr/local/cargo/.global-cache
 
 # Headless browser used by the test agent to operate the final artifact and
 # return screenshots to a vision-capable model.
@@ -37,16 +84,34 @@ RUN printf '#!/bin/sh\nexec node /usr/local/lib/foundry/browser.js "$@"\n' \
         > /usr/local/bin/foundry-browser \
     && chmod +x /usr/local/bin/foundry-browser
 
+# Ubuntu 24.04 ships Node 18, but the workflow editor's vite/vitest need the
+# Node 22 that CI uses. Install the official runtime into /usr/local so it wins
+# over /usr/bin/node without rebuilding the apt layer. nodejs.org is slow from
+# this network; npmmirror serves the same tarball.
+ENV NODE_VERSION=22.14.0
+RUN curl -fsSL "https://npmmirror.com/mirrors/node/v${NODE_VERSION}/node-v${NODE_VERSION}-linux-x64.tar.xz" \
+        -o /tmp/node.tar.xz \
+    && tar -xJf /tmp/node.tar.xz -C /usr/local --strip-components=1 \
+    && rm -f /tmp/node.tar.xz \
+    && node --version \
+    && npm --version
+
 COPY arche /usr/local/bin/arche
 RUN chmod +x /usr/local/bin/arche
 
 # Agents never configure Git themselves. The credential helper reads the
 # task-scoped file agentd writes to /run/foundry/git-credentials.
+# GitHub is unreachable from this network, so `cargo deny`'s advisory database
+# fetch is rewritten to a GitCode mirror of the same repository; CI keeps the
+# canonical URL.
 RUN printf '%s\n' \
       '[credential]' \
       '    helper = "store --file=/run/foundry/git-credentials"' \
       '[safe]' \
       '    directory = *' \
+      '[url "https://gitcode.com/gh_mirrors/ad/advisory-db"]' \
+      '    insteadOf = https://github.com/RustSec/advisory-db' \
+      '    insteadOf = https://github.com/rustsec/advisory-db' \
       > /etc/gitconfig
 
 WORKDIR /home

@@ -1,16 +1,19 @@
 //! Delivers approved Git MRs to GitHub, GitLab or a plain Git remote.
 
+use crate::git_ssh::GitSsh;
 use crate::github_app::GitHubApp;
 use async_trait::async_trait;
 use base64::Engine;
 use foundry_app::{DeliveryOutcome, GitDelivery};
 use foundry_domain::GitMergeRequestDAO;
 use serde_json::{Value, json};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::process::Command;
+use uuid::Uuid;
 
 /// How long one provider call (open / inspect / merge a request) may take.
 ///
@@ -26,6 +29,7 @@ pub struct GitDeliveryService {
     root: PathBuf,
     github: Option<Arc<GitHubApp>>,
     gitlab_token: Option<String>,
+    git_ssh: Option<Arc<GitSsh>>,
     client: reqwest::Client,
 }
 
@@ -39,6 +43,7 @@ impl GitDeliveryService {
             root,
             github,
             gitlab_token,
+            git_ssh: None,
             // Bounded, so a provider that does not answer becomes a retryable failure
             // (`MergeRequestAttempts` already backs off) instead of a stalled loop.
             client: reqwest::Client::builder()
@@ -47,6 +52,15 @@ impl GitDeliveryService {
                 .build()
                 .unwrap_or_else(|_| reqwest::Client::new()),
         }
+    }
+
+    /// Direct deliveries push to the hosted `fornax@host` repository. That
+    /// remote authenticates the same per-account keys the agent shells use,
+    /// so the merge actor's key has to be supplied to git as well; without
+    /// it the push is `Permission denied (publickey)`.
+    pub fn with_git_ssh(mut self, git_ssh: Arc<GitSsh>) -> Self {
+        self.git_ssh = Some(git_ssh);
+        self
     }
 }
 
@@ -159,6 +173,7 @@ impl GitDelivery for GitDeliveryService {
         &self,
         repository: &str,
         merge_request: &GitMergeRequestDAO,
+        actor_id: Uuid,
     ) -> Result<DeliveryOutcome, String> {
         let repo = self.root.join(format!("{}.git", merge_request.project_id));
         if !repo.exists() {
@@ -185,6 +200,7 @@ impl GitDelivery for GitDeliveryService {
                     &branch,
                     true,
                     Some((&credential.username, &credential.token)),
+                    None,
                 )
                 .await?;
                 let (number, merge_commit) = match self
@@ -265,6 +281,7 @@ impl GitDelivery for GitDeliveryService {
                     &branch,
                     true,
                     Some(("oauth2", token)),
+                    None,
                 )
                 .await?;
                 let (iid, merge_commit) = match self
@@ -302,19 +319,57 @@ impl GitDelivery for GitDeliveryService {
                 // would drop whatever moved it since the review started (someone else's push,
                 // another merge request that went first). A plain push either fast-forwards or
                 // fails, and the failure is what the caller has to see.
-                push(
+                let identity = match &self.git_ssh {
+                    Some(ssh) => {
+                        let credential = ssh.credential(actor_id, merge_request.project_id).await?;
+                        Some(SshIdentity::new(
+                            &credential.private_key,
+                            &credential.known_hosts,
+                        )?)
+                    }
+                    None => None,
+                };
+                let pushed = push(
                     &repo,
                     repository,
                     &merge_request.head_commit,
                     &merge_request.target_branch,
                     false,
                     None,
+                    identity.as_ref(),
                 )
-                .await?;
-                Ok(DeliveryOutcome {
-                    merge_commit: merge_request.head_commit.clone(),
-                    url: None,
-                })
+                .await;
+                match pushed {
+                    Ok(()) => Ok(DeliveryOutcome {
+                        merge_commit: merge_request.head_commit.clone(),
+                        url: None,
+                    }),
+                    // The target moved while the MR was being approved. Before
+                    // handing the branch to the resolver, try what a normal
+                    // merge would do: create a merge commit on the target. If
+                    // the histories do not conflict, no rebase (and no new
+                    // approval) is needed; only a real conflict goes back.
+                    Err(error) if is_non_fast_forward(&error) => {
+                        match merge_on_target(
+                            &repo,
+                            repository,
+                            &merge_request.head_commit,
+                            &merge_request.target_branch,
+                            identity.as_ref(),
+                        )
+                        .await
+                        {
+                            Ok(merge_commit) => Ok(DeliveryOutcome {
+                                merge_commit,
+                                url: None,
+                            }),
+                            Err(merge_error) => {
+                                Err(format!("{error}; automatic merge failed: {merge_error}"))
+                            }
+                        }
+                    }
+                    Err(error) => Err(error),
+                }
             }
         }
     }
@@ -562,6 +617,144 @@ impl GitDeliveryService {
     }
 }
 
+fn is_non_fast_forward(error: &str) -> bool {
+    let error = error.to_ascii_lowercase();
+    error.contains("non-fast-forward")
+        || error.contains("fetch first")
+        || (error.contains("[rejected]") && error.contains("would not fast-forward"))
+}
+
+async fn run_git(dir: &Path, arguments: &[&str]) -> Result<std::process::Output, String> {
+    Command::new("git")
+        .current_dir(dir)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .args(arguments)
+        .output()
+        .await
+        .map_err(|error| format!("git {}: {error}", arguments.join(" ")))
+}
+
+/// A conflict-free merge commit when the target branch moved but the source
+/// branch does not actually conflict with it.
+///
+/// This is deliberately done in a temporary clone: the target branch is not
+/// rewritten, the source branch and its approval stay untouched, and a real
+/// conflict aborts the attempt so the caller can hand it to the resolver.
+async fn merge_on_target(
+    repo: &Path,
+    repository: &str,
+    head: &str,
+    target: &str,
+    ssh: Option<&SshIdentity>,
+) -> Result<String, String> {
+    let temp = tempfile::TempDir::new().map_err(|error| format!("temporary clone: {error}"))?;
+    let cloned = Command::new("git")
+        .args(["clone", "--no-hardlinks", "--quiet"])
+        .arg(repo)
+        .arg(temp.path())
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .output()
+        .await
+        .map_err(|error| format!("clone gateway repository: {error}"))?;
+    if !cloned.status.success() {
+        return Err(format!(
+            "clone gateway repository: {}",
+            String::from_utf8_lossy(&cloned.stderr).trim()
+        ));
+    }
+    let dir = temp.path();
+    for arguments in [
+        ["config", "user.name", "Foundry"].as_slice(),
+        ["config", "user.email", "foundry@localhost"].as_slice(),
+    ] {
+        let configured = run_git(dir, arguments).await?;
+        if !configured.status.success() {
+            return Err(String::from_utf8_lossy(&configured.stderr)
+                .trim()
+                .to_string());
+        }
+    }
+    let checkout = run_git(
+        dir,
+        &["checkout", "-B", target, &format!("origin/{target}")],
+    )
+    .await?;
+    if !checkout.status.success() {
+        return Err(format!(
+            "checkout target branch: {}",
+            String::from_utf8_lossy(&checkout.stderr).trim()
+        ));
+    }
+    let before = run_git(dir, &["rev-parse", "HEAD"]).await?;
+    if !before.status.success() {
+        return Err(String::from_utf8_lossy(&before.stderr).trim().to_string());
+    }
+    let before = String::from_utf8_lossy(&before.stdout).trim().to_string();
+    let merged = run_git(dir, &["merge", "--no-ff", "--no-edit", head]).await?;
+    if !merged.status.success() {
+        let detail = format!(
+            "{}{}",
+            String::from_utf8_lossy(&merged.stdout),
+            String::from_utf8_lossy(&merged.stderr)
+        );
+        let _ = run_git(dir, &["merge", "--abort"]).await;
+        return Err(detail.trim().to_string());
+    }
+    let merge_commit = run_git(dir, &["rev-parse", "HEAD"]).await?;
+    if !merge_commit.status.success() {
+        return Err(String::from_utf8_lossy(&merge_commit.stderr)
+            .trim()
+            .to_string());
+    }
+    let merge_commit = String::from_utf8_lossy(&merge_commit.stdout)
+        .trim()
+        .to_string();
+    if merge_commit == before {
+        // The target already contains this head; there is nothing to merge.
+        return Ok(merge_commit);
+    }
+    push(dir, repository, &merge_commit, target, false, None, ssh).await?;
+    Ok(merge_commit)
+}
+
+/// The key and known-hosts file a direct SSH push authenticates with.
+///
+/// Both live in temporary files owned by the process; they are removed when
+/// the push returns and are never put on the git command line.
+struct SshIdentity {
+    key: tempfile::NamedTempFile,
+    known_hosts: tempfile::NamedTempFile,
+}
+
+impl SshIdentity {
+    fn new(private_key: &str, known_hosts: &str) -> Result<Self, String> {
+        let mut key = tempfile::NamedTempFile::new()
+            .map_err(|error| format!("create Git key file: {error}"))?;
+        key.write_all(private_key.as_bytes())
+            .and_then(|()| key.flush())
+            .map_err(|error| format!("write Git key file: {error}"))?;
+        let mut known_hosts_file = tempfile::NamedTempFile::new()
+            .map_err(|error| format!("create known-hosts file: {error}"))?;
+        known_hosts_file
+            .write_all(known_hosts.as_bytes())
+            .and_then(|()| known_hosts_file.flush())
+            .map_err(|error| format!("write known-hosts file: {error}"))?;
+        Ok(Self {
+            key,
+            known_hosts: known_hosts_file,
+        })
+    }
+
+    fn command(&self) -> String {
+        format!(
+            "ssh -i '{}' -o IdentitiesOnly=yes -o BatchMode=yes \
+             -o UserKnownHostsFile='{}' -o StrictHostKeyChecking=yes",
+            self.key.path().display(),
+            self.known_hosts.path().display()
+        )
+    }
+}
+
 /// Push `head` to `branch` on `url`.
 ///
 /// `credential` is (username, password/token). It reaches git through the environment
@@ -576,12 +769,16 @@ async fn push(
     branch: &str,
     force: bool,
     credential: Option<(&str, &str)>,
+    ssh: Option<&SshIdentity>,
 ) -> Result<(), String> {
     let mut command = Command::new("git");
     command.args(["-C", repo.to_string_lossy().as_ref(), "push"]);
     if force {
         // Only `foundry/mr/<id>` is force-pushed: that branch has exactly one writer.
         command.arg("--force");
+    }
+    if let Some(identity) = ssh {
+        command.env("GIT_SSH_COMMAND", identity.command());
     }
     let mut secret = None;
     if let Some((username, token)) = credential {
@@ -876,7 +1073,11 @@ mod delivery_tests {
         };
         let delivery = GitDeliveryService::new(root.path().to_path_buf(), None, None);
         let outcome = delivery
-            .deliver(upstream.path().to_string_lossy().as_ref(), &merge_request)
+            .deliver(
+                upstream.path().to_string_lossy().as_ref(),
+                &merge_request,
+                Uuid::now_v7(),
+            )
             .await
             .unwrap();
         assert_eq!(outcome.merge_commit, head);
@@ -886,5 +1087,120 @@ mod delivery_tests {
         .trim()
         .to_string();
         assert_eq!(actual, head);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn direct_delivery_merges_when_target_advanced_without_conflict() {
+        let root = tempfile::tempdir().unwrap();
+        let source = tempfile::tempdir().unwrap();
+        let upstream = tempfile::tempdir().unwrap();
+        git(upstream.path(), &["init", "--bare"]);
+
+        git(source.path(), &["init", "-b", "main"]);
+        git(source.path(), &["config", "user.email", "test@example.com"]);
+        git(source.path(), &["config", "user.name", "Test"]);
+        std::fs::write(source.path().join("README.md"), "initial\n").unwrap();
+        git(source.path(), &["add", "README.md"]);
+        git(source.path(), &["commit", "-m", "initial"]);
+        let base = String::from_utf8_lossy(&git(source.path(), &["rev-parse", "HEAD"]).stdout)
+            .trim()
+            .to_string();
+
+        git(source.path(), &["checkout", "-b", "feature"]);
+        std::fs::write(source.path().join("feature.txt"), "feature\n").unwrap();
+        git(source.path(), &["add", "feature.txt"]);
+        git(source.path(), &["commit", "-m", "feature"]);
+        let head = String::from_utf8_lossy(&git(source.path(), &["rev-parse", "HEAD"]).stdout)
+            .trim()
+            .to_string();
+
+        git(source.path(), &["checkout", "main"]);
+        std::fs::write(source.path().join("main.txt"), "main\n").unwrap();
+        git(source.path(), &["add", "main.txt"]);
+        git(source.path(), &["commit", "-m", "main advanced"]);
+        let target_tip =
+            String::from_utf8_lossy(&git(source.path(), &["rev-parse", "HEAD"]).stdout)
+                .trim()
+                .to_string();
+
+        let project_id = Uuid::now_v7();
+        let gateway = root.path().join(format!("{project_id}.git"));
+        git(
+            root.path(),
+            &["init", "--bare", gateway.to_string_lossy().as_ref()],
+        );
+        git(
+            source.path(),
+            &["push", gateway.to_string_lossy().as_ref(), "--all"],
+        );
+        git(
+            source.path(),
+            &["push", upstream.path().to_string_lossy().as_ref(), "--all"],
+        );
+
+        let now = OffsetDateTime::now_utc();
+        let merge_request = GitMergeRequestDAO {
+            id: Uuid::now_v7(),
+            project_id,
+            task_id: None,
+            title: "Deliver".to_string(),
+            description: String::new(),
+            source_branch: "feature".to_string(),
+            target_branch: "main".to_string(),
+            base_commit: base,
+            head_commit: head.clone(),
+            status: GitMergeRequestStatus::Open,
+            created_by: Uuid::now_v7(),
+            created_at: now,
+            updated_at: now,
+            approved_by: Some(Uuid::now_v7()),
+            approved_at: Some(now),
+            merge_commit: None,
+            merged_by: None,
+            merged_at: None,
+            delivery_url: None,
+        };
+        let delivery = GitDeliveryService::new(root.path().to_path_buf(), None, None);
+        let outcome = delivery
+            .deliver(
+                upstream.path().to_string_lossy().as_ref(),
+                &merge_request,
+                Uuid::now_v7(),
+            )
+            .await
+            .unwrap();
+
+        assert_ne!(outcome.merge_commit, head);
+        assert_ne!(outcome.merge_commit, target_tip);
+        let actual = String::from_utf8_lossy(
+            &git(upstream.path(), &["rev-parse", "refs/heads/main"]).stdout,
+        )
+        .trim()
+        .to_string();
+        assert_eq!(actual, outcome.merge_commit);
+        for commit in [&head, &target_tip] {
+            let ancestor = git(
+                upstream.path(),
+                &["merge-base", "--is-ancestor", commit, "refs/heads/main"],
+            );
+            assert!(
+                ancestor.status.success(),
+                "{} is not an ancestor of the merged main",
+                commit
+            );
+        }
+        let parents = String::from_utf8_lossy(
+            &git(
+                upstream.path(),
+                &["rev-list", "--parents", "-n", "1", "refs/heads/main"],
+            )
+            .stdout,
+        )
+        .to_string();
+        assert_eq!(
+            parents.split_whitespace().count(),
+            3,
+            "expected one merge commit with two parents: {parents}"
+        );
     }
 }

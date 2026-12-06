@@ -61,7 +61,7 @@ mod project;
 mod quality;
 mod session;
 mod task;
-mod task_link;
+mod task_relation;
 mod trigger;
 mod workflow;
 
@@ -69,7 +69,6 @@ pub use admin::MemoryAgentAdmin;
 pub use events::InMemoryEventSink;
 pub use task::InMemoryTaskDispatcher;
 pub(crate) use task::MemoryTasks;
-use task_link::MemoryTaskLinks;
 use workflow::MemoryWorkflows;
 
 #[derive(Default)]
@@ -90,7 +89,8 @@ pub struct InMemoryStore {
     session_tokens: RwLock<HashMap<String, Uuid>>,
     pub(crate) tasks: RwLock<MemoryTasks>,
     pub(crate) workflows: RwLock<MemoryWorkflows>,
-    pub(crate) task_links: RwLock<MemoryTaskLinks>,
+    pub(crate) issue_task_relations: RwLock<Vec<foundry_domain::IssueTaskRelation>>,
+    pub(crate) code_comment_task_relations: RwLock<Vec<foundry_domain::CodeCommentTaskRelation>>,
     pub(crate) merge_requests: RwLock<HashMap<Uuid, foundry_domain::ArcheMergeRequestDAO>>,
     pub(crate) git_merge_requests: RwLock<HashMap<Uuid, foundry_domain::GitMergeRequestDAO>>,
     pub(crate) git_review_threads: RwLock<HashMap<Uuid, foundry_domain::GitReviewThreadDAO>>,

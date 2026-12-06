@@ -11,6 +11,8 @@ def fn foundry.agent.review.full.select.l4 {
   input lang.string
   output lang.string
   script lang.string """
+  local project = tool("project", { action = "get" })
+  local branch = project.git_branch
   local function rng(seed)
     local state = seed
     return function(limit)
@@ -35,7 +37,7 @@ def fn foundry.agent.review.full.select.l4 {
   end
 
   local function done()
-    tool("task_operation", { task_id = ctx.state.task_id, operation = "review:done" })
+    tool("task", { action = "operation", task_id = ctx.state.task_id, operation = "review:done" })
     return "completed"
   end
 
@@ -46,7 +48,7 @@ def fn foundry.agent.review.full.select.l4 {
   if string.sub(input, 1, 5) == "tier=" then
     stop = tonumber(string.sub(input, 6))
   end
-  local files = tool("code", { action = "files", level = 4 })
+  local files = tool("code", { action = "files", level = 4, revision = branch })
   local entries = files.entries or {}
   if #entries == 0 then
     return done()
@@ -131,6 +133,8 @@ def fn foundry.agent.review.full.gate.l4 {
   input foundry.agent.result
   output lang.string
   script foundry.agent.result """
+  local project = tool("project", { action = "get" })
+  local branch = project.git_branch
   local function rng(seed)
     local state = seed
     return function(limit)
@@ -154,7 +158,7 @@ def fn foundry.agent.review.full.gate.l4 {
     end
   end
 
-  local files = tool("code", { action = "files", level = 4 })
+  local files = tool("code", { action = "files", level = 4, revision = branch })
   local entries = files.entries or {}
   local minimum = 25
   for _, entry in ipairs(entries) do
@@ -207,9 +211,9 @@ def fn foundry.agent.review.full.gate.l4 {
         blob_sha = entry.blob_sha,
       }
     end
-    tool("code", { action = "scores", level = 4, files = files_to_score })
+    tool("code", { action = "scores", level = 4, revision = branch, files = files_to_score })
   end
-  tool("code", { action = "prune_scores" })
+  tool("code", { action = "prune_scores", revision = branch })
   if minimum == 25 then
     return "done"
   end

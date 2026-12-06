@@ -13,8 +13,8 @@ use foundry_app::{
     CreateProject, GitMergeRequestRepository, GitMergeRequestService, IssueRepository,
     IssueService, MergeRequestRepository, MergeRequestService, ProjectRepository, ProjectService,
     ProjectUseCases, QualityRepository, QualityService, QualityUseCases, TaskCommand,
-    TaskDispatcher, TaskLinkService, TaskLinkUseCases, TaskRepository, TaskService, TaskUseCases,
-    TriggerService, TriggerUseCases, WorkflowCatalog, WorkflowService, WorkflowUseCases,
+    TaskDispatcher, TaskRepository, TaskService, TaskUseCases, TriggerService, TriggerUseCases,
+    WorkflowCatalog, WorkflowService, WorkflowUseCases,
 };
 use foundry_domain::{
     Account, AccountKind, AccountRole, ProjectRole, QualityStage, RoleKey, TaskState, WorkflowId,
@@ -194,14 +194,8 @@ async fn harness_with_editor(editor_dir: std::path::PathBuf) -> Harness {
         Arc::clone(&store),
         Arc::clone(&events),
     ));
-    let task_links: Arc<dyn TaskLinkUseCases> = Arc::new(TaskLinkService::new(
-        Arc::clone(&store),
-        Arc::clone(&store),
-        Arc::clone(&store),
-        Arc::clone(&store),
-        Arc::clone(&store),
-        Arc::clone(&events),
-    ));
+    let task_relations: Arc<dyn foundry_app::TaskRelationUseCases> =
+        Arc::new(foundry_app::TaskRelationService::new(Arc::clone(&store)));
     let merge_requests = Arc::new(MergeRequestService::new(
         Arc::clone(&store) as Arc<dyn MergeRequestRepository>,
         Arc::clone(&tasks) as Arc<dyn TaskUseCases>,
@@ -251,7 +245,7 @@ async fn harness_with_editor(editor_dir: std::path::PathBuf) -> Harness {
         code_comments: Arc::new(foundry_app::CodeCommentService::new(store.clone())),
         file_scores: Arc::new(foundry_app::FileQualityScoreService::new(store.clone())),
         quality,
-        task_links,
+        task_relations,
         auth,
         setup: Arc::new(SetupState::new(
             false,
@@ -957,7 +951,7 @@ async fn task_console_lists_the_tree_and_links_the_issue() {
     let (status, _, body) = send(&harness.router, request).await;
     assert_eq!(status, StatusCode::OK);
     assert!(!body.contains("goal_clarification"));
-    assert!(body.contains("该状态下没有任务"));
+    assert!(body.contains("该筛选下没有任务"));
 
     let request = Request::builder()
         .uri(format!("/tasks/{child_id}"))
@@ -968,7 +962,6 @@ async fn task_console_lists_the_tree_and_links_the_issue() {
     assert_eq!(status, StatusCode::OK);
     assert!(body.contains("项目文档撰写"));
     assert!(body.contains("Project clarification: Primary"));
-    assert!(body.contains("打开议题"));
 }
 
 #[tokio::test]
@@ -1808,14 +1801,8 @@ async fn setup_creates_the_first_admin_and_is_unreachable_afterwards() {
         Arc::clone(&store),
         Arc::clone(&events),
     ));
-    let task_links: Arc<dyn TaskLinkUseCases> = Arc::new(TaskLinkService::new(
-        Arc::clone(&store),
-        Arc::clone(&store),
-        Arc::clone(&store),
-        Arc::clone(&store),
-        Arc::clone(&store),
-        Arc::clone(&events),
-    ));
+    let task_relations: Arc<dyn foundry_app::TaskRelationUseCases> =
+        Arc::new(foundry_app::TaskRelationService::new(Arc::clone(&store)));
     let merge_requests = Arc::new(MergeRequestService::new(
         Arc::clone(&store) as Arc<dyn MergeRequestRepository>,
         Arc::clone(&tasks) as Arc<dyn TaskUseCases>,
@@ -1860,7 +1847,7 @@ async fn setup_creates_the_first_admin_and_is_unreachable_afterwards() {
         code_comments: Arc::new(foundry_app::CodeCommentService::new(store.clone())),
         file_scores: Arc::new(foundry_app::FileQualityScoreService::new(store.clone())),
         quality,
-        task_links,
+        task_relations,
         auth: auth.clone(),
         setup: Arc::clone(&setup),
         editor: Arc::new(foundry_api_http::EditorAssets::new(missing_editor_dir())),
@@ -2208,22 +2195,24 @@ async fn project_creation_creates_the_root_and_its_iterations() {
     assert_eq!(issue["kind"], "question");
     assert_eq!(issue["status"], "open");
 
-    let links = body_json(
+    let relations = body_json(
         &harness.router,
         json_request(
             "GET",
-            &format!("/api/v1/tasks/{}/links", child["id"].as_str().unwrap()),
+            &format!("/api/v1/tasks/{}/relations", child["id"].as_str().unwrap()),
             Some(&harness.admin_token),
             Some(&harness.project_id),
             json!({}),
         ),
     )
     .await;
-    assert!(links.as_array().unwrap().iter().any(|link| {
-        link["kind"] == "issue"
-            && link["relation"] == "clarifies"
-            && link["target_id"] == issue["id"]
-    }));
+    assert!(
+        relations["issues"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| entry["issue"]["id"] == issue["id"])
+    );
 }
 
 #[tokio::test]
@@ -3398,186 +3387,6 @@ async fn an_account_workflow_goes_from_creation_to_a_project_root() {
 }
 
 #[tokio::test]
-async fn task_links_round_trip_over_http() {
-    let harness = harness().await;
-    let tasks = body_json(
-        &harness.router,
-        json_request(
-            "GET",
-            "/api/v1/tasks",
-            Some(&harness.admin_token),
-            Some(&harness.project_id),
-            json!({}),
-        ),
-    )
-    .await;
-    let task_id = tasks[0]["id"].as_str().unwrap().to_string();
-    let base = format!("/api/v1/tasks/{task_id}/links");
-
-    let created = body_json(
-        &harness.router,
-        workflow_request(
-            "POST",
-            &base,
-            &harness.admin_token,
-            None,
-            json!({
-                "kind": "url",
-                "url": "https://example.com/refund-spec",
-                "title": "退款规范",
-                "relation": "references"
-            }),
-        ),
-    )
-    .await;
-    assert_eq!(created["kind"], "url");
-    assert_eq!(created["title"], "退款规范");
-    let link_id = created["id"].as_str().unwrap().to_string();
-
-    let list = body_json(
-        &harness.router,
-        json_request("GET", &base, Some(&harness.admin_token), None, json!({})),
-    )
-    .await;
-    assert_eq!(list.as_array().unwrap().len(), 1);
-
-    let duplicate = send(
-        &harness.router,
-        workflow_request(
-            "POST",
-            &base,
-            &harness.admin_token,
-            None,
-            json!({
-                "kind": "url",
-                "url": "https://example.com/refund-spec",
-                "title": "退款规范",
-                "relation": "references"
-            }),
-        ),
-    )
-    .await;
-    assert_eq!(duplicate.0, StatusCode::CONFLICT);
-
-    let removed = send(
-        &harness.router,
-        workflow_request(
-            "DELETE",
-            &format!("{base}/{link_id}"),
-            &harness.admin_token,
-            None,
-            json!({}),
-        ),
-    )
-    .await;
-    assert_eq!(removed.0, StatusCode::NO_CONTENT);
-
-    let list = body_json(
-        &harness.router,
-        json_request("GET", &base, Some(&harness.admin_token), None, json!({})),
-    )
-    .await;
-    assert!(list.as_array().unwrap().is_empty());
-}
-
-#[tokio::test]
-async fn an_issue_link_must_name_an_issue_of_the_same_project() {
-    let harness = harness().await;
-    let tasks = body_json(
-        &harness.router,
-        json_request(
-            "GET",
-            "/api/v1/tasks",
-            Some(&harness.admin_token),
-            Some(&harness.project_id),
-            json!({}),
-        ),
-    )
-    .await;
-    let task_id = tasks[0]["id"].as_str().unwrap().to_string();
-    let base = format!("/api/v1/tasks/{task_id}/links");
-
-    let own_issue = body_json(
-        &harness.router,
-        json_request(
-            "POST",
-            "/api/v1/issues",
-            Some(&harness.admin_token),
-            Some(&harness.project_id),
-            json!({ "title": "Handled here", "description": "same project" }),
-        ),
-    )
-    .await;
-    let own_issue_id = own_issue["id"].as_str().unwrap().to_string();
-
-    let other_project = body_json(
-        &harness.router,
-        json_request(
-            "POST",
-            "/api/v1/projects",
-            Some(&harness.admin_token),
-            None,
-            json!({ "git_repository": "git@example.com:test/other.git", "name": "Other", "root_workflow_id": "software_development" }),
-        ),
-    )
-    .await;
-    let other_project_id = other_project["id"].as_str().unwrap().to_string();
-    let foreign_issue = body_json(
-        &harness.router,
-        json_request(
-            "POST",
-            "/api/v1/issues",
-            Some(&harness.admin_token),
-            Some(&other_project_id),
-            json!({ "title": "Handled there", "description": "another project" }),
-        ),
-    )
-    .await;
-    let foreign_issue_id = foreign_issue["id"].as_str().unwrap().to_string();
-
-    // Making a link active retires the Issue's current handler, so a target in another project
-    // would have retired that project's handler while staying invisible to this one.
-    let (status, _, body) = send(
-        &harness.router,
-        workflow_request(
-            "POST",
-            &base,
-            &harness.admin_token,
-            None,
-            json!({
-                "kind": "issue",
-                "target_id": foreign_issue_id,
-                "title": "Foreign issue",
-                "relation": "references",
-                "active": true
-            }),
-        ),
-    )
-    .await;
-    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
-
-    // The same link against an Issue of this project still works.
-    let created = body_json(
-        &harness.router,
-        workflow_request(
-            "POST",
-            &base,
-            &harness.admin_token,
-            None,
-            json!({
-                "kind": "issue",
-                "target_id": own_issue_id,
-                "title": "Own issue",
-                "relation": "references",
-                "active": true
-            }),
-        ),
-    )
-    .await;
-    assert_eq!(created["target_id"], own_issue_id);
-}
-
-#[tokio::test]
 async fn merge_request_approval_and_merge_use_the_review_task() {
     let harness = harness().await;
     let reviewer_id = create_account(&harness, "reviewer", "human").await;
@@ -3675,7 +3484,7 @@ async fn merge_request_approval_and_merge_use_the_review_task() {
 }
 
 #[tokio::test]
-async fn spawns_children_with_input_and_can_retry_a_failed_task() {
+async fn spawns_children_and_can_retry_a_failed_task() {
     let harness = harness().await;
     let project = body_json(
         &harness.router,
@@ -3706,14 +3515,12 @@ async fn spawns_children_with_input_and_can_retry_a_failed_task() {
                     {
                         "workflow": "cohesion_inspection",
                         "title": "Group 1",
-                        "description": "处理 src/a.rs 的设计总结，目标为集成分支 design-consistency/root。",
-                        "input": { "files": ["src/a.rs"], "target_branch": "design-consistency/root" }
+                        "description": "处理 src/a.rs 的设计总结，目标为集成分支 design-consistency/root。"
                     },
                     {
                         "workflow": "cohesion_inspection",
                         "title": "Group 2",
-                        "description": "处理 src/b.rs 的设计总结，目标为集成分支 design-consistency/root。",
-                        "input": { "files": ["src/b.rs"], "target_branch": "design-consistency/root" }
+                        "description": "处理 src/b.rs 的设计总结，目标为集成分支 design-consistency/root。"
                     }
                 ]
             }),
@@ -3722,7 +3529,7 @@ async fn spawns_children_with_input_and_can_retry_a_failed_task() {
     .await;
     let children = children.as_array().unwrap();
     assert_eq!(children.len(), 2);
-    assert_eq!(children[0]["input"]["files"][0], "src/a.rs");
+    assert_eq!(children[0]["input"], json!({}));
     assert_eq!(children[0]["parent_id"], root_task_id);
     assert_eq!(children[1]["dependencies"][0]["task_id"], children[0]["id"]);
     let child_id = children[0]["id"].as_str().unwrap().parse::<Uuid>().unwrap();
@@ -3798,7 +3605,7 @@ async fn spawns_children_with_input_and_can_retry_a_failed_task() {
     .await;
     assert_eq!(retried["stage"], "inspect");
     assert_eq!(retried["state"], "in_progress");
-    assert_eq!(retried["input"]["files"][0], "src/a.rs");
+    assert_eq!(retried["input"], json!({}));
 }
 
 #[tokio::test]

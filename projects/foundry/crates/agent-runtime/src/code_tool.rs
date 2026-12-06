@@ -47,8 +47,7 @@ impl Tool for CodeTool {
                         "enum": ["tree", "read", "diff", "comments", "comment", "reply", "resolve", "close", "reopen", "files", "scores", "prune_scores"]
                     },
                     "path": { "type": "string" },
-                    "revision": { "type": "string" },
-                    "branch": { "type": "string", "description": "Branch to view or anchor comments on; defaults to the task's MR branch or the project's main branch." },
+                    "revision": { "type": "string", "description": "Required for tree/read/files/scores/comments/comment. Commit, branch or tag for code reads; for comments it must be a branch name (comments are scoped by branch)." },
                     "recursive": { "type": "boolean" },
                     "from": { "type": "string" },
                     "to": { "type": "string" },
@@ -85,7 +84,7 @@ impl Tool for CodeTool {
                     .code_tree(
                         task_id,
                         arguments.get("path").and_then(Value::as_str).unwrap_or(""),
-                        arguments.get("revision").and_then(Value::as_str),
+                        Some(required(&arguments, "revision")?),
                         arguments
                             .get("recursive")
                             .and_then(Value::as_bool)
@@ -98,7 +97,7 @@ impl Tool for CodeTool {
                     .code_file(
                         task_id,
                         required(&arguments, "path")?,
-                        arguments.get("revision").and_then(Value::as_str),
+                        Some(required(&arguments, "revision")?),
                         arguments
                             .get("offset")
                             .and_then(Value::as_u64)
@@ -114,36 +113,54 @@ impl Tool for CodeTool {
                 self.client
                     .code_diff(
                         task_id,
-                        arguments.get("from").and_then(Value::as_str),
-                        arguments.get("to").and_then(Value::as_str),
+                        required(&arguments, "from")?,
+                        required(&arguments, "to")?,
                     )
                     .await
             }
             "comments" => {
-                // With a branch, comments belong to that branch across the
-                // project. Without one, they belong to the current task.
-                if let Some(branch) = arguments
-                    .get("branch")
-                    .and_then(Value::as_str)
-                    .filter(|branch| !branch.is_empty())
-                {
-                    self.client
-                        .project_code_comments(
-                            branch,
-                            arguments.get("state").and_then(Value::as_str),
-                        )
-                        .await
-                } else {
-                    self.client
-                        .code_comments(
-                            task_id,
-                            arguments.get("path").and_then(Value::as_str),
-                            None,
-                            arguments.get("state").and_then(Value::as_str),
-                            arguments.get("scope").and_then(Value::as_str),
-                        )
-                        .await
-                }
+                let revision = branch_revision(&arguments)?;
+                self.client
+                    .project_code_comments(
+                        revision,
+                        arguments.get("path").and_then(Value::as_str),
+                        arguments.get("state").and_then(Value::as_str),
+                        arguments.get("scope").and_then(Value::as_str),
+                    )
+                    .await
+                    .map(|value| {
+                        // The project endpoint has no page parameters, so a
+                        // model that asks for `limit=25` used to get every
+                        // comment on the branch: one full-review turn received
+                        // 3.3 MB of comments and then could not fit its next
+                        // prompt in the context window. Honour the advertised
+                        // limit/offset here; without `limit` keep the old
+                        // whole-list answer for callers that need all
+                        // candidates.
+                        match arguments.get("limit").and_then(Value::as_u64) {
+                            Some(limit) => {
+                                let offset = arguments
+                                    .get("offset")
+                                    .and_then(Value::as_u64)
+                                    .unwrap_or(1)
+                                    .max(1) as usize
+                                    - 1;
+                                let page = value
+                                    .as_array()
+                                    .map(|items| {
+                                        items
+                                            .iter()
+                                            .skip(offset)
+                                            .take(limit as usize)
+                                            .cloned()
+                                            .collect()
+                                    })
+                                    .unwrap_or_default();
+                                Value::Array(page)
+                            }
+                            None => value,
+                        }
+                    })
             }
             "comment" => {
                 self.client
@@ -157,8 +174,7 @@ impl Tool for CodeTool {
                                 ToolError::InvalidArguments("missing line".to_string())
                             })? as u32,
                         required(&arguments, "body")?,
-                        arguments.get("revision").and_then(Value::as_str),
-                        arguments.get("branch").and_then(Value::as_str),
+                        branch_revision(&arguments)?,
                     )
                     .await
             }
@@ -193,11 +209,7 @@ impl Tool for CodeTool {
                     .ok_or_else(|| ToolError::InvalidArguments("missing level".to_string()))?
                     as u8;
                 self.client
-                    .code_files(
-                        task_id,
-                        level,
-                        arguments.get("revision").and_then(Value::as_str),
-                    )
+                    .code_files(task_id, level, Some(required(&arguments, "revision")?))
                     .await
             }
             "scores" => {
@@ -224,9 +236,15 @@ impl Tool for CodeTool {
                         Ok((path.to_string(), blob_sha.to_string()))
                     })
                     .collect::<Result<Vec<_>, ToolError>>()?;
-                self.client.award_code_scores(task_id, level, &files).await
+                self.client
+                    .award_code_scores(task_id, level, required(&arguments, "revision")?, &files)
+                    .await
             }
-            "prune_scores" => self.client.prune_code_scores(task_id).await,
+            "prune_scores" => {
+                self.client
+                    .prune_code_scores(task_id, required(&arguments, "revision")?)
+                    .await
+            }
             other => {
                 return Err(ToolError::InvalidArguments(format!(
                     "unknown code action {other}"
@@ -237,6 +255,19 @@ impl Tool for CodeTool {
             .map(|value| ToolOutput::success(value.to_string()).with_structured(value))
             .map_err(|error| ToolError::Failed(error.to_string()))
     }
+}
+
+/// Comments are scoped by branch, never by commit: a commit revision would
+/// make the comment disappear as soon as the branch moves.
+fn branch_revision(arguments: &Value) -> Result<&str, ToolError> {
+    let revision = required(arguments, "revision")?;
+    let full_sha = revision.len() == 40 && revision.bytes().all(|byte| byte.is_ascii_hexdigit());
+    if revision.trim().is_empty() || full_sha {
+        return Err(ToolError::InvalidArguments(
+            "comments are scoped by branch; pass a branch name as revision".to_string(),
+        ));
+    }
+    Ok(revision)
 }
 
 fn required<'a>(arguments: &'a Value, key: &str) -> Result<&'a str, ToolError> {

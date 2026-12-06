@@ -141,8 +141,10 @@ impl TransitionIssueRequest {
 
 #[derive(Debug, Deserialize)]
 pub struct IssueListQuery {
+    /// Stored status (`open`, `pooled`, …) or the virtual `in_process`, which
+    /// means "pooled and currently claimed by a task".
     #[serde(default)]
-    pub status: Option<IssueStatus>,
+    pub status: Option<String>,
     #[serde(default)]
     pub kind: Option<IssueKind>,
     #[serde(default)]

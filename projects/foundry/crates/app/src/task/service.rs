@@ -147,7 +147,6 @@ pub struct SpawnTask {
     pub workflow: String,
     pub title: String,
     pub description: String,
-    pub input: Value,
     /// Indices of tasks in the same spawn batch that must complete first.
     pub depends_on: Vec<usize>,
 }
@@ -538,18 +537,16 @@ impl TaskService {
         // with no way to learn what already exists.
         let mut prepared = Vec::with_capacity(tasks.len());
         for spec in tasks {
-            // `input` is a free-form JSON value on the request, and `task_input` is the only
-            // thing that says whether this runtime can read it. Checking it here keeps the
-            // batch's promise: it used to be checked in the write loop below, so a scalar
-            // `input` on item N left items 1..N-1 created and dispatched while the request
-            // answered 422 with no way to learn what exists.
+            // Child tasks carry an empty input object; the workflow's task input
+            // schema is still validated here so the whole batch fails before the
+            // first child is written.
             let (reference, input) = self
                 .resolve_new_task(
                     "child task",
                     &spec.title,
                     &spec.description,
                     &spec.workflow,
-                    spec.input.clone(),
+                    Value::Object(Default::default()),
                 )
                 .await?;
             for dependency in &spec.depends_on {

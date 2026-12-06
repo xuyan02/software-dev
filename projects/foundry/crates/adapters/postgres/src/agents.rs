@@ -220,12 +220,14 @@ impl PostgresStore {
         let rows: Vec<AssignedTaskRow> = sqlx::query_as(
             "select t.id, t.project_id, t.title, t.workflow, t.stage, t.state, t.input, t.updated_at, \
                     (select c.id from issue_comments c \
-                     join task_links l on l.target_id = c.issue_id \
-                     where l.task_id = t.id and c.author_kind = 'human' \
+                     join issue_task_relations r \
+                       on r.issue_id = c.issue_id and r.task_id = t.id and r.released_at is null \
+                     where c.author_kind = 'human' \
                      order by c.created_at desc, c.id desc limit 1), \
                     (select max(c.created_at) from issue_comments c \
-                     join task_links l on l.target_id = c.issue_id \
-                     where l.task_id = t.id and c.author_kind = 'human') \
+                     join issue_task_relations r \
+                       on r.issue_id = c.issue_id and r.task_id = t.id and r.released_at is null \
+                     where c.author_kind = 'human') \
              from tasks t \
              join task_agent_assignments a \
                on a.task_id = t.id and a.agent_definition_id = $1 \
@@ -356,22 +358,9 @@ impl PostgresStore {
         if locked.is_none() {
             return Err(RepoError::NotFound);
         }
-        let existing: Option<Uuid> = sqlx::query_scalar(
-            "select id from agent_definitions \
-             where project_id = $1 and role = $2 and enabled limit 1",
-        )
-        .bind(project_id)
-        .bind(&command.role)
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(backend)?;
-        if let Some(id) = existing {
-            tx.commit().await.map_err(map_write_error)?;
-            return self
-                .agent_definition(id)
-                .await?
-                .ok_or_else(|| RepoError::Backend(format!("agent definition {id} disappeared")));
-        }
+        // A project may have a pool of agents for one role: the assigner
+        // creates another one when every existing agent is busy. The caller
+        // looks up an idle agent first; creating always inserts a new row.
         crate::account::insert_account_row(&mut *tx, account).await?;
         insert_project_member_row(&mut *tx, project_id, account.id).await?;
         let id = insert_definition_row(&mut *tx, command, account.id, name).await?;

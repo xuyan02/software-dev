@@ -23,8 +23,8 @@ use foundry_app::{
     AccountService, AgentAdminUseCases, ArcheGateway, AuthService, GitMergeRequestRepository,
     GitMergeRequestService, IssueService, MergeRequestRepository, MergeRequestService, NewTask,
     ProjectFilter, ProjectRepository, ProjectService, ProjectUseCases, TaskCommand, TaskDispatcher,
-    TaskFilter, TaskLinkService, TaskLinkUseCases, TaskRepository, TaskService, TaskUseCases,
-    TaskViewer, TriggerService, TriggerUseCases, WorkflowCatalog, WorkflowService,
+    TaskFilter, TaskRelationService, TaskRelationUseCases, TaskRepository, TaskService,
+    TaskUseCases, TaskViewer, TriggerService, TriggerUseCases, WorkflowCatalog, WorkflowService,
     WorkflowUseCases,
 };
 use foundry_domain::{TaskState, WorkflowId};
@@ -201,14 +201,8 @@ async fn main() -> anyhow::Result<()> {
         Arc::clone(&store),
         Arc::clone(&events),
     ));
-    let task_links: Arc<dyn TaskLinkUseCases> = Arc::new(TaskLinkService::new(
-        Arc::clone(&store),
-        Arc::clone(&store),
-        Arc::clone(&store),
-        Arc::clone(&store),
-        Arc::clone(&store),
-        Arc::clone(&events),
-    ));
+    let task_relations: Arc<dyn TaskRelationUseCases> =
+        Arc::new(TaskRelationService::new(Arc::clone(&store)));
     let auth = Arc::new(AuthService::new(
         Arc::clone(&store),
         Arc::clone(&store),
@@ -296,11 +290,14 @@ async fn main() -> anyhow::Result<()> {
         Arc::clone(&store) as Arc<dyn foundry_app::AccountRepository>,
         arche_gateway,
     ));
-    let git_delivery = Arc::new(git_delivery::GitDeliveryService::new(
-        git_gateway_root.clone(),
-        github.clone(),
-        std::env::var("FOUNDRY_GITLAB_TOKEN").ok(),
-    ));
+    let git_delivery = Arc::new(
+        git_delivery::GitDeliveryService::new(
+            git_gateway_root.clone(),
+            github.clone(),
+            std::env::var("FOUNDRY_GITLAB_TOKEN").ok(),
+        )
+        .with_git_ssh(Arc::clone(&git_ssh)),
+    );
     let git_merge_requests = Arc::new(GitMergeRequestService::with_delivery(
         Arc::clone(&store) as Arc<dyn GitMergeRequestRepository>,
         git_delivery,
@@ -437,6 +434,7 @@ async fn main() -> anyhow::Result<()> {
         Arc::clone(&store),
         Arc::clone(&agents),
         Arc::clone(&task_use_cases),
+        Arc::clone(&supervisor),
     ));
     let state = AppState {
         issues,
@@ -454,7 +452,7 @@ async fn main() -> anyhow::Result<()> {
         file_scores: Arc::new(foundry_app::FileQualityScoreService::new(Arc::clone(
             &store,
         ))),
-        task_links,
+        task_relations,
         auth,
         setup,
         editor: Arc::new(foundry_api_http::EditorAssets::new(resolve_editor_dir(

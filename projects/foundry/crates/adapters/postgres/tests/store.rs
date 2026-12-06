@@ -18,8 +18,8 @@ use foundry_adapter_postgres::{
 use foundry_app::{
     AccountRepository, CodeCommentRepository, EventSink, FileQualityScoreRepository,
     GitMergeRequestRepository, IssueFilter, IssueRepository, MergeRequestRepository,
-    ProjectRepository, RepoError, TaskDispatcher, TaskFilter, TaskLinkRepository, TaskRepository,
-    TaskService, TaskViewer, WorkflowCatalog,
+    ProjectRepository, RepoError, TaskDispatcher, TaskFilter, TaskRelationRepository,
+    TaskRepository, TaskService, TaskViewer, WorkflowCatalog,
 };
 use foundry_domain::{
     Account, AccountKind, AccountRole, Actor, ArcheMergeRequestDAO, CodeCommentDAO,
@@ -27,7 +27,7 @@ use foundry_domain::{
     GitMergeRequestDAO, GitMergeRequestDiffDAO, GitMergeRequestStatus, GitReviewAnchor,
     GitReviewCommentDAO, GitReviewThreadDAO, GitReviewThreadStatus, Issue, IssueComment, IssueKind,
     IssueSource, IssueSourceKind, OperationName, Project, ProjectRole, RoleKey, StageKey, TaskDAO,
-    TaskLink, TaskLinkKind, TaskLinkRelation, TaskState, WorkflowId,
+    TaskState, WorkflowId,
 };
 use serde_json::json;
 use std::sync::Arc;
@@ -300,12 +300,14 @@ async fn task_workflow_persists_effects_events_and_input_idempotency() {
         .find(|issue| issue.title == "Project clarification: Project goal")
         .expect("clarification issue");
     assert_eq!(issue.kind, IssueKind::Question);
-    let links = TaskLinkRepository::list(&*store, child.id).await.unwrap();
-    assert!(links.iter().any(|link| {
-        link.kind == TaskLinkKind::Issue
-            && link.relation == TaskLinkRelation::Clarifies
-            && link.target_id == Some(issue.id)
-    }));
+    let relations = TaskRelationRepository::task_issue_relations(&*store, child.id)
+        .await
+        .unwrap();
+    assert!(
+        relations
+            .iter()
+            .any(|relation| { relation.issue_id == issue.id && relation.released_at.is_none() })
+    );
 
     // The clarifier role is an agent role with no actor bound and no
     // assignment. The Task Dispatcher sees the Ready task itself and decides.
@@ -613,24 +615,9 @@ async fn deleting_a_project_removes_scoped_rows_and_events() {
         )])
         .await
         .unwrap();
-    TaskLinkRepository::insert(
-        &store,
-        &TaskLink {
-            id: Uuid::now_v7(),
-            task_id: root.id,
-            kind: TaskLinkKind::Url,
-            target_id: None,
-            url: Some("https://example.com/delete".to_string()),
-            title: "Reference".to_string(),
-            relation: TaskLinkRelation::References,
-            active: false,
-            created_by: Actor::System,
-            created_at: OffsetDateTime::now_utc(),
-            metadata: json!({}),
-        },
-    )
-    .await
-    .unwrap();
+    TaskRelationRepository::bind_issue(&store, issue.id, root.id, OffsetDateTime::now_utc())
+        .await
+        .unwrap();
 
     let stale = ProjectRepository::delete(&store, project.id, project.version + 1).await;
     assert!(matches!(stale, Err(RepoError::Conflict { .. })));
@@ -661,7 +648,8 @@ async fn deleting_a_project_removes_scoped_rows_and_events() {
     let remaining: i64 = sqlx::query_scalar(
         "select (select count(*) from project_members where project_id = $1) \
               + (select count(*) from issue_comments where issue_id = $2) \
-              + (select count(*) from task_links where task_id = $3) \
+              + (select count(*) from issue_task_relations where task_id = $3) \
+              + (select count(*) from code_comment_task_relations where task_id = $3) \
               + (select count(*) from events \
                  where project_id = $1 or aggregate_id in ($1, $2, $3))",
     )
@@ -726,94 +714,6 @@ async fn ready_tasks_include_pending_role_less_workflows() {
         .expect("role-less task is ready");
     assert!(view.roles.is_empty());
     assert_eq!(view.workflow, "software_development");
-}
-
-/// `code_comments.task_id references tasks (id) on delete cascade` and its `project_id` is a
-/// second, independent key to `projects` (`0088_code_comments.sql`), so a comment may name one
-/// project while the task it hangs off belongs to another. Deleting the task's project takes
-/// the task with it and, through `task_id`, the comment - the visible state the memory
-/// adapter's same-named test pins. Leaving the comment behind would keep a row that
-/// `list_threads` (project + task scoped) can never return and `delete` never runs for again.
-#[tokio::test]
-async fn a_comment_on_a_task_of_another_project_is_stored_and_cascades_with_that_task() {
-    let Some(store) = test_store().await else {
-        eprintln!("TEST_DATABASE_URL is unset; skipping Postgres integration test");
-        return;
-    };
-
-    let owner = account("cascade-owner");
-    AccountRepository::insert(&store, &owner, &[])
-        .await
-        .unwrap();
-    let kept = Project::new(
-        format!("Kept project {}", suffix()),
-        None,
-        "git@example.com:test/kept.git",
-        owner.id,
-    )
-    .unwrap();
-    ProjectRepository::insert(&store, &kept).await.unwrap();
-    let removed = Project::new(
-        format!("Removed project {}", suffix()),
-        None,
-        "git@example.com:test/removed.git",
-        owner.id,
-    )
-    .unwrap();
-    ProjectRepository::insert(&store, &removed).await.unwrap();
-    let task = TaskDAO::new(
-        removed.id,
-        None,
-        WorkflowId::new("project"),
-        1,
-        "Removed project goal",
-        OffsetDateTime::now_utc(),
-    );
-    TaskRepository::insert(&store, &task, &[], &[])
-        .await
-        .unwrap();
-
-    let now = OffsetDateTime::now_utc();
-    let comment = CodeCommentDAO {
-        id: Uuid::now_v7(),
-        project_id: kept.id,
-        task_id: task.id,
-        branch: kept.git_branch.clone(),
-        path: "src/lib.rs".to_string(),
-        line: 1,
-        commit: "head".to_string(),
-        body: "follows the task".to_string(),
-        author_id: owner.id,
-        author_kind: owner.kind.as_str().to_string(),
-        state: CodeCommentState::Open,
-        outdated: false,
-        created_at: now,
-        updated_at: now,
-        resolved_by: None,
-        resolved_at: None,
-        closed_by: None,
-        closed_at: None,
-    };
-    CodeCommentRepository::insert_comment(&store, &comment)
-        .await
-        .unwrap();
-
-    ProjectRepository::delete(&store, removed.id, removed.version)
-        .await
-        .unwrap();
-
-    assert!(
-        ProjectRepository::get(&store, kept.id)
-            .await
-            .unwrap()
-            .is_some()
-    );
-    assert!(
-        CodeCommentRepository::get_comment(&store, comment.id)
-            .await
-            .unwrap()
-            .is_none()
-    );
 }
 
 /// The memory adapter's `deleting_a_project_takes_the_review_rows_that_name_its_merge_requests`
@@ -1422,13 +1322,13 @@ async fn reusing_another_requests_diff_id_is_refused() {
     );
 }
 
-/// The memory adapter's `a_comment_is_not_stored_against_a_project_a_task_or_an_author_that_is_gone`:
-/// `code_comments.project_id`, `task_id` and `author_id` are foreign keys
+/// The memory adapter's `a_comment_is_not_stored_against_a_project_or_an_author_that_is_gone`:
+/// `code_comments.project_id` and `author_id` are foreign keys
 /// (`0088_code_comments.sql`), so a write that names a row that is not there is SQLSTATE 23503.
 /// `map_write_error` answers it `NotFound` - the class the memory adapter answers - instead of
 /// the `Backend` (500) an unmapped violation used to produce.
 #[tokio::test]
-async fn a_comment_is_not_stored_against_a_project_a_task_or_an_author_that_is_gone() {
+async fn a_comment_is_not_stored_against_a_project_or_an_author_that_is_gone() {
     let Some(store) = test_store().await else {
         eprintln!("TEST_DATABASE_URL is unset; skipping Postgres integration test");
         return;
@@ -1446,32 +1346,18 @@ async fn a_comment_is_not_stored_against_a_project_a_task_or_an_author_that_is_g
     )
     .unwrap();
     ProjectRepository::insert(&store, &project).await.unwrap();
-    let task = TaskDAO::new(
-        project.id,
-        None,
-        WorkflowId::new("development_iteration"),
-        1,
-        "Comment foreign key task".to_string(),
-        OffsetDateTime::now_utc(),
-    );
-    TaskRepository::insert(&store, &task, &[], &[])
-        .await
-        .unwrap();
 
     let now = OffsetDateTime::now_utc();
-    let comment = |project_id: Uuid, task_id: Uuid, author_id: Uuid| CodeCommentDAO {
+    let comment = |project_id: Uuid, author_id: Uuid| CodeCommentDAO {
         id: Uuid::now_v7(),
         project_id,
-        task_id,
         branch: project.git_branch.clone(),
         path: "src/lib.rs".to_string(),
         line: 1,
-        commit: "head".to_string(),
         body: "no such row".to_string(),
         author_id,
         author_kind: owner.kind.as_str().to_string(),
         state: CodeCommentState::Open,
-        outdated: false,
         created_at: now,
         updated_at: now,
         resolved_by: None,
@@ -1480,24 +1366,19 @@ async fn a_comment_is_not_stored_against_a_project_a_task_or_an_author_that_is_g
         closed_at: None,
     };
 
-    let missing_project = comment(Uuid::now_v7(), task.id, owner.id);
+    let missing_project = comment(Uuid::now_v7(), owner.id);
     assert!(matches!(
         CodeCommentRepository::insert_comment(&store, &missing_project).await,
         Err(RepoError::NotFound)
     ));
-    let missing_task = comment(project.id, Uuid::now_v7(), owner.id);
-    assert!(matches!(
-        CodeCommentRepository::insert_comment(&store, &missing_task).await,
-        Err(RepoError::NotFound)
-    ));
-    let missing_author = comment(project.id, task.id, Uuid::now_v7());
+    let missing_author = comment(project.id, Uuid::now_v7());
     assert!(matches!(
         CodeCommentRepository::insert_comment(&store, &missing_author).await,
         Err(RepoError::NotFound)
     ));
 
     let stored: i64 = sqlx::query_scalar("select count(*) from code_comments where id = any($1)")
-        .bind(vec![missing_project.id, missing_task.id, missing_author.id])
+        .bind(vec![missing_project.id, missing_author.id])
         .fetch_one(store.pool())
         .await
         .unwrap();
@@ -1585,38 +1466,4 @@ async fn a_level_outside_one_to_four_is_refused() {
             .await
             .unwrap();
     assert_eq!(stored, 1);
-}
-
-/// A task link names its task through a foreign key (`0013_task_links.sql`), so
-/// `insert_task_link_row` no longer turns that 23503 into `Backend`: a link on a task that is
-/// not there is `NotFound`, like any other write that names a missing row.
-///
-/// Unlike the cases above, the memory adapter has no counterpart to pair with: it does not
-/// re-check `task_links.task_id` yet, so it still stores this link (Issue
-/// 01a247b4-5c1d-755e-987d-f5f91b8018d3). This case pins the Postgres answer only, and the
-/// mapping keeps the write out of `Backend` until the other adapter refuses it too.
-#[tokio::test]
-async fn a_task_link_on_a_task_that_is_not_there_is_not_found() {
-    let Some(store) = test_store().await else {
-        eprintln!("TEST_DATABASE_URL is unset; skipping Postgres integration test");
-        return;
-    };
-
-    let link = TaskLink {
-        id: Uuid::now_v7(),
-        task_id: Uuid::now_v7(),
-        kind: TaskLinkKind::Issue,
-        target_id: Some(Uuid::now_v7()),
-        url: None,
-        title: "Missing task".to_string(),
-        relation: TaskLinkRelation::References,
-        active: true,
-        created_by: Actor::System,
-        created_at: OffsetDateTime::now_utc(),
-        metadata: json!(null),
-    };
-    assert!(matches!(
-        TaskLinkRepository::insert(&store, &link).await,
-        Err(RepoError::NotFound)
-    ));
 }

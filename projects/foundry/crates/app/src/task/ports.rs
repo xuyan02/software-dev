@@ -118,6 +118,8 @@ pub trait TaskRepository: Send + Sync {
 #[derive(Debug, Clone, Default)]
 pub struct TaskFilter {
     pub state: Option<TaskState>,
+    /// Only tasks that are neither completed nor failed.
+    pub unfinished: bool,
     /// Derived from `state` and dependency readiness; never stored.
     pub dispatch_state: Option<TaskDispatchState>,
     pub stage: Option<StageKey>,

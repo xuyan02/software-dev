@@ -10,6 +10,7 @@ use crate::script::{
     VariableValue, compile_action, compile_condition, eval_condition, run_action,
 };
 use crate::{TaskError, TaskEvent, TaskResult, TaskState, TaskWorkflow, WorkflowContext};
+use uuid::Uuid;
 
 /// Executes a declarative [`WorkflowBody`].
 ///
@@ -596,9 +597,10 @@ impl DefinitionWorkflow {
         Ok(true)
     }
 
-    /// A wait stage runs its Lua once no direct child is pending or running.
-    /// The code must move the task; otherwise it would run again on the next
-    /// child event and repeat its side effects.
+    /// A wait stage runs its Lua once at most `max_active` direct children are
+    /// pending or running (`0` when the stage did not set it). The code must
+    /// move the task; otherwise it would run again on the next child event and
+    /// repeat its side effects.
     async fn run_wait_stage(
         &self,
         ctx: &mut WorkflowContext<'_>,
@@ -608,11 +610,61 @@ impl DefinitionWorkflow {
         let Some(source) = stage.wait_for_children.as_deref() else {
             return Ok(false);
         };
-        if ctx
-            .children()
+        // The table is authoritative for children a previous mutation left there;
+        // the aggregate snapshot can be older than rows this transaction reads.
+        // Children created by this mutation are not in the table yet, so they are
+        // added on top. This is the same join `count_active_children` performs.
+        let created: Vec<Uuid> = ctx
+            .created_children()
             .iter()
-            .any(|child| matches!(child.state, TaskState::Pending | TaskState::InProgress))
-        {
+            .filter(|child| matches!(child.state, TaskState::Pending | TaskState::InProgress))
+            .map(|child| child.task_id)
+            .collect();
+        let max_active = if let Some(setting) = &stage.wait_for_children_setting {
+            let limit = match conn.as_deref_mut() {
+                Some(conn) => match setting.as_str() {
+                    "development_concurrency" => {
+                        let value: Option<i32> = sqlx::query_scalar(
+                            "select development_concurrency from projects where id = $1",
+                        )
+                        .bind(ctx.task().project_id)
+                        .fetch_optional(&mut *conn)
+                        .await
+                        .map_err(|error| TaskError::Workflow(error.to_string()))?;
+                        value.unwrap_or(1)
+                    }
+                    other => {
+                        return Err(TaskError::Workflow(format!(
+                            "unknown wait_for_children setting `{other}`"
+                        )));
+                    }
+                },
+                // The in-memory interpreter has no project row; keep the
+                // conservative "wait for every child" behaviour.
+                None => 1,
+            };
+            (limit.max(1) - 1) as i64
+        } else {
+            stage.wait_for_children_max_active.unwrap_or(0) as i64
+        };
+        let stored_active: i64 = match conn.as_deref_mut() {
+            Some(conn) => sqlx::query_scalar::<_, i64>(
+                "select count(*) from tasks where parent_id = $1 \
+                 and state in ('pending', 'in_progress') and not (id = any($2))",
+            )
+            .bind(ctx.task().id)
+            .bind(&created)
+            .fetch_one(&mut *conn)
+            .await
+            .map_err(|error| TaskError::Workflow(error.to_string()))?,
+            None => ctx
+                .children()
+                .iter()
+                .filter(|child| matches!(child.state, TaskState::Pending | TaskState::InProgress))
+                .filter(|child| !created.contains(&child.task_id))
+                .count() as i64,
+        };
+        if stored_active + created.len() as i64 > max_active {
             return Ok(false);
         }
         if !self

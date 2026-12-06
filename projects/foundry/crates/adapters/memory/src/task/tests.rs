@@ -294,15 +294,15 @@ fn a_created_issue_names_the_task_that_asked_for_it() {
     };
 
     let built = InMemoryStore::build_task_issues(&host, &[spec]).unwrap();
-    let (issue, link) = &built[0];
+    let (issue, linked_task) = &built[0];
     assert_eq!(
         issue.source.reference.as_deref(),
         Some(format!("development_iteration:{}", host.id).as_str()),
         "the source reference has to name the task that ran the mutation, like Postgres"
     );
     assert_eq!(
-        link.task_id, child_id,
-        "the link still points at the task the issue was created for"
+        *linked_task, child_id,
+        "the relation still points at the task the issue was created for"
     );
 }
 

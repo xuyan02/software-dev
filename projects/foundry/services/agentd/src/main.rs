@@ -11,9 +11,7 @@ mod services;
 
 use async_trait::async_trait;
 use clap::Parser;
-use foundry_adapter_postgres::{
-    AssignedTask, FoundryChange, PostgresStore, listen_foundry_changes,
-};
+use foundry_adapter_postgres::{AssignedTask, PostgresStore};
 use foundry_agent_runtime::{
     AgentRunRequest, AgentRuntime, CodeTool, DevelopmentPoolBatchTool, FoundryClient,
     GitMergeRequestTool, IssueCommentTool, IssueCreateTool, IssueGetTool, IssueListTool,
@@ -21,7 +19,7 @@ use foundry_agent_runtime::{
     ProjectTool, ReadImageTool, Shell, ShellOutput, ShellTool, TaskAddLinkTool,
     TaskAllowedOperationsTool, TaskChildrenTool, TaskCommentTool, TaskCreateFollowUpTool,
     TaskGetTool, TaskHistoryTool, TaskLinksListTool, TaskOperationTool, TaskSpawnChildrenTool,
-    Tool, ToolError, ToolRegistry,
+    TaskTool, Tool, ToolError, ToolRegistry,
 };
 use foundry_domain::{AgentDefinition, AgentdCommand, AgentdReply, CapsuleProfile};
 use graph_lang::llm::{OpenAiCompatibleConfig, OpenAiCompatibleModel, ProviderProfile};
@@ -34,8 +32,7 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::Mutex;
@@ -199,6 +196,7 @@ async fn run_agentd(store: Arc<PostgresStore>, config: Config) -> anyhow::Result
 /// One running agent inside this process.
 struct Worker {
     task: tokio::task::JoinHandle<()>,
+    wake: Arc<tokio::sync::Notify>,
 }
 
 impl Worker {
@@ -330,6 +328,18 @@ async fn handle_control_connection_inner(
             };
             (reply, false)
         }
+        AgentdCommand::WakeAgent { agent_id } => match Uuid::parse_str(&agent_id) {
+            Ok(agent_id) => {
+                if let Some(worker) = workers.lock().await.get(&agent_id) {
+                    worker.wake.notify_one();
+                }
+                (AgentdReply::Ok, false)
+            }
+            Err(error) => (
+                AgentdReply::error(format!("invalid agent id: {error}")),
+                false,
+            ),
+        },
         AgentdCommand::RemoveAgent { agent_id } => match Uuid::parse_str(&agent_id) {
             Ok(agent_id) => {
                 if let Some(worker) = workers.lock().await.remove(&agent_id) {
@@ -373,6 +383,8 @@ fn start_worker(
     token: String,
 ) -> Worker {
     let worker_store = Arc::clone(&store);
+    let wake = Arc::new(tokio::sync::Notify::new());
+    let worker_wake = Arc::clone(&wake);
     // The span carries the id the per-agent log layer needs to route this
     // worker's events away from the shared agentd stream.
     let span = tracing::info_span!("agent", agent_id = %agent_id);
@@ -407,6 +419,7 @@ fn start_worker(
                 &token,
                 model,
                 capsules,
+                worker_wake,
             )
             .await;
 
@@ -417,7 +430,7 @@ fn start_worker(
         .instrument(span),
     );
 
-    Worker { task }
+    Worker { task, wake }
 }
 
 /// Load one agent's definition and build its model and shell.
@@ -562,18 +575,21 @@ async fn create_shell(
     workspace: &Path,
 ) -> anyhow::Result<Arc<dyn Shell>> {
     let labels = vec![("foundry.agent_id".to_string(), agent_id.to_string())];
+    let cargo_volumes = cargo_cache_volumes();
     let capsule = if capsule_profile == CapsuleProfile::Desktop {
-        LinuxCapsule::desktop_with_image_workspace_and_labels(
+        LinuxCapsule::desktop_with_image_workspace_labels_and_volumes(
             config.desktop_image.clone(),
             workspace,
             labels,
+            cargo_volumes,
         )
         .await?
     } else {
-        LinuxCapsule::headless_with_image_workspace_and_labels(
+        LinuxCapsule::headless_with_image_workspace_labels_and_volumes(
             config.shell_image.clone(),
             workspace,
             labels,
+            cargo_volumes,
         )
         .await?
     };
@@ -583,6 +599,55 @@ async fn create_shell(
         "capsule created"
     );
     Ok(Arc::new(CapsuleShell { capsule }))
+}
+
+/// Host cargo cache shared with capsules.
+///
+/// The registry, git db and cargo's own lock/global-cache files are mounted at
+/// the image's `CARGO_HOME` (`/usr/local/cargo`), so host and capsule builds
+/// coordinate through the same package-cache lock instead of racing.
+fn cargo_cache_volumes() -> Vec<(std::path::PathBuf, String)> {
+    let Some(home) = std::env::var_os("HOME") else {
+        return Vec::new();
+    };
+    let cargo = std::env::var_os("CARGO_HOME")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(home).join(".cargo"));
+    if !cargo.is_dir() {
+        return Vec::new();
+    }
+    let mut volumes = Vec::new();
+    for (name, container) in [
+        ("registry", "/usr/local/cargo/registry"),
+        ("git", "/usr/local/cargo/git"),
+    ] {
+        let path = cargo.join(name);
+        if std::fs::create_dir_all(&path).is_ok() {
+            volumes.push((path, container.to_string()));
+        }
+    }
+    for (name, container) in [
+        (".package-cache", "/usr/local/cargo/.package-cache"),
+        (
+            ".package-cache-mutate",
+            "/usr/local/cargo/.package-cache-mutate",
+        ),
+    ] {
+        let path = cargo.join(name);
+        if std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .is_ok()
+        {
+            volumes.push((path, container.to_string()));
+        }
+    }
+    let global = cargo.join(".global-cache");
+    if global.is_file() {
+        volumes.push((global, "/usr/local/cargo/.global-cache".to_string()));
+    }
+    volumes
 }
 
 const RUNTIME_DIR: &str = "/run/foundry";
@@ -815,14 +880,8 @@ fn ssh_target(url: &str) -> Option<(String, String, u16)> {
     Some((host.to_owned(), user.to_owned(), 22))
 }
 
-const SHELL_IDLE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
-
-fn now_millis() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_millis() as u64)
-        .unwrap_or_default()
-}
+/// One shell command may run for at most an hour.
+const SHELL_TIMEOUT: Duration = Duration::from_secs(60 * 60);
 
 struct CapsuleShell {
     capsule: LinuxCapsule,
@@ -870,66 +929,23 @@ impl Shell for CapsuleShell {
     }
 
     async fn exec(&self, command: &str) -> Result<ShellOutput, ToolError> {
-        tracing::info!(
-            target: "foundry_agentd::shell",
-            command = %redact_log_line(command),
-            "shell command started"
-        );
-        let last_output = Arc::new(AtomicU64::new(now_millis()));
-        let activity = Arc::clone(&last_output);
         // Stream callbacks run outside the worker future, so carry the agent
         // span into them explicitly for per-agent log routing.
         let span = tracing::Span::current();
         let future = self.capsule.exec_streaming(command, move |_stream, line| {
             let _entered = span.enter();
-            activity.store(now_millis(), Ordering::Relaxed);
             if !line.is_empty() {
                 tracing::info!(target: "foundry_agentd::shell", "{}", redact_log_line(line));
             }
         });
-        tokio::pin!(future);
-        let output = loop {
-            let idle = now_millis().saturating_sub(last_output.load(Ordering::Relaxed));
-            let remaining = if idle >= SHELL_IDLE_TIMEOUT.as_millis() as u64 {
-                Duration::ZERO
-            } else {
-                SHELL_IDLE_TIMEOUT - Duration::from_millis(idle)
-            };
-            if remaining.is_zero() {
-                tracing::warn!(
-                    target: "foundry_agentd::shell",
-                    "shell command idle for 5 minutes; terminating"
-                );
+        let output = match tokio::time::timeout(SHELL_TIMEOUT, future).await {
+            Ok(result) => result.map_err(|error| ToolError::Failed(error.to_string()))?,
+            Err(_) => {
                 return Err(ToolError::Failed(
-                    "shell command timed out after 5 minutes without stdout/stderr".to_owned(),
+                    "shell command timed out after 1 hour".to_owned(),
                 ));
             }
-            match tokio::time::timeout(remaining, &mut future).await {
-                Ok(result) => {
-                    break result.map_err(|error| ToolError::Failed(error.to_string()))?;
-                }
-                Err(_) => {
-                    let idle = now_millis().saturating_sub(last_output.load(Ordering::Relaxed));
-                    if idle >= SHELL_IDLE_TIMEOUT.as_millis() as u64 {
-                        tracing::warn!(
-                            target: "foundry_agentd::shell",
-                            "shell command idle for 5 minutes; terminating"
-                        );
-                        return Err(ToolError::Failed(
-                            "shell command timed out after 5 minutes without stdout/stderr"
-                                .to_owned(),
-                        ));
-                    }
-                }
-            }
         };
-        tracing::info!(
-            target: "foundry_agentd::shell",
-            exit_code = ?output.status,
-            stdout_bytes = output.stdout.len(),
-            stderr_bytes = output.stderr.len(),
-            "shell command finished"
-        );
         Ok(ShellOutput {
             exit_code: output.status,
             stdout: output.stdout_string(),
@@ -951,9 +967,9 @@ struct AgentCapsules {
     services: Option<Arc<ServiceCapsules>>,
 }
 
-/// Agent mode: no durable queue. On startup, reconnect and every transient
-/// task/Issue notification, inspect the tasks where this definition is an
-/// active actor and decide what to do.
+/// Agent mode: no durable queue. Scan once on start, then whenever the
+/// control plane wakes this worker after a stage change; each scan inspects
+/// the tasks where this definition is an active actor and decides what to do.
 async fn run_agent_watcher(
     store: Arc<PostgresStore>,
     config: &Config,
@@ -961,58 +977,24 @@ async fn run_agent_watcher(
     token: &str,
     model: Arc<OpenAiCompatibleModel>,
     capsules: AgentCapsules,
+    wake: Arc<tokio::sync::Notify>,
 ) -> anyhow::Result<()> {
     let mut handled: HashMap<Uuid, TaskFingerprint> = HashMap::new();
     loop {
-        let mut notifications = match listen_foundry_changes(&config.database_url).await {
-            Ok(receiver) => receiver,
-            Err(error) => {
-                tracing::warn!(error = %error, "cannot listen for changes; retrying");
-                tokio::time::sleep(Duration::from_secs(2)).await;
-                continue;
-            }
-        };
-        loop {
-            scan_assigned_tasks(
-                Arc::clone(&store),
-                config,
-                definition,
-                token,
-                Arc::clone(&model),
-                capsules.clone(),
-                &mut handled,
-            )
-            .await;
-            tokio::select! {
-                received = notifications.recv() => {
-                    match received {
-                        None => {
-                            tracing::warn!("change listener closed; reconnecting");
-                            break;
-                        }
-                        Some(FoundryChange::Issue) => {
-                            scan_assigned_tasks(
-                                Arc::clone(&store),
-                                config,
-                                definition,
-                                token,
-                                Arc::clone(&model),
-                                capsules.clone(),
-                                &mut handled
-                            )
-                            .await;
-                        }
-                        Some(FoundryChange::Task) => {}
-                    }
-                }
-                _ = shutdown_requested() => return Ok(()),
-            }
-            tokio::time::sleep(Duration::from_millis(700)).await;
-            // One scan sees every current assignment, so merge a burst of
-            // notifications instead of scanning once per event.
-            while notifications.try_recv().is_ok() {}
+        scan_assigned_tasks(
+            Arc::clone(&store),
+            config,
+            definition,
+            token,
+            Arc::clone(&model),
+            capsules.clone(),
+            &mut handled,
+        )
+        .await;
+        tokio::select! {
+            _ = wake.notified() => {}
+            _ = shutdown_requested() => return Ok(()),
         }
-        tokio::time::sleep(Duration::from_secs(1)).await;
     }
 }
 
@@ -1106,7 +1088,6 @@ async fn task_context(client: &FoundryClient, task_id: Uuid, account_id: Uuid) -
         "input": task.get("input"),
         "role_specs": task.get("role_specs"),
         "actors": task.get("actors"),
-        "allowed_operations": task.get("allowed_operations"),
     });
     serde_json::to_string_pretty(&details).ok()
 }
@@ -1132,7 +1113,12 @@ async fn execute_task(
         task.project_id.to_string(),
     ));
     let shell = capsules.shell;
-    let tools = build_tools(&client, shell.clone(), capsules.services)?;
+    let tools = build_tools(
+        &client,
+        shell.clone(),
+        capsules.services.clone(),
+        &definition.role,
+    )?;
     let runtime = build_runtime(definition, model, tools)?;
 
     let mut credential_refresh: Option<GitCredentialRefresher> = None;
@@ -1614,19 +1600,19 @@ fn build_runtime(
 /// instruction may call, and a role's prompt is what keeps it to the ones it
 /// needs. The registry follows the instructions: `task_links_list`,
 /// `merge_request` and the shell-backed `read_image` are here because a skill or
-/// prompt calls them. Conversely, every implementation no shipped instruction
-/// names was deleted rather than left unregistered - the retired
-/// design-iteration pool tools, the dispatcher's `agents_list`/`agent_assign`
-/// module, the duplicate `task_assign_agent`, the dispatcher-era
-/// `tasks_ready_list`/`tasks_list`/`task_start`/`task_bind_actor`/
-/// `task_remove_link` tools (task dispatch is the control plane's job, in
-/// `control-plane`'s task assigner, not an agent tool), and
-/// `trigger_create`/`trigger_list` - because an unreachable tool is not a
-/// capability. There is no third state: an implemented tool is either in this
-/// list or gone. The registry test fails if an instruction starts naming a name
-/// this function does not register, and the scan collects every tool-shaped
-/// inline name rather than names matching a prefix, so a deleted name coming
-/// back in a skill is caught.
+/// prompt calls them. An implementation no shipped instruction names is deleted
+/// rather than left unregistered, because an unreachable tool is not a
+/// capability: the retired design-iteration pool tools, the dispatcher's
+/// `agents_list`/`agent_assign` module, and `trigger_create`/`trigger_list`.
+/// The registry test fails if an instruction starts naming a name this function
+/// does not register, and the scan collects every tool-shaped inline name rather
+/// than names matching a prefix, so a deleted name coming back in a skill is
+/// caught.
+///
+/// All task actions are also reachable through one `task` tool (`TaskTool`),
+/// which is what the agent graphs call. The planner gets `create_child` instead
+/// of `spawn_children`; the individual task tools stay registered because the
+/// role prompts and skills still name them.
 ///
 /// The trigger tools were deleted together with the instruction that named
 /// them: `skills/design-consistency.md` told the maintenance roles to create the
@@ -1661,9 +1647,17 @@ fn build_tools(
     client: &Arc<FoundryClient>,
     shell: Option<Arc<dyn Shell>>,
     services: Option<Arc<ServiceCapsules>>,
+    role: &str,
 ) -> anyhow::Result<ToolRegistry> {
+    let task = TaskTool::new(Arc::clone(client));
+    let task = if role == "development_iteration:planner" {
+        task.single_child_only()
+    } else {
+        task
+    };
     let mut registrations: Vec<Arc<dyn Tool>> = vec![
         Arc::new(ProjectTool::new(Arc::clone(client))),
+        Arc::new(task),
         Arc::new(TaskGetTool::new(Arc::clone(client))),
         Arc::new(TaskAllowedOperationsTool::new(Arc::clone(client))),
         Arc::new(TaskOperationTool::new(Arc::clone(client))),
@@ -1671,7 +1665,6 @@ fn build_tools(
         Arc::new(TaskHistoryTool::new(Arc::clone(client))),
         Arc::new(TaskLinksListTool::new(Arc::clone(client))),
         Arc::new(TaskChildrenTool::new(Arc::clone(client))),
-        Arc::new(TaskSpawnChildrenTool::new(Arc::clone(client))),
         Arc::new(TaskCreateFollowUpTool::new(Arc::clone(client))),
         Arc::new(TaskAddLinkTool::new(Arc::clone(client))),
         Arc::new(IssueGetTool::new(Arc::clone(client))),
@@ -1686,6 +1679,11 @@ fn build_tools(
         Arc::new(MergeRequestTool::new(Arc::clone(client))),
         Arc::new(CodeTool::new(Arc::clone(client))),
     ];
+    // The planner's `task` schema offers `create_child` only, so the legacy
+    // batch action is not in its registry either.
+    if role != "development_iteration:planner" {
+        registrations.push(Arc::new(TaskSpawnChildrenTool::new(Arc::clone(client))));
+    }
     if let Some(shell) = shell {
         registrations.push(Arc::new(ShellTool::new(Arc::clone(&shell))));
         registrations.push(Arc::new(ReadImageTool::new(shell)));
@@ -1746,17 +1744,24 @@ mod tests {
         "app_form",
         "arche_branch",
         "arche_url",
+        "base_commit",
+        "development_concurrency",
         "display_name",
         "duplicate_of",
         "empty_output",
         "git_branch",
         "git_repository",
+        "head_commit",
         "issue_id",
         "known_hosts",
         "media_type",
         "merge_request_id",
+        "new_head",
+        "released_at",
         "return_value",
+        "source_branch",
         "source_commit",
+        "target_tip",
         "test_capsule",
         "update_text",
         // `merge_request` actions rather than tool names; the test asserts they
@@ -1767,6 +1772,16 @@ mod tests {
         // A `project` action rather than a tool name; the test asserts it is in
         // that tool's action enum.
         "quality_get",
+        // `task` actions rather than tool names; the test asserts they are in
+        // that tool's action enum.
+        "allowed_operations",
+        "assign_agent",
+        "bind_actor",
+        "bind_comment",
+        "bind_issue",
+        "spawn_children",
+        "unbind_comment",
+        "unbind_issue",
         // Workflow-definition vocabulary a skill quotes: the `created` entry
         // key that creates a child from a stage, the child input fields a group
         // task reads, the task field `task_get` reports, and the operations a
@@ -1782,6 +1797,7 @@ mod tests {
         // `design_iteration`, `style_inspection`, ...).
         "architecture_design_iteration",
         "code_develop",
+        "code_review_l1_full",
         "code_summary_group",
         "cohesion_inspection",
         "conflict_resolution",
@@ -1794,7 +1810,9 @@ mod tests {
         "design_iteration",
         "detailed_design_iteration",
         "development_iteration",
+        "human_review",
         "in_progress",
+        "l4_full",
         "logic_inspection",
         "requirements_analysis",
         "structure_survey",
@@ -1978,7 +1996,7 @@ mod tests {
         ));
         let shell: Option<Arc<dyn Shell>> = shell.then(|| Arc::new(NoShell) as Arc<dyn Shell>);
         let services = services.then(test_services);
-        build_tools(&client, shell, services)
+        build_tools(&client, shell, services, "code_develop:task_developer")
             .expect("build_tools registers a unique name for every tool")
             .names()
             .into_iter()
@@ -2055,7 +2073,7 @@ mod tests {
             "test-token",
             "project-1",
         ));
-        let tools = build_tools(&client, None, None)
+        let tools = build_tools(&client, None, None, "code_develop:task_developer")
             .expect("build_tools registers a unique name for every tool");
         let actions: Vec<String> = tools
             .definition("project")
@@ -2154,7 +2172,7 @@ mod tests {
             "test-token",
             "project-1",
         ));
-        let tools = build_tools(&client, None, None)
+        let tools = build_tools(&client, None, None, "code_develop:task_developer")
             .expect("build_tools registers a unique name for every tool");
         let definition = tools
             .definition("task_links_list")
@@ -2235,8 +2253,13 @@ mod tests {
             "test-token",
             "project-1",
         ));
-        let tools = build_tools(&client, Some(Arc::new(NoShell)), Some(test_services()))
-            .expect("build_tools registers a unique name for every tool");
+        let tools = build_tools(
+            &client,
+            Some(Arc::new(NoShell)),
+            Some(test_services()),
+            "code_develop:task_developer",
+        )
+        .expect("build_tools registers a unique name for every tool");
         let schema = tools
             .definition("merge_request")
             .expect("merge_request is registered")

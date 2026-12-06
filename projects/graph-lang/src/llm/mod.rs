@@ -9,7 +9,8 @@ pub mod tool;
 
 pub use message::{LlmImage, LlmMessage, LlmRole, LlmToolCall, Usage};
 pub use model::{
-    DEFAULT_MAX_TOOL_ROUNDS, LlmParams, LlmRequest, LlmResponse, ModelError, ModelGateway,
+    DEFAULT_MAX_OUTPUT_RETRIES, DEFAULT_MAX_TOOL_ROUNDS, LlmParams, LlmRequest, LlmResponse,
+    ModelError, ModelGateway,
 };
 pub use openai::{
     OpenAiCompatibleConfig, OpenAiCompatibleModel, ProviderProfile, context_window_for_model,

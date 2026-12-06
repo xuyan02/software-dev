@@ -49,6 +49,8 @@ pub struct UpdateProjectRequest {
     #[serde(default)]
     pub skip_human_review: Option<bool>,
     #[serde(default)]
+    pub development_concurrency: Option<u32>,
+    #[serde(default)]
     pub test_capsule: Option<CapsuleProfile>,
     /// Fill the addresses that 0042/0043 added for projects created before them.
     #[serde(default)]
@@ -66,6 +68,7 @@ impl UpdateProjectRequest {
             git_branch: self.git_branch,
             status: self.status,
             skip_human_review: self.skip_human_review,
+            development_concurrency: self.development_concurrency,
             test_capsule: self.test_capsule,
             arche_url: self.arche_url,
             git_repository: self.git_repository,
@@ -160,6 +163,9 @@ pub struct ProjectUpdateForm {
     pub status: String,
     #[serde(default)]
     pub skip_human_review: bool,
+    /// Empty keeps the current value; the form always submits the number.
+    #[serde(default)]
+    pub development_concurrency: String,
     #[serde(default)]
     pub test_capsule: String,
     #[serde(default)]
@@ -181,6 +187,7 @@ impl ProjectUpdateForm {
                 Some(parse_project_status(&self.status))
             },
             skip_human_review: Some(self.skip_human_review),
+            development_concurrency: self.development_concurrency.trim().parse().ok(),
             test_capsule: self.test_capsule.trim().parse().ok(),
             arche_url: optional_text(&self.arche_url),
             git_repository: optional_text(&self.git_repository),

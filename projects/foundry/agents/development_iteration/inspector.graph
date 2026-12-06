@@ -16,16 +16,12 @@ def fn foundry.agent.development.inspect {
   local branch = project.git_branch
   while true do
     local issues = tool("development_pool_batch", {})
-    local comments = tool("code", { action = "comments", branch = branch, state = "open" })
+    local comments = tool("code", { action = "comments", revision = branch, state = "open" })
     if (issues ~= nil and #issues > 0) or (comments ~= nil and #comments > 0) then
-      tool("task_operation", { task_id = ctx.state.task_id, operation = "idle:done" })
+      tool("task", { action = "operation", task_id = ctx.state.task_id, operation = "idle:done" })
       return "work"
     end
-    -- The shell capsule runs each command with a two-minute timeout, so wait
-    -- in one-minute steps instead of a single ten-minute sleep.
-    for _ = 1, 10 do
-      tool("shell", { command = "sleep 60" })
-    end
+    tool("shell", { command = "sleep 600" })
   end
   """
 }

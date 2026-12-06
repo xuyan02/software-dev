@@ -36,7 +36,7 @@ impl ProjectRepository for PostgresStore {
         let mut tx = self.pool.begin().await.map_err(backend)?;
         let result = sqlx::query(
             "update projects set name = $3, description = $4, git_repository = $5, git_branch = $6, \
-             arche_url = $7, arche_branch = $8, skip_human_review = $9, test_capsule = $10, status = $11, version = $12, updated_at = $13, git_upstream = $14 \
+             arche_url = $7, arche_branch = $8, skip_human_review = $9, test_capsule = $10, status = $11, version = $12, updated_at = $13, git_upstream = $14, development_concurrency = $15 \
              where id = $1 and version = $2",
         )
         .bind(project.id)
@@ -53,6 +53,7 @@ impl ProjectRepository for PostgresStore {
         .bind(project.version as i32)
         .bind(project.updated_at)
         .bind(&project.git_upstream)
+        .bind(project.development_concurrency as i32)
         .execute(&mut *tx)
         .await
         .map_err(map_write_error)?;
@@ -77,7 +78,7 @@ impl ProjectRepository for PostgresStore {
 
     async fn get(&self, id: Uuid) -> Result<Option<Project>, RepoError> {
         let row = sqlx::query_as::<_, ProjectRow>(
-            "select id, name, description, git_repository, git_upstream, git_branch, arche_url, arche_branch, skip_human_review, test_capsule, status, root_task_id, version, created_at, updated_at \
+            "select id, name, description, git_repository, git_upstream, git_branch, arche_url, arche_branch, skip_human_review, development_concurrency, test_capsule, status, root_task_id, version, created_at, updated_at \
              from projects where id = $1",
         )
         .bind(id)
@@ -187,7 +188,7 @@ impl ProjectRepository for PostgresStore {
         // project (with every member row) and then `retain` on membership, so a member's
         // project list was paid for by the whole table.
         let rows = sqlx::query_as::<_, ProjectRow>(
-            "select id, name, description, git_repository, git_upstream, git_branch, arche_url, arche_branch, skip_human_review, test_capsule, status, root_task_id, version, created_at, updated_at \
+            "select id, name, description, git_repository, git_upstream, git_branch, arche_url, arche_branch, skip_human_review, development_concurrency, test_capsule, status, root_task_id, version, created_at, updated_at \
              from projects \
              where ($1::text is null or status = $1) \
              and ($2::text is null or strpos(lower(name), lower($2)) > 0) \
@@ -224,6 +225,7 @@ type ProjectRow = (
     String,
     String,
     bool,
+    i32,
     String,
     String,
     Option<Uuid>,
@@ -248,6 +250,7 @@ impl IntoProject for ProjectRow {
             arche_url,
             arche_branch,
             skip_human_review,
+            development_concurrency,
             test_capsule,
             status,
             root_task_id,
@@ -265,6 +268,7 @@ impl IntoProject for ProjectRow {
             arche_url,
             arche_branch,
             skip_human_review,
+            development_concurrency: development_concurrency.max(1) as u32,
             test_capsule: test_capsule.parse().map_err(|_| {
                 RepoError::Backend(format!("unknown project capsule profile {test_capsule}"))
             })?,

@@ -8,7 +8,7 @@
 use std::time::Duration;
 
 /// How many rate-limit responses (`429`) are retried before the call fails.
-pub const MAX_RATE_LIMIT_RETRIES: u32 = 30;
+pub const MAX_RATE_LIMIT_RETRIES: u32 = 300;
 
 /// Longest single wait a `429` may ask for.
 pub const MAX_RATE_LIMIT_DELAY: Duration = Duration::from_secs(60);

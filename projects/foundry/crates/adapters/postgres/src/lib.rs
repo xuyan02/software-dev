@@ -38,7 +38,7 @@ mod project;
 mod quality;
 mod session;
 mod task;
-mod task_link;
+mod task_relation;
 mod trigger;
 mod workflow;
 
@@ -52,7 +52,7 @@ pub use agents::{
 pub use event_sink::PostgresEventSink;
 
 pub(crate) use issue::insert_issue_row;
-pub(crate) use task_link::insert_task_link_row;
+pub(crate) use task_relation::insert_issue_relation_row;
 
 #[derive(Clone)]
 pub struct PostgresStore {
@@ -186,8 +186,8 @@ impl PostgresStore {
     ) -> Result<(), RepoError> {
         sqlx::query(
             "insert into projects \
-             (id, name, description, git_repository, git_branch, arche_url, arche_branch, skip_human_review, test_capsule, status, root_task_id, version, created_at, updated_at, git_upstream) \
-             values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)",
+             (id, name, description, git_repository, git_branch, arche_url, arche_branch, skip_human_review, test_capsule, status, root_task_id, version, created_at, updated_at, git_upstream, development_concurrency) \
+             values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)",
         )
         .bind(project.id)
         .bind(&project.name)
@@ -204,6 +204,7 @@ impl PostgresStore {
         .bind(project.created_at)
         .bind(project.updated_at)
         .bind(&project.git_upstream)
+        .bind(project.development_concurrency as i32)
         .execute(&mut **tx)
         .await
         .map_err(map_write_error)?;

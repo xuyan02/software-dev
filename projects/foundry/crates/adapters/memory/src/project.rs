@@ -79,10 +79,14 @@ impl ProjectRepository for InMemoryStore {
             .write()
             .expect("lock poisoned")
             .delete_project(id);
-        self.task_links
+        self.issue_task_relations
             .write()
             .expect("lock poisoned")
-            .delete_tasks(&task_ids);
+            .retain(|relation| !task_ids.contains(&relation.task_id));
+        self.code_comment_task_relations
+            .write()
+            .expect("lock poisoned")
+            .retain(|relation| !task_ids.contains(&relation.task_id));
         self.issues
             .write()
             .expect("lock poisoned")
@@ -165,24 +169,20 @@ impl ProjectRepository for InMemoryStore {
         // projects (id) on delete cascade` and `code_comment_replies.comment_id ... references
         // code_comments (id) on delete cascade`; `migrations/0089_file_quality_scores.sql`:
         // `project_id ... references projects (id) on delete cascade`). Left behind, a deleted
-        // project's threads stayed readable (`get_thread`/`list_project_threads` only need the
-        // comment row) and its scores stayed in the store for the life of the process, since
+        // project's threads stayed readable (`get_thread`/`list_threads` only need the comment
+        // row) and its scores stayed in the store for the life of the process, since
         // `retain_file_quality_scores` only prunes by blob and no other path reclaims them.
         //
-        // `code_comments` has a second cascade: its own `task_id` references `tasks (id)`, and
-        // the task and the comment's project are independent keys (a comment may sit on a task
-        // of another project), so the comments of the tasks deleted here go too - both when
-        // they are filed under this project and when they are not.
+        // Comments are branch-scoped, not owned by a task; the relations that named the deleted
+        // tasks are cleared above, with the other relation rows.
         let removed_comments: Vec<Uuid> = {
             let mut comments = self.code_comments.write().expect("lock poisoned");
             let removed = comments
                 .values()
-                .filter(|comment| comment.project_id == id || task_ids.contains(&comment.task_id))
+                .filter(|comment| comment.project_id == id)
                 .map(|comment| comment.id)
                 .collect::<Vec<_>>();
-            comments.retain(|_, comment| {
-                comment.project_id != id && !task_ids.contains(&comment.task_id)
-            });
+            comments.retain(|_, comment| comment.project_id != id);
             removed
         };
         self.code_comment_replies
@@ -331,10 +331,10 @@ mod cascade_tests {
         GitMergeRequestRepository, ProjectRepository, TaskRepository,
     };
     use foundry_domain::{
-        Account, AccountKind, AccountRole, CodeCommentDAO, CodeCommentReplyDAO, CodeCommentState,
-        GitMergeRequestCheckDAO, GitMergeRequestDAO, GitMergeRequestDiffDAO, GitMergeRequestStatus,
-        GitReviewAnchor, GitReviewCommentDAO, GitReviewSide, GitReviewThreadDAO,
-        GitReviewThreadStatus, Project, TaskDAO, WorkflowId,
+        Account, AccountKind, AccountRole, CodeCommentDAO, CodeCommentReplyDAO, CodeCommentScope,
+        CodeCommentState, GitMergeRequestCheckDAO, GitMergeRequestDAO, GitMergeRequestDiffDAO,
+        GitMergeRequestStatus, GitReviewAnchor, GitReviewCommentDAO, GitReviewSide,
+        GitReviewThreadDAO, GitReviewThreadStatus, Project, TaskDAO, WorkflowId,
     };
     use time::OffsetDateTime;
 
@@ -379,16 +379,13 @@ mod cascade_tests {
         let comment = CodeCommentDAO {
             id: Uuid::now_v7(),
             project_id: project.id,
-            task_id: task.id,
             branch: "code/task-1".to_string(),
             path: "src/login.rs".to_string(),
             line: 12,
-            commit: "b".repeat(64),
             body: "This branch drops the error path.".to_string(),
             author_id: author.id,
             author_kind: "human".to_string(),
             state: CodeCommentState::Open,
-            outdated: false,
             created_at: now,
             updated_at: now,
             resolved_by: None,
@@ -425,7 +422,14 @@ mod cascade_tests {
         );
         assert!(
             store
-                .list_project_threads(project.id, "code/task-1", None, None)
+                .list_threads(
+                    project.id,
+                    author.id,
+                    "code/task-1",
+                    None,
+                    None,
+                    CodeCommentScope::All,
+                )
                 .await
                 .unwrap()
                 .is_empty(),
@@ -447,7 +451,7 @@ mod cascade_tests {
                 .is_empty()
         );
         // The task delete ran too: a project delete that leaves its tasks behind would keep
-        // the task's row and the comment's task id pointing at it.
+        // the task's row and the relation rows that still name it.
         assert!(
             TaskRepository::get(&store, task.id)
                 .await

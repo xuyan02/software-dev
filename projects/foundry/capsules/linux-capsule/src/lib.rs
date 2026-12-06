@@ -479,13 +479,31 @@ impl LinuxCapsule {
         workspace: impl Into<std::path::PathBuf>,
         labels: Vec<(String, String)>,
     ) -> Result<Self> {
+        Self::headless_with_image_workspace_labels_and_volumes(image, workspace, labels, Vec::new())
+            .await
+    }
+
+    /// Headless capsule with a persistent `/home` and caller-provided extra
+    /// `(host, container)` volume mounts.
+    pub async fn headless_with_image_workspace_labels_and_volumes(
+        image: impl Into<String>,
+        workspace: impl Into<std::path::PathBuf>,
+        labels: Vec<(String, String)>,
+        extra_volumes: Vec<(std::path::PathBuf, String)>,
+    ) -> Result<Self> {
+        let mut volumes = vec![VolumeMount {
+            host: workspace.into(),
+            container: "/home".to_string(),
+        }];
+        volumes.extend(
+            extra_volumes
+                .into_iter()
+                .map(|(host, container)| VolumeMount { host, container }),
+        );
         Self::create(LinuxCapsuleSpec {
             mode: LinuxCapsuleMode::Headless,
             image: image.into(),
-            volumes: vec![VolumeMount {
-                host: workspace.into(),
-                container: "/home".to_string(),
-            }],
+            volumes,
             labels,
             ..LinuxCapsuleSpec::default()
         })
@@ -499,14 +517,32 @@ impl LinuxCapsule {
         workspace: impl Into<std::path::PathBuf>,
         labels: Vec<(String, String)>,
     ) -> Result<Self> {
+        Self::desktop_with_image_workspace_labels_and_volumes(image, workspace, labels, Vec::new())
+            .await
+    }
+
+    /// Desktop capsule with a persistent `/home` and caller-provided extra
+    /// `(host, container)` volume mounts.
+    pub async fn desktop_with_image_workspace_labels_and_volumes(
+        image: impl Into<String>,
+        workspace: impl Into<std::path::PathBuf>,
+        labels: Vec<(String, String)>,
+        extra_volumes: Vec<(std::path::PathBuf, String)>,
+    ) -> Result<Self> {
+        let mut volumes = vec![VolumeMount {
+            host: workspace.into(),
+            container: "/home".to_string(),
+        }];
+        volumes.extend(
+            extra_volumes
+                .into_iter()
+                .map(|(host, container)| VolumeMount { host, container }),
+        );
         Self::create(LinuxCapsuleSpec {
             mode: LinuxCapsuleMode::Desktop,
             image: image.into(),
             app: Vec::new(),
-            volumes: vec![VolumeMount {
-                host: workspace.into(),
-                container: "/home".to_string(),
-            }],
+            volumes,
             labels,
             ..LinuxCapsuleSpec::default()
         })
@@ -548,7 +584,12 @@ impl LinuxCapsule {
         };
 
         for volume in &spec.volumes {
-            tokio::fs::create_dir_all(&volume.host).await?;
+            // Volume hosts may be directories (workspace) or files (cargo
+            // lock files). Only create a directory when the host is not an
+            // existing file.
+            if !volume.host.is_file() {
+                tokio::fs::create_dir_all(&volume.host).await?;
+            }
         }
 
         let id = uuid::Uuid::new_v4().simple().to_string();
@@ -800,6 +841,12 @@ fn build_create_args(
         "ALL".to_string(),
         "--security-opt".to_string(),
         "no-new-privileges".to_string(),
+        // The entrypoint is `sleep infinity` after it hands off to the app;
+        // as PID 1 it does not reap the short-lived processes that `exec`
+        // leaves behind. A long agent run accumulated 510 zombies and then
+        // every new fork in the container failed with EAGAIN. `--init` adds a
+        // tiny reaper as PID 1, which adopts and reaps those children.
+        "--init".to_string(),
         "--pids-limit".to_string(),
         "512".to_string(),
         "--memory".to_string(),
@@ -1029,6 +1076,7 @@ mod tests {
         assert!(joined.contains("LINUX_CAPSULE_MODE=desktop"));
         assert!(joined.contains("--cap-drop ALL"));
         assert!(joined.contains("--security-opt no-new-privileges"));
+        assert!(joined.contains("--init"));
         assert!(joined.contains("--pids-limit 512"));
         assert!(joined.contains("--memory 8192m"));
         assert!(joined.contains("--cpus 2"));

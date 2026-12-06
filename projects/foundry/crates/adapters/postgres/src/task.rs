@@ -1,6 +1,6 @@
 use crate::{
-    PostgresStore, backend, enum_text, insert_issue_row, insert_task_link_row, map_write_error,
-    parse_enum,
+    PostgresStore, backend, enum_text, insert_issue_relation_row, insert_issue_row,
+    map_write_error, parse_enum,
 };
 use async_trait::async_trait;
 use foundry_app::{
@@ -10,9 +10,8 @@ use foundry_app::{
 use foundry_domain::{
     AccountKind, Actor, ChildState, DependencyState, DomainEvent, DomainEventKind, Issue,
     IssueKind, IssuePool, IssueSource, IssueSourceKind, IssueStatus, RoleKind, TaskActorDAO,
-    TaskAggregate, TaskCommentDAO, TaskDAO, TaskError, TaskEvent, TaskIssueCreate, TaskLink,
-    TaskLinkKind, TaskLinkRelation, TaskMutation, TaskOperation, TaskResult, TaskState,
-    TaskWorkflow, TransitionEvidence, WorkflowId,
+    TaskAggregate, TaskCommentDAO, TaskDAO, TaskError, TaskEvent, TaskIssueCreate, TaskMutation,
+    TaskOperation, TaskResult, TaskState, TaskWorkflow, TransitionEvidence, WorkflowId,
 };
 use serde_json::{Value, json};
 use sqlx::postgres::PgPool;
@@ -154,6 +153,7 @@ impl TaskRepository for PostgresStore {
                  from tasks t \
                  where t.project_id = $1 \
                    and ($2::text is null or t.state = $2) \
+                   and (not $11::boolean or t.state in ('pending', 'in_progress')) \
                    and ($3::uuid is null or t.parent_id = $3) \
                    and ($4::text is null or strpos(lower(t.title), lower($4)) > 0) \
                    and ($5::text is null or t.stage = $5) \
@@ -186,6 +186,7 @@ impl TaskRepository for PostgresStore {
         .bind(dispatch_state)
         .bind(filter.workflow.as_ref().map(foundry_domain::WorkflowId::as_str))
         .bind(filter.limit.unwrap_or(100))
+        .bind(filter.unfinished)
         .fetch_all(&self.pool)
         .await
         .map_err(backend)?;
@@ -991,6 +992,30 @@ impl PostgresTaskDispatcher {
             },
         )
         .await?;
+        // The task's human_review approval and the MR approval are two
+        // records. Without this row the merger reaches `merge`, the MR still
+        // has no human approver, and merging is refused as "must be approved
+        // before merging" - while the agent cannot record that approval itself
+        // (`forbidden: human review must be approved by a human account`).
+        // `skip_human_review` means the human decision is already made, so
+        // record it on the open MR with the same human actor.
+        let decision = operation
+            .as_str()
+            .rsplit_once(':')
+            .map(|(_, name)| name)
+            .unwrap_or(operation.as_str());
+        if matches!(decision, "approve" | "approved") || decision.ends_with("approved") {
+            sqlx::query(
+                "update git_merge_requests \
+                    set approved_by = $1, approved_at = now() \
+                  where task_id = $2 and status = 'open' and approved_by is null",
+            )
+            .bind(actor_id)
+            .bind(aggregate.task.id)
+            .execute(&mut **tx)
+            .await
+            .map_err(db_error)?;
+        }
         tracing::info!(
             task_id = %aggregate.task.id,
             stage = %stage_name,
@@ -1338,9 +1363,6 @@ async fn persist_created_issues(
     for spec in issues {
         let kind = IssueKind::parse(&spec.kind)
             .ok_or_else(|| RepoError::Invalid(format!("unknown issue kind {:?}", spec.kind)))?;
-        let relation = TaskLinkRelation::parse(&spec.relation).ok_or_else(|| {
-            RepoError::Invalid(format!("unknown link relation {:?}", spec.relation))
-        })?;
         let mut issue = Issue::new(
             task.project_id,
             spec.title.clone(),
@@ -1369,20 +1391,13 @@ async fn persist_created_issues(
                 .map_err(|error| RepoError::Invalid(error.to_string()))?;
         }
         insert_issue_row(tx, &issue).await?;
-        let link = TaskLink {
-            id: Uuid::now_v7(),
-            task_id: spec.link_task_id.unwrap_or(task.id),
-            kind: TaskLinkKind::Issue,
-            target_id: Some(issue.id),
-            url: None,
-            title: issue.title.clone(),
-            relation,
-            active: true,
-            created_by: Actor::System,
-            created_at: OffsetDateTime::now_utc(),
-            metadata: json!({}),
-        };
-        insert_task_link_row(tx, &link).await?;
+        insert_issue_relation_row(
+            tx,
+            issue.id,
+            spec.link_task_id.unwrap_or(task.id),
+            OffsetDateTime::now_utc(),
+        )
+        .await?;
     }
     Ok(())
 }

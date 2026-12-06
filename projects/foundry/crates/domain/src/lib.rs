@@ -17,7 +17,7 @@ pub mod project;
 pub mod quality;
 pub mod state_machine;
 pub mod task;
-pub mod task_link;
+pub mod task_relation;
 pub mod trigger;
 pub mod workflow;
 
@@ -34,6 +34,6 @@ pub use project::*;
 pub use quality::*;
 pub use state_machine::*;
 pub use task::*;
-pub use task_link::*;
+pub use task_relation::*;
 pub use trigger::*;
 pub use workflow::*;

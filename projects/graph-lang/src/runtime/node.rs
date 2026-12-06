@@ -4,7 +4,10 @@ use crate::convert;
 use crate::def::{FnNodeDef, LlmNodeDef};
 use crate::llm::parse::{parse_json_content, tool_error_json};
 use crate::llm::tool::codes;
-use crate::llm::{DEFAULT_MAX_TOOL_ROUNDS, LlmImage, LlmMessage, LlmRequest};
+use crate::llm::{
+    DEFAULT_MAX_OUTPUT_RETRIES, DEFAULT_MAX_TOOL_ROUNDS, LlmImage, LlmMessage, LlmRequest,
+    ModelError,
+};
 use crate::schema::SchemaId;
 use async_trait::async_trait;
 use mlua::LuaSerdeExt;
@@ -128,9 +131,24 @@ impl Node for LlmNode {
         }
         messages.push(LlmMessage::user(user));
 
-        let mut output_retries = 0u8;
+        let mut output_retries = 0u32;
+        let max_output_retries = params
+            .max_output_retries
+            .unwrap_or(DEFAULT_MAX_OUTPUT_RETRIES);
         let max_tool_rounds = params.max_tool_rounds.unwrap_or(DEFAULT_MAX_TOOL_ROUNDS);
         let mut tool_rounds = 0usize;
+        // Compaction is driven by the provider's own prompt count, never by a
+        // local token estimate. The levels are structural: keep the newest N
+        // tool results, compact every older one away.
+        const COMPACT_KEEP_TOOL_RESULTS: [usize; 4] = [12, 6, 3, 1];
+        // A single tool answer can be larger than the remaining window on its
+        // own (a project-wide comment listing is several MB). Structural
+        // compaction cannot help when that answer is the newest one it keeps,
+        // so cap the retained tool outputs as well.
+        const MAX_TOOL_RESULT_CHARS: usize = 200_000;
+        let mut compact_level = 0usize;
+        let mut effective_window = model.context_window();
+        let mut context_retries = 0u32;
 
         loop {
             let complete = model.complete(LlmRequest {
@@ -140,24 +158,61 @@ impl Node for LlmNode {
                 tools: tools.clone(),
                 response_schema: schema_value.clone(),
             });
-            let response = match params.timeout {
+            let result = match params.timeout {
                 Some(limit) => tokio::time::timeout(limit, complete).await.map_err(|_| {
                     NodeError::Llm(format!("llm request timed out after {limit:?}"))
                 })?,
                 None => complete.await,
-            }
-            .map_err(|error| NodeError::Llm(error.to_string()))?;
-
-            ctx.add_usage(response.usage);
+            };
+            let response = match result {
+                Ok(response) => response,
+                Err(ModelError::ContextWindow(body)) if context_retries < 3 => {
+                    context_retries += 1;
+                    // The provider's error names the real maximum; use it
+                    // instead of trusting the configured window.
+                    if let Some(limit) = parse_context_limit(&body) {
+                        effective_window = Some(limit);
+                    }
+                    let keep = COMPACT_KEEP_TOOL_RESULTS
+                        .get(compact_level)
+                        .copied()
+                        .unwrap_or(1);
+                    compact_history(&mut messages, keep);
+                    truncate_tool_results(&mut messages, MAX_TOOL_RESULT_CHARS);
+                    compact_level += 1;
+                    tracing::warn!(
+                        attempt = context_retries,
+                        keep_recent_tool_results = keep,
+                        body = %body.chars().take(200).collect::<String>(),
+                        "LLM context window exceeded; compacting history and retrying"
+                    );
+                    continue;
+                }
+                Err(error) => return Err(NodeError::Llm(error.to_string())),
+            };
+            let usage = response.usage;
+            ctx.add_usage(usage);
 
             let message = response.message;
             messages.push(message.clone());
+
+            // The provider has counted this exact request and response. If
+            // prompt+completion crosses 80% of the window, compact now rather
+            // than waiting for the next request to discover it.
+            if let Some(window) = effective_window
+                && (usage.input_tokens + usage.output_tokens) as usize > window * 4 / 5
+                && compact_level < COMPACT_KEEP_TOOL_RESULTS.len()
+            {
+                compact_history(&mut messages, COMPACT_KEEP_TOOL_RESULTS[compact_level]);
+                truncate_tool_results(&mut messages, MAX_TOOL_RESULT_CHARS);
+                compact_level += 1;
+            }
 
             if message.tool_calls.is_empty() {
                 let raw = match parse_json_content(&message.content) {
                     Ok(raw) => match ctx.validate(raw_schema, &raw) {
                         Ok(()) => raw,
-                        Err(error) if output_retries == 0 => {
+                        Err(error) if output_retries < max_output_retries => {
                             output_retries += 1;
                             messages.push(LlmMessage::user(format!(
                                 "Your previous response was invalid: {error}\n\
@@ -167,7 +222,7 @@ impl Node for LlmNode {
                         }
                         Err(error) => return Err(error),
                     },
-                    Err(error) if output_retries == 0 => {
+                    Err(error) if output_retries < max_output_retries => {
                         output_retries += 1;
                         messages.push(LlmMessage::user(format!(
                             "Your previous response was invalid: {error}\n\
@@ -376,4 +431,166 @@ impl Node for FnNode {
 
 fn lua_error(error: mlua::Error) -> NodeError {
     NodeError::Lua(error.to_string())
+}
+
+/// Keep a tool loop inside the model's context window.
+///
+/// The loop accumulates every tool result and every reasoning trace; a full
+/// repository review reads enough files to exceed a 128k-token window. Older
+/// reasoning traces are dropped (the model does not need them), then the
+/// oldest tool outputs are replaced by a note, and only then are the largest
+/// remaining outputs truncated. Message/tool-call pairing is preserved.
+/// Drop older reasoning traces and keep only the newest `keep_recent` tool
+/// results. This is structural: no local token count is computed, the caller
+/// decides when to call it from the provider's own `input_tokens` report.
+fn compact_history(messages: &mut [LlmMessage], keep_recent: usize) {
+    let last = messages.len().saturating_sub(1);
+    for (index, message) in messages.iter_mut().enumerate() {
+        if index != last {
+            message.reasoning_content = None;
+        }
+    }
+
+    let tool_positions: Vec<usize> = messages
+        .iter()
+        .enumerate()
+        .filter(|(_, message)| message.tool_call_id.is_some())
+        .map(|(index, _)| index)
+        .collect();
+    let Some(first_kept) = tool_positions.len().checked_sub(keep_recent) else {
+        return;
+    };
+    let note = "[earlier tool output compacted to fit the context window]";
+    for index in tool_positions.iter().take(first_kept) {
+        if messages[*index].content != note {
+            messages[*index].content = note.to_string();
+        }
+    }
+}
+
+/// Bound every retained tool result by a character cap.
+///
+/// Compaction removes old results, but the newest one can itself be larger
+/// than the window. Truncating the content keeps the tool-call pairing intact
+/// and the model can ask for a narrower page if it needs the rest.
+fn truncate_tool_results(messages: &mut [LlmMessage], max_chars: usize) {
+    const NOTE: &str =
+        "\n[tool output truncated to fit the context window; request a narrower page]";
+    for message in messages.iter_mut() {
+        if message.tool_call_id.is_none() || message.content.len() <= max_chars {
+            continue;
+        }
+        let mut end = max_chars;
+        while end > 0 && !message.content.is_char_boundary(end) {
+            end -= 1;
+        }
+        message.content.truncate(end);
+        message.content.push_str(NOTE);
+    }
+}
+
+/// The real maximum context the provider named in a context-window error,
+/// e.g. "This model's maximum context length is 131072 tokens".
+fn parse_context_limit(body: &str) -> Option<usize> {
+    let text = body.to_ascii_lowercase();
+    for marker in [
+        "maximum context length is ",
+        "context length is ",
+        "context window is ",
+    ] {
+        let Some(index) = text.find(marker) else {
+            continue;
+        };
+        let digits: String = text[index + marker.len()..]
+            .chars()
+            .take_while(|ch| ch.is_ascii_digit() || *ch == ',' || *ch == '_')
+            .filter(|ch| ch.is_ascii_digit())
+            .collect();
+        if let Ok(limit) = digits.parse::<usize>() {
+            return Some(limit);
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::llm::LlmToolCall;
+
+    #[test]
+    fn history_is_compacted_to_the_context_window() {
+        let mut messages = vec![LlmMessage::system("system"), LlmMessage::user("task")];
+        for index in 0..20 {
+            messages.push(LlmMessage::assistant(
+                "",
+                vec![LlmToolCall {
+                    id: index.to_string(),
+                    name: "code".to_string(),
+                    arguments: json!({}),
+                    argument_error: None,
+                }],
+            ));
+            messages.push(LlmMessage::tool(index.to_string(), "x".repeat(50_000)));
+        }
+        compact_history(&mut messages, 3);
+        let note = "[earlier tool output compacted to fit the context window]";
+        let compacted = messages
+            .iter()
+            .filter(|message| message.tool_call_id.is_some() && message.content == note)
+            .count();
+        assert_eq!(compacted, 17, "only the newest three tool results survive");
+        assert_eq!(messages.len(), 42, "tool calls and results stay paired");
+        assert_eq!(messages[41].content, "x".repeat(50_000));
+    }
+
+    #[test]
+    fn oversized_tool_results_are_truncated() {
+        let mut messages = vec![
+            LlmMessage::assistant(
+                "",
+                vec![LlmToolCall {
+                    id: "call".to_string(),
+                    name: "code".to_string(),
+                    arguments: json!({}),
+                    argument_error: None,
+                }],
+            ),
+            LlmMessage::tool("call".to_string(), "界".repeat(300_000)),
+        ];
+        truncate_tool_results(&mut messages, 100_000);
+        let content = &messages[1].content;
+        assert!(content.starts_with('界'));
+        assert!(content.contains("truncated to fit the context window"));
+        assert!(
+            content.len() <= 100_000 + 80,
+            "truncated output stays near the cap: {} bytes",
+            content.len()
+        );
+    }
+
+    #[test]
+    fn older_reasoning_is_dropped() {
+        let mut messages = vec![LlmMessage::system("system")];
+        let mut first = LlmMessage::assistant("plan", Vec::new());
+        first.reasoning_content = Some("r".repeat(20_000));
+        let mut last = LlmMessage::assistant("answer", Vec::new());
+        last.reasoning_content = Some("current".to_string());
+        messages.push(first);
+        messages.push(last);
+        compact_history(&mut messages, 0);
+        assert!(messages[1].reasoning_content.is_none());
+        assert_eq!(messages[2].reasoning_content.as_deref(), Some("current"));
+    }
+
+    #[test]
+    fn a_context_error_names_the_real_window() {
+        assert_eq!(
+            parse_context_limit(
+                "This model's maximum context length is 131,072 tokens. However, you requested 140000."
+            ),
+            Some(131072)
+        );
+        assert_eq!(parse_context_limit("invalid api key"), None);
+    }
 }

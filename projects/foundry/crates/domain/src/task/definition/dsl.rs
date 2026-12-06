@@ -122,6 +122,8 @@ fn parse_stage(cursor: &mut Cursor<'_>) -> Result<WorkflowStage, DslError> {
         events: Vec::new(),
         created: Vec::new(),
         wait_for_children: None,
+        wait_for_children_max_active: None,
+        wait_for_children_setting: None,
         actions: Vec::new(),
         transitions: Vec::new(),
         reject_to: None,
@@ -188,10 +190,40 @@ fn parse_stage(cursor: &mut Cursor<'_>) -> Result<WorkflowStage, DslError> {
                 stage.actions.push(ActionSpec { when, run });
             }
             "wait_for_children" => {
+                // `wait_for_children(max_active: 4) { ... }` runs the body
+                // once at most four children are still active. Without the
+                // argument it waits for every child, the original behaviour.
+                let mut max_active = None;
+                let mut setting = None;
+                if cursor.consume_char('(') {
+                    let key = cursor.parse_ident()?;
+                    cursor.expect_char(':')?;
+                    match key.as_str() {
+                        "max_active" => {
+                            let limit = cursor.parse_integer()?;
+                            let Ok(limit) = u32::try_from(limit) else {
+                                return Err(
+                                    cursor.error("max_active must be a non-negative integer")
+                                );
+                            };
+                            max_active = Some(limit);
+                        }
+                        "setting" => {
+                            setting = Some(cursor.parse_ident()?);
+                        }
+                        other => {
+                            return Err(cursor
+                                .error(format!("unknown wait_for_children argument `{other}`")));
+                        }
+                    }
+                    cursor.expect_char(')')?;
+                }
                 let run = cursor.parse_lua_block()?;
                 if stage.wait_for_children.replace(run).is_some() {
                     return Err(cursor.error("duplicate wait_for_children declaration"));
                 }
+                stage.wait_for_children_max_active = max_active;
+                stage.wait_for_children_setting = setting;
             }
             "created" => {
                 cursor.expect_char('{')?;
@@ -761,6 +793,41 @@ mod tests {
             }
         "#;
 
+        assert!(parse_workflow(source).is_err());
+    }
+
+    #[test]
+    fn parses_wait_for_children_max_active() {
+        let source = r#"
+            workflow wait_flow {
+              title "Wait"
+              initial waiting
+              role coordinator agent custom
+
+              stage waiting {
+                wait_for_children(max_active: 4) {
+                  enter("waiting")
+                }
+              }
+            }
+        "#;
+        let parsed = parse_workflow(source).expect("parse wait workflow");
+        let stage = parsed.body.stage("waiting").expect("waiting stage");
+        assert_eq!(stage.wait_for_children_max_active, Some(4));
+        assert!(stage.wait_for_children.is_some());
+    }
+
+    #[test]
+    fn rejects_unknown_wait_for_children_argument() {
+        let source = r#"
+            workflow wait_flow {
+              stage waiting {
+                wait_for_children(limit: 4) {
+                  enter("waiting")
+                }
+              }
+            }
+        "#;
         assert!(parse_workflow(source).is_err());
     }
 }

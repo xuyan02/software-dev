@@ -373,6 +373,32 @@ fn validate_stage(
             );
         }
     }
+    if stage.wait_for_children.is_none()
+        && (stage.wait_for_children_max_active.is_some()
+            || stage.wait_for_children_setting.is_some())
+    {
+        validation.error(
+            format!("{path}.wait_for_children_max_active"),
+            "max_active_without_wait",
+            "wait_for_children_max_active/setting requires a wait_for_children script",
+        );
+    }
+    if stage.wait_for_children_max_active.is_some() && stage.wait_for_children_setting.is_some() {
+        validation.error(
+            format!("{path}.wait_for_children_setting"),
+            "wait_for_children_limit_twice",
+            "wait_for_children accepts either max_active or setting, not both",
+        );
+    }
+    if let Some(setting) = &stage.wait_for_children_setting
+        && setting != "development_concurrency"
+    {
+        validation.error(
+            format!("{path}.wait_for_children_setting"),
+            "unknown_wait_for_children_setting",
+            format!("unknown project setting {setting:?} for wait_for_children"),
+        );
+    }
     if stage.wait_for_children.is_some() {
         if !lua {
             validation.error(

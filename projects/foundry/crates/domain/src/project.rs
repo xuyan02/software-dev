@@ -128,6 +128,11 @@ pub struct Project {
     /// project's tasks. Normal workflow transitions still run.
     #[serde(default)]
     pub skip_human_review: bool,
+    /// How many `code_develop` children the development iteration may have
+    /// active at once. The planner creates up to this many and the waiting
+    /// stage resumes planning as soon as a slot is free.
+    #[serde(default = "default_development_concurrency")]
+    pub development_concurrency: u32,
     /// Capsule used by the final-artifact test executor.
     #[serde(default)]
     pub test_capsule: CapsuleProfile,
@@ -151,6 +156,12 @@ pub const ARCHE_BRANCH: &str = "main";
 
 fn default_branch() -> String {
     DEFAULT_BRANCH.to_owned()
+}
+
+pub const DEFAULT_DEVELOPMENT_CONCURRENCY: u32 = 1;
+
+fn default_development_concurrency() -> u32 {
+    DEFAULT_DEVELOPMENT_CONCURRENCY
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -239,6 +250,7 @@ impl Project {
             arche_url: String::new(),
             arche_branch: ARCHE_BRANCH.to_owned(),
             skip_human_review: false,
+            development_concurrency: DEFAULT_DEVELOPMENT_CONCURRENCY,
             test_capsule: CapsuleProfile::default(),
             status: ProjectStatus::Active,
             root_task_id: None,
@@ -365,6 +377,25 @@ impl Project {
             ]));
         }
         self.skip_human_review = skip_human_review;
+        self.touch();
+        Ok(())
+    }
+
+    pub fn set_development_concurrency(
+        &mut self,
+        development_concurrency: u32,
+    ) -> Result<(), ProjectValidationError> {
+        if self.is_archived() {
+            return Err(ProjectValidationError(vec![
+                "archived projects cannot be edited".to_string(),
+            ]));
+        }
+        if !(1..=20).contains(&development_concurrency) {
+            return Err(ProjectValidationError(vec![
+                "development_concurrency must be between 1 and 20".to_string(),
+            ]));
+        }
+        self.development_concurrency = development_concurrency;
         self.touch();
         Ok(())
     }

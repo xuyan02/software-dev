@@ -41,7 +41,11 @@ impl TaskListQuery {
         let parse = |value: Option<&str>| -> Result<Option<TaskState>, String> {
             value.map(str::parse).transpose()
         };
-        let state = parse(self.state.as_deref())?;
+        let (state, unfinished) = match self.state.as_deref() {
+            Some("unfinished") => (None, true),
+            None | Some("") | Some("all") => (None, false),
+            value => (parse(value)?, false),
+        };
         let dispatch_state = self
             .dispatch_state
             .as_deref()
@@ -49,6 +53,7 @@ impl TaskListQuery {
             .transpose()?;
         Ok(TaskFilter {
             state,
+            unfinished,
             dispatch_state,
             stage: self.stage.map(StageKey::new),
             role: self.role.map(RoleKey::new),

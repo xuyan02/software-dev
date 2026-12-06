@@ -73,17 +73,15 @@ impl CodeCommentScope {
 pub struct CodeCommentDAO {
     pub id: Uuid,
     pub project_id: Uuid,
-    pub task_id: Uuid,
-    /// Branch the comment was written against.
+    /// Branch the comment was written against. A comment is scoped by branch
+    /// alone: it does not belong to a task.
     pub branch: String,
     pub path: String,
     pub line: u32,
-    pub commit: String,
     pub body: String,
     pub author_id: Uuid,
     pub author_kind: String,
     pub state: CodeCommentState,
-    pub outdated: bool,
     pub created_at: OffsetDateTime,
     pub updated_at: OffsetDateTime,
     pub resolved_by: Option<Uuid>,
@@ -126,21 +124,15 @@ pub struct CodeCommentReply {
 pub struct CodeComment {
     pub id: Uuid,
     pub project_id: Uuid,
-    pub task_id: Uuid,
     /// Branch the comment was written against.
     pub branch: String,
     /// Repository-relative path the comment is attached to.
     pub path: String,
     /// 1-based line number.
     pub line: u32,
-    /// Commit the comment was written against.
-    pub commit: String,
     pub body: String,
     pub author: CodeCommentAuthor,
     pub state: CodeCommentState,
-    /// The anchored line no longer exists in the current head.
-    #[serde(default)]
-    pub outdated: bool,
     #[serde(with = "time::serde::rfc3339")]
     pub created_at: OffsetDateTime,
     #[serde(with = "time::serde::rfc3339")]
