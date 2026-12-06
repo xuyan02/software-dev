@@ -35,14 +35,20 @@ design-consistency/<根任务 id>
    - 本地已有它（`arche branch list` 把它列成 `* <分支>` 或 `  <分支>`）：`arche checkout
      design-consistency/<根任务 id>`（已经在这个分支上时跳过）复用它，绝不再 `arche branch create`
      ——`refs/heads/<分支>` 已存在时 `branch create` 只报 `branch <分支> already exists`，第 8 步就把重试
-     送去 `dispatch_failed`，下一次重试再按同样顺序失败。随后在 `arche pull` 之前先看 `arche status
-     --porcelain`：非空说明上一次尝试在 `arche commit` 之前失败，index/工作区里留着未提交的基础同步——
-     `arche pull` 要求 index 与工作区都等于 `HEAD`，否则直接报 `index or worktree has local changes;
-     commit or reset first`，所以这时先用第 5 步的同一条消息 `arche add -A` + `arche commit -m
-     "Design consistency base sync <根任务 id>" --author design-consistency` 把它收口，再 `arche pull`；
-     为空才直接 `arche pull`。`pull` 在远端有它就是快进到远端最新（这个分支只由本流程推送，远端即使有也
-     只会是本地历史的祖先），远端还没有它是空操作（读不到 `refs/remotes/origin/<分支>` 时直接返回
-     正常），上传留给第 5 步的 `arche push`。
+     送去 `dispatch_failed`，下一次重试再按同样顺序失败。重入时 index 或工作区里可能还留着上一次尝试
+     没有提交的基础同步，而 `arche pull` 在做任何远端判断之前要求 index 与工作区都等于 `HEAD`，否则直接报
+     `index or worktree has local changes; commit or reset first`（`crates/arche-client/src/pull.rs:51-54`），
+     所以 pull 之前先按下面的判据把残留收口。残留有两个方向，两个都要看：`arche status --porcelain` 非空，
+     是 index↔worktree 有变化（上一次在 `arche add -A` 之前失败）；它为空、但 `arche diff --staged` 除固定的
+     两行表头（`--- HEAD` / `+++ index`）之外还有对象行，是 HEAD↔index 有变化（上一次在 `arche add -A`
+     之后、`arche commit` 之前失败——`status --porcelain` 只打 index↔worktree，看不到已经暂存的这一种）。
+     执行时先 `arche add -A`（第二种状态下是空操作），再据 `arche diff --staged` 除表头外是否还有对象行决定
+     要不要 `arche commit -m "Design consistency base sync <根任务 id>" --author design-consistency`
+     （第 5 步的同一条消息）；两边都干净时 `add -A` 与 `diff` 都是空操作，直接 `arche pull`。不无条件
+     `commit`：`arche commit` 只有 `--allow-empty` 才能在 index 无变化时成功，而空提交正是第 5 步要避免的。
+     `pull` 在远端有它就是快进到远端最新（这个分支只由本流程推送，远端即使有也只会是本地历史的祖先），
+     远端还没有它是空操作（读不到 `refs/remotes/origin/<分支>` 时直接返回正常），上传留给第 5 步的
+     `arche push`。
    - 本地没有它时，先用 `arche fetch` 把远端分支清单（`refs/remotes/origin/*`）读新，再用
      `arche branch list --remote` 查它是否存在（每行 `<分支><TAB><提交>`）：远端有就
      `arche checkout design-consistency/<根任务 id>`（本地没有这个分支时按远端 ref 重建它）+ `arche pull`
@@ -54,8 +60,9 @@ design-consistency/<根任务 id>
    本地分支，把上传交给第 5 步。复用后在第 6 步按它的历史区分两种空扫描。
 4. 在基础同步**之前**使用 `arche source changes` 找出变化文件。
 5. 在集成分支上执行基础同步：更新 File/Directory 和 `source_commit`，提交并推送集成分支，不写设计文字。
-   第 4 步扫描为空、且第 3 步复用的是既有分支时没有可同步的内容（`arche status --porcelain` 为空），
-   不要制造空提交；第 3 步已把上一次尝试遗留的基础同步提交收口时，这里同样没有可加的内容。两种情况仍要
+   第 4 步扫描为空、且第 3 步复用的是既有分支时没有可同步的内容（`arche status --porcelain` 为空、
+   `arche diff --staged` 除表头外没有对象行），不要制造空提交；第 3 步已把上一次尝试遗留的基础同步收口时，
+   这里同样没有可加的内容。两种情况仍要
    执行 `arche push`：上一次尝试在 push 之前失败时，本地已有的基础同步提交正是在这一次上传，远端才会
    出现这个集成分支。
 6. 没有变化：发送 `dispatch:no_changes`。重试重入 `dispatch` 是例外：第 3 步复用了本地已有的集成分支
@@ -104,19 +111,22 @@ CHANGED=$(arche source changes)
 arche branch list                                  # 本地分支，当前分支以 * 标记
 arche branch create design-consistency/<task-id>   # 只有本地和远端都没有时才执行这一行
 arche checkout design-consistency/<task-id>
-# 上一次尝试可能在 arche commit 之前失败，工作区里留着未提交的基础同步；
-# pull 要求 index/worktree 与 HEAD 一致，先按第 5 步的消息把它收口，避免重试原地循环
-if [ -n "$(arche status --porcelain)" ]; then
-  arche add -A
+# 上一次尝试可能在 add/commit 之间失败，index 或工作区里留着未提交的基础同步。
+# status --porcelain 只看 index↔worktree；diff --staged 的表头（--- HEAD / +++ index）之后才是 HEAD↔index。
+# pull 要求 index/worktree 与 HEAD 一致，先按第 5 步的消息把它收口，避免重试原地循环。
+arche add -A                                       # 已经暂存时是空操作
+if [ -n "$(arche diff --staged | tail -n +3)" ]; then   # 表头两行之外还有对象行才提交
   arche commit -m "Design consistency base sync <task-id>" --author design-consistency
 fi
 arche pull                                         # 远端还没有这个分支时是空操作
 arche source sync
 arche add -A
-# 第 4 步扫描为空且复用分支时没有可同步的内容，跳过 add/commit；
-# 第 3 步已收口上一次尝试遗留的提交时，这里同样没有可加的内容
-# 消息带根任务 id：第 6 步靠它在集成分支的历史里认出本任务上一次尝试的基础同步
-arche commit -m "Design consistency base sync <task-id>" --author design-consistency
+# 第 4 步扫描为空且复用分支时没有可同步的内容；第 3 步已收口上一次尝试遗留的提交时同样没有可加的内容。
+# 沿用第 3 步的判据：diff --staged 表头两行之外还有对象行才提交，避免空提交（空提交需要 --allow-empty）。
+if [ -n "$(arche diff --staged | tail -n +3)" ]; then
+  # 消息带根任务 id：第 6 步靠它在集成分支的历史里认出本任务上一次尝试的基础同步
+  arche commit -m "Design consistency base sync <task-id>" --author design-consistency
+fi
 arche push                                         # 远端还没有这个分支时在这里创建它
 arche source changes   # 此时应为空
 ```
