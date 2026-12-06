@@ -10,8 +10,8 @@ use crate::{PostgresStore, backend};
 impl PostgresStore {
     pub async fn project_quality(&self, project_id: Uuid) -> Result<ProjectQuality, RepoError> {
         // A read is a read: it must not create the row it is reading (that turned a deleted
-        // project into a foreign-key violation answered as `500`), and a project that is not
-        // there is `NotFound` (404) - the answer `QualityService::get` documents.
+        // project into a foreign-key violation), and a project that is not there is `NotFound`
+        // (404) - the answer `QualityService::get` documents.
         //
         // Both statements share one transaction and the project row is held `for share`
         // while it is open. Checking on one connection and reading on another let a
@@ -98,8 +98,8 @@ impl PostgresStore {
         // The existence check has to hold the project row for as long as the write does.
         // `ProjectRepository::delete` locks the project `for update`, so a check made on
         // another connection could pass and the delete commit before `ensure_row` ran -
-        // which is exactly the foreign-key violation answered as `500` the check is here
-        // to prevent. Same transaction, same connection, `for share`.
+        // which is exactly the foreign-key violation the check is here to prevent. Same
+        // transaction, same connection, `for share`.
         require_project(&mut tx, project_id).await?;
         ensure_row(&mut tx, project_id).await?;
         let column = stage.column();
@@ -252,10 +252,11 @@ async fn ensure_row(tx: &mut Transaction<'_, Postgres>, project_id: Uuid) -> Res
 /// the transaction.
 ///
 /// `project_quality.project_id` references `projects (id)`, so writing the row of a project
-/// that does not exist is a foreign key violation - a backend error answered `500`, while the
-/// caller asked about a project that is not there. `for share` conflicts with the `for update`
-/// that `ProjectRepository::delete` takes, so the check cannot pass and the delete commit
-/// underneath it.
+/// that does not exist is a foreign key violation. `map_write_error` answers that 23503 as
+/// `NotFound` like the caller expects, but only once the write has already failed; checking
+/// first answers the same class without relying on a failed statement. `for share` conflicts
+/// with the `for update` that `ProjectRepository::delete` takes, so the check cannot pass and
+/// the delete commit underneath it.
 async fn require_project(
     tx: &mut Transaction<'_, Postgres>,
     project_id: Uuid,

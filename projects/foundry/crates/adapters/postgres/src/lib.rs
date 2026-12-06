@@ -210,6 +210,14 @@ impl PostgresStore {
         Ok(())
     }
 
+    /// Stores the members the aggregate carries.
+    ///
+    /// `project_members.account_id` references `accounts (id)`, but the memory adapter keeps a
+    /// project's members inside the project row and refuses nothing when one of them names a
+    /// missing account, so this write is outside the cross-adapter error contract: it keeps
+    /// `backend()` rather than answering `NotFound` for a class the other adapter never
+    /// produces. The service layer resolves the members it writes, so the violation only
+    /// happens when an account is deleted between that read and this insert.
     async fn insert_members(
         tx: &mut Transaction<'_, Postgres>,
         project: &Project,
@@ -284,29 +292,42 @@ fn backend(error: sqlx::Error) -> RepoError {
 
 /// Turns a failed write into the error class the callers above the ports reason with.
 ///
-/// A write that names an id that is already stored is one answer on both adapters: the database
-/// refuses it as SQLSTATE 23505, and `DatabaseError::is_unique_violation` is the same test
-/// `insert_task_link_row` already uses. Every write path that maps its errors through this
-/// function - accounts, agents, issues, tasks, projects, code comments, review rows and file
-/// quality scores - therefore classifies a repeated key the same way, instead of each one
-/// reading the code itself. The memory adapter answers the same write `Duplicate`, so the two
-/// backends agree; a `Backend` here would have been a 500 for a request the other adapter
-/// rejects as a conflict.
+/// Every write path that maps its errors through this function - accounts, agents, issues,
+/// tasks, projects, code comments, review rows, task links and file quality scores - classifies
+/// the three SQLSTATEs the schema uses to refuse a write, instead of each one reading the code
+/// itself. The memory adapter answers the same writes the same way, so the two backends agree
+/// where the crate's contract says they do:
 ///
-/// A foreign-key violation (23503) is deliberately *not* mapped here yet: the memory adapter
-/// answers a write that names a row that is not there `NotFound` (or `Invalid`, for a parent or
-/// dependency of another project), while this adapter still answers `Backend`. Issue
-/// 01a247c8-589d-75f5-aa88-10d6c829d5b4 tracks the mapping that aligns them, and
-/// `memory/src/lib.rs`'s contract states the gap for the same reason.
+/// - 23505 (unique violation) -> `RepoError::Duplicate`, the memory adapter's answer for a
+///   repeated key; the service layer answers 409.
+/// - 23503 (foreign key violation) -> `RepoError::NotFound`, the memory adapter's answer for a
+///   write that names a row that is not there (a project, task, comment or author). A `Backend`
+///   here would have been a 500 for a request the other adapter rejects as a 404.
+/// - 23514 (check violation) -> `RepoError::Invalid`, the memory adapter's answer for a value the
+///   schema refuses (`file_quality_scores.level` outside 1..=4). The constraint name travels in
+///   the message when Postgres reports one, the way `Duplicate` already carries it.
+///
+/// Anything else stays a `Backend` error: a lost connection or a malformed statement is not a
+/// request the memory adapter could answer, and must keep reaching the caller as a 500.
 fn map_write_error(error: sqlx::Error) -> RepoError {
-    if let sqlx::Error::Database(database) = &error
-        && database.is_unique_violation()
-    {
-        let detail = database
-            .constraint()
-            .map(str::to_string)
-            .unwrap_or_else(|| "unique value".to_string());
-        return RepoError::Duplicate(detail);
+    if let sqlx::Error::Database(database) = &error {
+        if database.is_unique_violation() {
+            let detail = database
+                .constraint()
+                .map(str::to_string)
+                .unwrap_or_else(|| "unique value".to_string());
+            return RepoError::Duplicate(detail);
+        }
+        if database.is_foreign_key_violation() {
+            return RepoError::NotFound;
+        }
+        if database.is_check_violation() {
+            let detail = database
+                .constraint()
+                .map(str::to_string)
+                .unwrap_or_else(|| "check constraint".to_string());
+            return RepoError::Invalid(detail);
+        }
     }
     backend(error)
 }

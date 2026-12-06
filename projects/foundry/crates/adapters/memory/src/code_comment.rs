@@ -50,11 +50,9 @@ impl CodeCommentRepository for InMemoryStore {
         // of the first one, so it is refused as `Duplicate`, the same error the Postgres
         // adapter maps SQLSTATE 23505 to.
         //
-        // A missing row is refused as `RepoError::NotFound` (404) here, while Postgres answers
-        // the same write with `Backend` (500) for the moment: `map_write_error` maps SQLSTATE
-        // 23505 only, so 23503 falls through to `backend()`. Issue
-        // 01a247c8-589d-75f5-aa88-10d6c829d5b4 tracks the 23503 -> `NotFound` mapping that
-        // makes both adapters answer 404; until it lands, this note is the honest contract.
+        // A missing row is refused as `RepoError::NotFound` (404) here, and Postgres answers
+        // the same write the same way: `map_write_error` maps the 23503 foreign-key violation
+        // to `NotFound`, so both adapters answer 404.
         let projects = self.projects.read().expect("lock poisoned");
         let tasks = self.tasks.read().expect("lock poisoned");
         let mut comments = self.code_comments.write().expect("lock poisoned");
@@ -80,8 +78,8 @@ impl CodeCommentRepository for InMemoryStore {
         // not there is a row no read path can reach (`thread_view` collects replies by their
         // comment), so it is refused instead of stored. The id is a primary key as well; a
         // second reply with the same id is `Duplicate`, not an overwrite. A missing comment or
-        // author is `NotFound` here and `Backend` (500) in Postgres for the moment - see the
-        // 23503 note in `insert_comment` above.
+        // author is `NotFound` here, and Postgres' 23503 mapping answers it the same way - see
+        // the note in `insert_comment` above.
         let comments = self.code_comments.read().expect("lock poisoned");
         let mut replies = self.code_comment_replies.write().expect("lock poisoned");
         if !comments.contains_key(&reply.comment_id) {

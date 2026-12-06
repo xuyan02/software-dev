@@ -393,7 +393,7 @@ impl GitMergeRequestRepository for PostgresStore {
         thread: &GitReviewThreadDAO,
         comment: &GitReviewCommentDAO,
     ) -> Result<(), RepoError> {
-        let mut tx = self.pool().begin().await.map_err(backend)?;
+        let mut tx = self.pool().begin().await.map_err(map_write_error)?;
         sqlx::query(
             "insert into git_review_threads \
              (id, project_id, merge_request_id, anchor_commit, anchor, status, author_kind, \
@@ -429,7 +429,7 @@ impl GitMergeRequestRepository for PostgresStore {
         .execute(&mut *tx)
         .await
         .map_err(map_write_error)?;
-        tx.commit().await.map_err(backend)?;
+        tx.commit().await.map_err(map_write_error)?;
         Ok(())
     }
 

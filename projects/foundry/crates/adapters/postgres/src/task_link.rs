@@ -8,7 +8,7 @@ use sqlx::{Postgres, Transaction};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-use crate::PostgresStore;
+use crate::{PostgresStore, map_write_error};
 
 pub(crate) async fn insert_task_link_row(
     tx: &mut Transaction<'_, Postgres>,
@@ -33,10 +33,13 @@ pub(crate) async fn insert_task_link_row(
     .execute(&mut **tx)
     .await
     .map_err(|error| match error {
+        // Keep the message the memory adapter gives the same write; every other SQLSTATE goes
+        // through the shared mapping, so the foreign keys this row carries (`task_id` and, when
+        // it names one, `target_id`) answer `NotFound` instead of `Backend`.
         sqlx::Error::Database(database) if database.is_unique_violation() => {
             RepoError::Duplicate(format!("task link on {}", link.task_id))
         }
-        other => backend(other),
+        other => map_write_error(other),
     })?;
     Ok(())
 }

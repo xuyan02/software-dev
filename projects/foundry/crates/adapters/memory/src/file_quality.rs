@@ -58,11 +58,9 @@ impl FileQualityScoreRepository for InMemoryStore {
         }
         // `file_quality_scores.level` has `check (level between 1 and 4)` in Postgres
         // (`migrations/0089_file_quality_scores.sql`): a write outside the four levels is
-        // refused by both adapters, but not with the same error class. The check violation is
-        // SQLSTATE 23514 there, which `map_write_error` does not map, so Postgres answers
-        // `Backend` (500) while this adapter answers `Invalid` (409). Issue
-        // 01a247c8-589d-75f5-aa88-10d6c829d5b4 tracks the 23503/23514 mapping that would make
-        // the two agree; until it lands, this note is the honest contract.
+        // refused by both adapters with the same error class. The check violation is SQLSTATE
+        // 23514 there, which `map_write_error` answers with `RepoError::Invalid` (409) - the
+        // class this adapter answers.
         if !FILE_QUALITY_LEVELS.contains(&level) {
             return Err(RepoError::Invalid(format!(
                 "file quality level {level} is not one of 1..=4"
@@ -76,8 +74,8 @@ impl FileQualityScoreRepository for InMemoryStore {
         // reaches it again: `file_quality_scores` and `retain_file_quality_scores` are both
         // called with the project id, and the delete does not run a second time for an id that
         // is gone. Postgres does not pre-check the project either: its `insert ... on conflict`
-        // fails with 23503, which `map_write_error` answers with `Backend` (500) today, while
-        // this adapter answers `NotFound` (404); the same Issue tracks that difference. The
+        // fails with 23503, which `map_write_error` answers with `NotFound` (404) - the class
+        // this adapter answers. The
         // project row is read under the same critical section that stores the scores, in the
         // `projects` -> `file_quality_scores` order `ProjectRepository::delete` takes its locks
         // in.
