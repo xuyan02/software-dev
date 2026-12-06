@@ -305,19 +305,28 @@ pub(crate) fn run_stdio(
                 }
             }
             output.flush()?;
-        } else if line.starts_with("PUSH ") {
-            // The name the client gives its session is not a path: the area is
-            // named here, so a second client cannot stage into it. A session that
-            // is still open is given up, records and all - whether or not the new one
-            // can be made, because this command asked for a new one.
+        } else if line == "PUSH" || line.starts_with("PUSH ") {
+            // The command is the one the server tells clients to send ([`SESSION_HINT`]),
+            // with or without the name a client may still carry after it. That name is not
+            // a path and this transport does not use it: the area is named here, so a
+            // second client cannot stage into it. A session that is still open is given up,
+            // records and all - whether or not the new one can be made, because this
+            // command asked for a new one.
             session = None;
             // The area or its lease may not be writable (this server's failure), and the
             // command line was read in full, so what this command gets is an `ERR` line and
             // the session goes on: a client can retry `PUSH` or read what it already has.
+            // A command is one answer, so the session it opens is answered with its own
+            // `OK` line as well - otherwise the `ERR` of a failed `PUSH` would be read as
+            // the answer to the command after it.
             match PushSession::open(&repo) {
-                Ok(open) => session = Some(open),
+                Ok(open) => {
+                    session = Some(open);
+                    output.write_all(b"OK\n")?;
+                }
                 Err(error) => write_error(output, &error)?,
             }
+            output.flush()?;
         } else if line == "COMMENTS" {
             // A comment store travels whole, so how large the answer is belongs to the store:
             // it is answered under the same rule HTTP's `GET comments` is
@@ -742,6 +751,97 @@ mod tests {
             repo.ref_hash("refs/heads/main").unwrap(),
             Some(tip),
             "the admin's push did not move the branch"
+        );
+    }
+
+    /// A command is one answer, and `PUSH` is a command: what the server tells a client to
+    /// send ([`SESSION_HINT`], the tail of the refusal a record write gets outside a session)
+    /// opens a session, and the line `PUSH` answers is its own - so the answers of the
+    /// commands after it are not read as if one of them belonged to the command before.
+    #[test]
+    fn a_stdio_session_opens_a_push_with_the_command_it_tells_clients_to_send() {
+        let temp = TempDir::new().unwrap();
+        let repo = Repository::init(temp.path()).unwrap();
+        repo.create_technical_system("app").unwrap();
+        // A record of this repository, sent back to it: a name and content the push may
+        // publish, so what the session staged is readable after the refs command.
+        let relative = arche_core::protocol::record_files(repo.dir())
+            .unwrap()
+            .into_iter()
+            .next()
+            .expect("the repository wrote no record to send");
+        let payload = repo.record_bytes(&relative).unwrap().unwrap();
+
+        // `PUSH`, then a record, its refs and the record read back: the bare command the
+        // server names opens the session, and every command gets exactly one answer line -
+        // none of them is the answer to a command read one line late.
+        let mut script = format!("PUSH\nPUT {relative} {}\n", payload.len()).into_bytes();
+        script.extend_from_slice(&payload);
+        script.extend_from_slice(b"REFSET\nEND\n");
+        script.extend_from_slice(format!("GET {relative}\n").as_bytes());
+        let answered = stdio_session_bytes(temp.path(), StdioIdentity::Client, &script);
+        let head = format!("OK\nOK\nOK\nOK {}\n", payload.len());
+        let seen = String::from_utf8_lossy(&answered[..answered.len().min(80)]).into_owned();
+        assert!(
+            answered.starts_with(head.as_bytes()),
+            "a session opened with the command the server names did not answer it: {seen:?}"
+        );
+        assert_eq!(
+            &answered[head.len()..],
+            payload.as_slice(),
+            "the record the session staged and read back is not the one it sent"
+        );
+
+        // The same command with the name a client may still send: the name is not the
+        // session - the server names the area - so the command is accepted the same way.
+        let answered = stdio_session(
+            temp.path(),
+            StdioIdentity::Client,
+            "PUSH session-1\nSOURCE\n",
+        );
+        let lines: Vec<&str> = answered.lines().collect();
+        assert_eq!(
+            lines.len(),
+            2,
+            "a `PUSH <name>` session did not answer its two commands: {answered:?}"
+        );
+        assert_eq!(
+            lines[0], "OK",
+            "`PUSH <name>` was not answered: {answered:?}"
+        );
+        assert!(
+            lines[1].starts_with("OK "),
+            "the command after `PUSH <name>` did not get its own answer: {answered:?}"
+        );
+    }
+
+    /// A session this server cannot open is still one command with one answer: the `ERR`
+    /// line belongs to `PUSH`, and the command after it gets the answer of its own command
+    /// instead of the one `PUSH` left behind.
+    #[test]
+    fn a_push_the_server_cannot_open_answers_one_line() {
+        let temp = TempDir::new().unwrap();
+        let repo = Repository::init(temp.path()).unwrap();
+        // A file where the staging areas belong, so opening a session fails the way an
+        // unwritable disk would (the same failure `tests/errors.rs` pins for HTTP).
+        let incoming = repo.dir().join("incoming");
+        let _ = fs::remove_dir_all(&incoming);
+        fs::write(&incoming, b"not a directory").unwrap();
+
+        let answered = stdio_session(temp.path(), StdioIdentity::Client, "PUSH\nSOURCE\n");
+        let lines: Vec<&str> = answered.lines().collect();
+        assert_eq!(
+            lines.len(),
+            2,
+            "a failed `PUSH` did not answer one line of its own: {answered:?}"
+        );
+        assert!(
+            lines[0].starts_with("ERR "),
+            "a session this server could not open was not answered as its own failure: {answered:?}"
+        );
+        assert_eq!(
+            lines[1], "OK 0",
+            "the command after a failed `PUSH` was answered as the `PUSH`'s own: {answered:?}"
         );
     }
 }

@@ -530,7 +530,7 @@ fn write_record(
         )));
     };
     if !valid_record_path(relative) {
-        return Ok(Answer::Refused("invalid record path".to_owned()));
+        return Ok(Answer::Refused(INVALID_RECORD_NAME.to_owned()));
     }
     // The area is the session's, not the client's: the request names a session the server
     // opened (`POST /<repo>/push-session`) and answers no other, so two uploads cannot be put

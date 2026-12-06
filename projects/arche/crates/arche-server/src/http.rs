@@ -214,19 +214,24 @@ impl ServeContext {
     /// Whether `presented` is `token`'s bearer credential.
     ///
     /// The comparison runs over every byte of the expected answer whatever the presented
-    /// value is, and over a value whose length differs too: `==` on strings returns at the
-    /// first byte that differs, so the time a refused request takes says how much of the
-    /// token the peer has guessed. This is the one place a token is compared - `admin` and
+    /// value is, and the value's length is judged as part of it: a value of another length is
+    /// refused, and the bytes past the expected ones are not walked (there is nothing of the
+    /// expected answer there to compare). `==` on strings returns at the first byte that
+    /// differs, so the time a refused request takes says how much of the token the peer has
+    /// guessed. This is the one place a token is compared - `admin` and
     /// `permitted` both ask it - so the property holds for both credentials.
     fn bears(presented: Option<&str>, token: &str) -> bool {
         let Some(presented) = presented else {
             return false;
         };
         let expected = b"Bearer ".len() + token.len();
-        let mut difference = (presented.len() ^ expected) as u8;
+        // The length difference is part of the answer and is not narrowed to a byte: a
+        // value 256 bytes too long differs by 0x100, which `as u8` would keep as no
+        // difference at all and let the wrong credential in.
+        let mut difference = usize::from(presented.len() != expected);
         let mut presented = presented.bytes();
         for expected_byte in b"Bearer ".iter().copied().chain(token.bytes()) {
-            difference |= expected_byte ^ presented.next().unwrap_or(0);
+            difference |= usize::from(expected_byte ^ presented.next().unwrap_or(0));
         }
         difference == 0
     }
@@ -730,7 +735,7 @@ fn write_under(stream: &mut TcpStream, deadline: &Deadline, bytes: &[u8]) -> Res
 /// entry points its callers use, so a change to this rule fails here and nowhere else.
 #[cfg(test)]
 mod tests {
-    use crate::http::{Deadline, write_response};
+    use crate::http::{Deadline, ServeContext, write_response};
     use std::net::{TcpListener, TcpStream};
     use std::thread;
     use std::time::{Duration, Instant};
@@ -773,5 +778,50 @@ mod tests {
             "the answer waited {waited:?} on a peer that read none of it"
         );
         drop(peer);
+    }
+
+    /// A bearer credential is the expected value and nothing else: `bears` compares every
+    /// byte of what it expects, so a value that carries those bytes *and more* is not the
+    /// credential. The length is part of that judgement, and it is not narrowed to a byte:
+    /// a value 256 bytes too long is 0x100 bytes off, which a `u8` would read as no
+    /// difference at all - the extra bytes would never be looked at, and the wrong
+    /// credential would be let in.
+    #[test]
+    fn a_bearer_credential_is_the_expected_value_and_nothing_else() {
+        const TOKEN: &str = "secret";
+        const CREDENTIAL: &str = "Bearer secret";
+
+        assert!(
+            ServeContext::bears(Some(CREDENTIAL), TOKEN),
+            "the credential the server has was refused"
+        );
+
+        // The same bytes, plus a whole number of 256-byte runs: the length difference is
+        // what a real difference is, so none of these is the credential.
+        for extra in [1, 255, 256, 512] {
+            let overlong = format!("{CREDENTIAL}{}", "a".repeat(extra));
+            assert!(
+                !ServeContext::bears(Some(&overlong), TOKEN),
+                "a value {extra} bytes longer than the credential was accepted: {overlong:?}"
+            );
+        }
+
+        // A prefix of the credential, the credential with one byte more, and a value that
+        // differs inside it are all refused as well.
+        for presented in [
+            "Bearer secre",
+            "Bearer secrets",
+            "Bearer other",
+            "bearer secret",
+        ] {
+            assert!(
+                !ServeContext::bears(Some(presented), TOKEN),
+                "a value that is not the credential was accepted: {presented:?}"
+            );
+        }
+        assert!(
+            !ServeContext::bears(None, TOKEN),
+            "a request with no credential was accepted"
+        );
     }
 }
