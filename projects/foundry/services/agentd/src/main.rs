@@ -1250,10 +1250,11 @@ fn remember_secret(value: &str) {
     }
 }
 
-/// The single place a log line about the shell is produced: every secret this process knows
+/// The single place a log line about a command is produced: every secret this process knows
 /// about is removed, URL credentials are removed, and the line is truncated. Command and
-/// output both go through it.
-fn redact_log_line(text: &str) -> String {
+/// output of the shell go through it, and so does the model-supplied command `service_start`
+/// logs - one rule for every log line that carries a command.
+pub(crate) fn redact_log_line(text: &str) -> String {
     let mut text = text.to_owned();
     {
         let secrets = known_secrets().lock().expect("lock poisoned");
@@ -1297,7 +1298,7 @@ pub(crate) fn redact_credentials(command: &str) -> String {
     out
 }
 
-fn truncate_log_line(line: &str) -> String {
+pub(crate) fn truncate_log_line(line: &str) -> String {
     const MAX_CHARS: usize = 4096;
     if line.chars().count() <= MAX_CHARS {
         return line.to_owned();
@@ -2522,5 +2523,24 @@ mod tests {
             "git clone https://github.com/o/r /home/project"
         );
         assert_eq!(redact_credentials("no url here"), "no url here");
+    }
+
+    /// Every log line that carries a command uses `redact_log_line`, so a value
+    /// this process remembered as a secret must not survive in it even when it
+    /// has no URL shape - `service_start` logs the model's command this way.
+    #[test]
+    fn a_remembered_secret_never_reaches_a_log_line() {
+        remember_secret("token-remembered-for-the-log-test");
+        assert_eq!(
+            redact_log_line("GIT_TOKEN=token-remembered-for-the-log-test ./server"),
+            "GIT_TOKEN=*** ./server"
+        );
+        // The URL form is removed in the same pass.
+        assert_eq!(
+            redact_log_line(
+                "GIT_TOKEN=token-remembered-for-the-log-test ./server --remote https://user:secret@host/repo"
+            ),
+            "GIT_TOKEN=*** ./server --remote https://***@host/repo"
+        );
     }
 }

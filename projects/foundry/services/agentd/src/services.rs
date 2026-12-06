@@ -142,14 +142,17 @@ impl ServiceCapsules {
             Some(requested) => requested.to_string(),
             None => self.image.clone(),
         };
+        // `command` and `cwd` come from the model, just like a `shell` command, so they go
+        // through the same rule: every secret this process remembers is removed, URL
+        // credentials are removed, and the line is truncated.
         tracing::info!(
             agent_id = %self.agent_id,
             handle = %handle,
             image = %image,
             project = project_id.unwrap_or_default(),
             port = ?port,
-            cwd = cwd.unwrap_or_default(),
-            command = %crate::redact_credentials(command),
+            cwd = %crate::redact_log_line(cwd.unwrap_or_default()),
+            command = %crate::redact_log_line(command),
             "starting service capsule"
         );
         // Creating the capsule may pull the image; it must not happen under the
