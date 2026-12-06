@@ -30,6 +30,14 @@ impl MergeRequestRepository for InMemoryStore {
         // row again. Postgres writes task, actors and request in one transaction behind the
         // `project_id`/`task_id` foreign keys of `migrations/0048_design_space_merge_requests.sql`
         // (renamed to `arche_merge_requests` in 0074) and has no such state.
+        //
+        // The other two rules of the request row in `0048` - `created_by uuid not null
+        // references accounts (id)` and `check (source_branch <> target_branch)` - are checked
+        // here before the first row is written, so a refused request leaves the store as it
+        // found it, including the task this call would have stored: `NotFound` for a missing
+        // account, `Invalid` for a pair of equal branches, the same classes Postgres' 23503 and
+        // 23514 map to.
+        self.check_request_values(merge_request)?;
         let (projects, mut tasks) = self.lock_project_tasks();
         let mut requests = self.merge_requests.write().expect("lock poisoned");
         if requests.contains_key(&merge_request.id) {
@@ -103,7 +111,9 @@ impl MergeRequestRepository for InMemoryStore {
         // re-checked here, under the `projects` -> `tasks` -> `merge_requests` order `delete`
         // takes, before the row is stored. A request stored without them is a row no entry
         // point can read (`get`/`find_for_task`/`list` take a live project id) and that `delete`
-        // has already passed.
+        // has already passed. Its `created_by` and its two branches are `0048`'s other two
+        // rules, checked the same way (`check_request_values`).
+        self.check_request_values(merge_request)?;
         let projects = self.projects.read().expect("lock poisoned");
         let tasks = self.tasks.read().expect("lock poisoned");
         let mut requests = self.merge_requests.write().expect("lock poisoned");
@@ -149,8 +159,18 @@ impl MergeRequestRepository for InMemoryStore {
         now: OffsetDateTime,
     ) -> Result<bool, RepoError> {
         let mut requests = self.merge_requests.write().expect("lock poisoned");
+        // `update_commits` writes the same two branch columns `0048`'s
+        // `check (source_branch <> target_branch)` covers, so the pair it stores is held to the
+        // rule `insert`/`insert_with_task` already check: a head whose two branches are the same
+        // would leave a row Postgres refuses (SQLSTATE 23514 on the update, `Invalid` here).
+        //
+        // The order is Postgres'. Its statement only evaluates the check on the rows its
+        // `where project_id = $1 and id = $2 and merge_commit is null` matches, so a call that
+        // matches nothing answers `Ok(false)` there and never reaches the check. The row is
+        // looked for first here for that reason, and the branches are checked before it is
+        // changed.
         let Some(request) = requests
-            .get_mut(&id)
+            .get(&id)
             .filter(|request| request.project_id == project_id)
         else {
             return Ok(false);
@@ -158,6 +178,14 @@ impl MergeRequestRepository for InMemoryStore {
         if request.merge_commit.is_some() {
             return Ok(false);
         }
+        if head.source_branch == head.target_branch {
+            return Err(RepoError::Invalid(
+                "a merge request needs two different branches".to_string(),
+            ));
+        }
+        let request = requests
+            .get_mut(&id)
+            .expect("the request was just read under the same lock");
         request.source_branch = head.source_branch.clone();
         request.target_branch = head.target_branch.clone();
         request.source_commit = head.source_commit.clone();
@@ -273,21 +301,53 @@ impl MergeRequestRepository for InMemoryStore {
     }
 }
 
+impl InMemoryStore {
+    /// The request values `0048` refuses that are not keys: `created_by` has to name an account
+    /// and the two branches have to differ.
+    ///
+    /// Both insert paths call it before they store anything, so a refused request leaves the
+    /// store as it found it - including the task `insert_with_task` would otherwise have written.
+    /// `update_commits` writes the same two branch columns and checks that pair itself, after it
+    /// has found the row the update would change (see its note).
+    fn check_request_values(&self, merge_request: &ArcheMergeRequestDAO) -> Result<(), RepoError> {
+        if merge_request.source_branch == merge_request.target_branch {
+            return Err(RepoError::Invalid(
+                "a merge request needs two different branches".to_string(),
+            ));
+        }
+        if self.account_by_id(merge_request.created_by).is_none() {
+            return Err(RepoError::NotFound);
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use foundry_app::{MergeRequestRepository, ProjectRepository};
-    use foundry_domain::{Project, TaskState, WorkflowId};
+    use foundry_app::{AccountRepository, MergeRequestRepository, ProjectRepository};
+    use foundry_domain::{Account, AccountKind, AccountRole, Project, TaskState, WorkflowId};
     use std::sync::Arc;
 
-    fn project() -> Project {
-        Project::new(
-            "Foundry",
+    fn project(owner: Uuid) -> Project {
+        Project::new("Foundry", None, "git@example.com:test/repo.git", owner).unwrap()
+    }
+
+    /// An account row, stored: `arche_merge_requests.created_by references accounts (id)`.
+    async fn account_in(store: &InMemoryStore) -> Account {
+        let account = Account::new(
+            "owner",
+            "Owner",
+            AccountKind::Human,
+            AccountRole::Member,
             None,
-            "git@example.com:test/repo.git",
-            Uuid::now_v7(),
+            Some("hash".to_string()),
         )
-        .unwrap()
+        .expect("valid account");
+        AccountRepository::insert(store, &account, &[])
+            .await
+            .expect("the account is stored");
+        account
     }
 
     fn review_task(project_id: Uuid) -> TaskDAO {
@@ -303,7 +363,7 @@ mod tests {
         task
     }
 
-    fn request(project_id: Uuid, task_id: Uuid) -> ArcheMergeRequestDAO {
+    fn request(project_id: Uuid, task_id: Uuid, created_by: Uuid) -> ArcheMergeRequestDAO {
         let now = OffsetDateTime::now_utc();
         ArcheMergeRequestDAO {
             id: Uuid::now_v7(),
@@ -320,7 +380,7 @@ mod tests {
             approved_source_commit: None,
             approved_by: None,
             approved_at: None,
-            created_by: Uuid::now_v7(),
+            created_by,
             created_at: now,
             updated_at: now,
         }
@@ -346,14 +406,15 @@ mod tests {
     #[tokio::test]
     async fn a_merge_request_is_not_written_into_a_project_that_is_gone() {
         let store = InMemoryStore::new();
-        let project = project();
+        let owner = account_in(&store).await;
+        let project = project(owner.id);
         ProjectRepository::insert(&store, &project).await.unwrap();
         ProjectRepository::delete(&store, project.id, project.version)
             .await
             .unwrap();
 
         let task = review_task(project.id);
-        let merge_request = request(project.id, task.id);
+        let merge_request = request(project.id, task.id, owner.id);
         assert!(matches!(
             store
                 .insert_with_task(&merge_request, &task, &[], &[event(&task)])
@@ -382,10 +443,11 @@ mod tests {
     #[tokio::test]
     async fn a_merge_request_is_not_written_against_a_task_that_is_gone() {
         let store = InMemoryStore::new();
-        let project = project();
+        let owner = account_in(&store).await;
+        let project = project(owner.id);
         ProjectRepository::insert(&store, &project).await.unwrap();
 
-        let merge_request = request(project.id, Uuid::now_v7());
+        let merge_request = request(project.id, Uuid::now_v7(), owner.id);
         assert!(matches!(
             MergeRequestRepository::insert(&store, &merge_request).await,
             Err(RepoError::NotFound)
@@ -422,10 +484,11 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_create_holds_the_rows_it_checks_until_the_request_is_stored() {
         let store = Arc::new(InMemoryStore::new());
-        let project = project();
+        let owner = account_in(&store).await;
+        let project = project(owner.id);
         ProjectRepository::insert(&*store, &project).await.unwrap();
         let task = review_task(project.id);
-        let merge_request = request(project.id, task.id);
+        let merge_request = request(project.id, task.id, owner.id);
 
         // Taken by the test, so the create below stops just before it stores the request.
         let held = store.merge_requests.write().expect("lock poisoned");
@@ -476,7 +539,8 @@ mod tests {
     async fn a_delete_and_a_create_of_one_project_leave_no_orphan() {
         for _ in 0..16 {
             let store = Arc::new(InMemoryStore::new());
-            let project = project();
+            let owner = account_in(&store).await;
+            let project = project(owner.id);
             ProjectRepository::insert(&*store, &project).await.unwrap();
             let mut writers = Vec::new();
             let mut written = Vec::new();
@@ -484,7 +548,7 @@ mod tests {
                 let store = Arc::clone(&store);
                 let task = review_task(project.id);
                 written.push(task.id);
-                let merge_request = request(project.id, task.id);
+                let merge_request = request(project.id, task.id, owner.id);
                 writers.push(tokio::spawn(async move {
                     store
                         .insert_with_task(&merge_request, &task, &[], &[event(&task)])
@@ -548,13 +612,14 @@ mod tests {
     #[tokio::test]
     async fn a_request_stored_with_its_task_names_a_task_that_is_there() {
         let store = InMemoryStore::new();
-        let owner_project = project();
+        let owner = account_in(&store).await;
+        let owner_project = project(owner.id);
         ProjectRepository::insert(&store, &owner_project)
             .await
             .unwrap();
         let task = review_task(owner_project.id);
 
-        let missing_task = request(owner_project.id, Uuid::now_v7());
+        let missing_task = request(owner_project.id, Uuid::now_v7(), owner.id);
         assert!(matches!(
             MergeRequestRepository::insert_with_task(&store, &missing_task, &task, &[], &[]).await,
             Err(RepoError::NotFound)
@@ -564,7 +629,7 @@ mod tests {
             "the task of a refused request was stored"
         );
 
-        let elsewhere = project();
+        let elsewhere = project(owner.id);
         ProjectRepository::insert(&store, &elsewhere).await.unwrap();
         let elsewhere_task = review_task(elsewhere.id);
         {
@@ -574,7 +639,7 @@ mod tests {
 
         // `project_id` is this project and `task_id` a task of the other one: two independent
         // foreign keys, both satisfied, so the pair is stored.
-        let cross_project = request(owner_project.id, elsewhere_task.id);
+        let cross_project = request(owner_project.id, elsewhere_task.id, owner.id);
         MergeRequestRepository::insert_with_task(&store, &cross_project, &task, &[], &[])
             .await
             .expect(
@@ -624,5 +689,189 @@ mod tests {
                 .contains_key(&owner_project.id),
             "deleting the other project also deleted this one"
         );
+    }
+
+    /// `arche_merge_requests.created_by uuid not null references accounts (id)` (0048).
+    ///
+    /// Neither insert path looked at it, so a request created by an account that is not there was
+    /// stored (the service passes the authenticated account, so only a direct repository call
+    /// reaches it). Postgres refuses the row; here it is `NotFound`, the crate's answer for a
+    /// write that names a missing row (see `lib.rs`), and `insert_with_task` stores no task
+    /// either.
+    #[tokio::test]
+    async fn a_request_needs_the_account_that_created_it() {
+        let store = InMemoryStore::new();
+        let owner = account_in(&store).await;
+        let project = project(owner.id);
+        ProjectRepository::insert(&store, &project).await.unwrap();
+        let task = review_task(project.id);
+
+        let orphan = request(project.id, task.id, Uuid::now_v7());
+        assert!(
+            matches!(
+                MergeRequestRepository::insert(&store, &orphan).await,
+                Err(RepoError::NotFound)
+            ),
+            "a request created by an account that does not exist was accepted"
+        );
+        assert!(matches!(
+            store
+                .insert_with_task(&orphan, &task, &[], &[event(&task)])
+                .await,
+            Err(RepoError::NotFound)
+        ));
+        assert!(
+            store.merge_requests.read().unwrap().is_empty(),
+            "the refused request was stored"
+        );
+        assert!(
+            !store.tasks.read().unwrap().contains(task.id),
+            "the task of a refused request was stored"
+        );
+
+        let kept = request(project.id, task.id, owner.id);
+        store
+            .insert_with_task(&kept, &task, &[], &[event(&task)])
+            .await
+            .expect("a request created by a stored account is accepted");
+        assert!(store.merge_requests.read().unwrap().contains_key(&kept.id));
+    }
+
+    /// `0048` has `check (source_branch <> target_branch)`.
+    ///
+    /// A request whose source and target are the same branch is a change against itself:
+    /// Postgres refuses the row (SQLSTATE 23514 on the `check`, `Invalid` here), the service
+    /// refuses it before the write (`ArcheMergeService::create`), and the repository used to
+    /// store it - a row the merge step could never produce a commit for. Both insert paths
+    /// refuse it before storing anything, the task of `insert_with_task` included.
+    #[tokio::test]
+    async fn a_request_whose_branches_are_the_same_is_refused() {
+        let store = InMemoryStore::new();
+        let owner = account_in(&store).await;
+        let project = project(owner.id);
+        ProjectRepository::insert(&store, &project).await.unwrap();
+        let task = review_task(project.id);
+
+        let mut same_branch = request(project.id, task.id, owner.id);
+        same_branch.target_branch = same_branch.source_branch.clone();
+        assert!(
+            matches!(
+                MergeRequestRepository::insert(&store, &same_branch).await,
+                Err(RepoError::Invalid(_))
+            ),
+            "a request against its own branch was accepted"
+        );
+        assert!(matches!(
+            store
+                .insert_with_task(&same_branch, &task, &[], &[event(&task)])
+                .await,
+            Err(RepoError::Invalid(_))
+        ));
+        assert!(
+            store.merge_requests.read().unwrap().is_empty(),
+            "the refused request was stored"
+        );
+        assert!(
+            !store.tasks.read().unwrap().contains(task.id),
+            "the task of a refused request was stored"
+        );
+
+        let kept = request(project.id, task.id, owner.id);
+        store
+            .insert_with_task(&kept, &task, &[], &[event(&task)])
+            .await
+            .expect("a request with two different branches is accepted");
+        assert!(store.merge_requests.read().unwrap().contains_key(&kept.id));
+    }
+
+    /// `update_commits` writes the two branch columns the same `0048` `check
+    /// (source_branch <> target_branch)` covers.
+    ///
+    /// `insert`/`insert_with_task` refuse a request against its own branch, but the head a merge
+    /// step stores goes through this third write path, which checked nothing: a head whose
+    /// source and target were the same branch overwrote a stored request with a pair Postgres
+    /// refuses on the `update` (SQLSTATE 23514), and nothing rewrites those columns back. The row
+    /// is looked for first, the way Postgres' `where project_id = ... and id = ... and
+    /// merge_commit is null` decides whether the check is evaluated at all, and the branches are
+    /// checked before the row is changed, so a refused head leaves the stored row as it was.
+    #[tokio::test]
+    async fn a_commit_head_against_its_own_branch_is_refused() {
+        let store = InMemoryStore::new();
+        let owner = account_in(&store).await;
+        let project = project(owner.id);
+        ProjectRepository::insert(&store, &project).await.unwrap();
+        let task = review_task(project.id);
+        let stored = request(project.id, task.id, owner.id);
+        store
+            .insert_with_task(&stored, &task, &[], &[event(&task)])
+            .await
+            .expect("the request is stored");
+
+        let same_branch = MergeRequestHead {
+            source_branch: "feature".to_string(),
+            target_branch: "feature".to_string(),
+            source_commit: "c".repeat(64),
+            target_commit: "d".repeat(64),
+        };
+        assert!(
+            matches!(
+                MergeRequestRepository::update_commits(
+                    &store,
+                    project.id,
+                    stored.id,
+                    &same_branch,
+                    OffsetDateTime::now_utc()
+                )
+                .await,
+                Err(RepoError::Invalid(_))
+            ),
+            "a commit head against its own branch was stored"
+        );
+        let kept = MergeRequestRepository::get(&store, project.id, stored.id)
+            .await
+            .unwrap()
+            .expect("the request is still stored");
+        assert_eq!(kept.source_branch, stored.source_branch);
+        assert_eq!(kept.target_branch, stored.target_branch);
+        assert_eq!(kept.source_commit, stored.source_commit);
+        assert_eq!(kept.target_commit, stored.target_commit);
+
+        // A call that matches no row answers `false`, like Postgres' zero-row update: the check
+        // is not reached, so a two-branch head is not needed to get that answer.
+        assert!(
+            !MergeRequestRepository::update_commits(
+                &store,
+                Uuid::now_v7(),
+                stored.id,
+                &same_branch,
+                OffsetDateTime::now_utc()
+            )
+            .await
+            .expect("a request of another project is not an error")
+        );
+
+        let moved = MergeRequestHead {
+            source_branch: "feature".to_string(),
+            target_branch: "main".to_string(),
+            source_commit: "e".repeat(64),
+            target_commit: "f".repeat(64),
+        };
+        assert!(
+            MergeRequestRepository::update_commits(
+                &store,
+                project.id,
+                stored.id,
+                &moved,
+                OffsetDateTime::now_utc()
+            )
+            .await
+            .expect("a head with two different branches is stored")
+        );
+        let moved_row = MergeRequestRepository::get(&store, project.id, stored.id)
+            .await
+            .unwrap()
+            .expect("the request is still stored");
+        assert_eq!(moved_row.source_commit, moved.source_commit);
+        assert_eq!(moved_row.target_commit, moved.target_commit);
     }
 }

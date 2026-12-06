@@ -12,6 +12,13 @@
 //! Every write here follows it, so two of them cannot wait for each other's locks:
 //! `insert_thread` stores the thread under `git_review_threads` and only then the comment
 //! under `git_review_comments`, and `add_comment` takes that same pair in the same order.
+//!
+//! `0072_git_merge_requests.sql` also has `check (author_kind in ('human', 'agent',
+//! 'system'))` on both review tables: a thread or a comment of any other kind is
+//! `RepoError::Invalid`, the crate's error for a value the schema's `check` refuses (`lib.rs`),
+//! and neither row of `insert_thread` is stored. The write whose trait answers `bool`
+//! (`add_comment`) still answers `Ok(false)` first for a thread that is gone or not open: that
+//! is the read-then-write order of the Postgres adapter, which never reaches the insert.
 
 use crate::InMemoryStore;
 use async_trait::async_trait;
@@ -257,6 +264,22 @@ impl GitMergeRequestRepository for InMemoryStore {
                 "review comment does not belong to thread".to_string(),
             ));
         }
+        // `author_kind` is a `check` on both tables (`0072_git_merge_requests.sql`), so a thread
+        // or a first comment of a kind the schema does not hold is refused whole: the thread is
+        // not stored either. Postgres answers SQLSTATE 23514, `map_write_error` maps it to
+        // `Invalid`, which is the class used here.
+        if !known_author_kind(&thread.author_kind) {
+            return Err(RepoError::Invalid(format!(
+                "review thread author kind {}",
+                thread.author_kind
+            )));
+        }
+        if !known_author_kind(&comment.author_kind) {
+            return Err(RepoError::Invalid(format!(
+                "review comment author kind {}",
+                comment.author_kind
+            )));
+        }
         // Two foreign keys of `git_review_threads` and of its first comment are checked here
         // (`0072_git_merge_requests.sql`): `merge_request_id ... references git_merge_requests
         // (id) on delete cascade` and `project_id ... references projects (id) on delete
@@ -317,6 +340,15 @@ impl GitMergeRequestRepository for InMemoryStore {
         });
         if !belongs {
             return Ok(false);
+        }
+        // `git_review_comments.author_kind` has the same `check` as the thread's
+        // (`0072_git_merge_requests.sql`), and it is checked after the thread is found, in the
+        // read-then-write order Postgres follows.
+        if !known_author_kind(&comment.author_kind) {
+            return Err(RepoError::Invalid(format!(
+                "review comment author kind {}",
+                comment.author_kind
+            )));
         }
         // `git_review_comments.id` is the table's primary key, so the Postgres adapter's write
         // of an id that is already stored fails with SQLSTATE 23505 and comes back as
@@ -571,6 +603,12 @@ impl GitMergeRequestRepository for InMemoryStore {
     async fn clear_revision_history(&self, _project_id: Uuid, _id: Uuid) -> Result<(), RepoError> {
         Ok(())
     }
+}
+
+/// The `author_kind` values `0072_git_merge_requests.sql` holds, for `git_review_threads` and
+/// `git_review_comments` alike.
+fn known_author_kind(kind: &str) -> bool {
+    matches!(kind, "human" | "agent" | "system")
 }
 
 #[cfg(test)]
@@ -1055,6 +1093,88 @@ mod tests {
         assert_eq!(
             stored.get(&first.id).unwrap().merge_request_id,
             first_request.id
+        );
+    }
+
+    /// `0072_git_merge_requests.sql` has `check (author_kind in ('human', 'agent', 'system'))`
+    /// on both `git_review_threads` and `git_review_comments`.
+    ///
+    /// Neither write looked at the value: a thread or a comment written with any other kind was
+    /// stored and read back unchanged. Postgres refuses the row (SQLSTATE 23514 on the `check`,
+    /// `Invalid` here), and neither row of `insert_thread` is stored.
+    #[tokio::test]
+    async fn a_review_thread_and_a_comment_take_a_known_author_kind() {
+        let (store, request, _thread) = store_with_thread().await;
+
+        let mut unknown_thread_kind = thread(&request, Uuid::now_v7());
+        unknown_thread_kind.author_kind = "robot".to_string();
+        let first = comment(
+            &unknown_thread_kind,
+            Uuid::now_v7(),
+            "A comment on a thread of an unknown author kind.",
+        );
+        assert!(
+            matches!(
+                store.insert_thread(&unknown_thread_kind, &first).await,
+                Err(RepoError::Invalid(_))
+            ),
+            "a thread of an unknown author kind was accepted"
+        );
+        assert!(
+            !store
+                .git_review_threads
+                .read()
+                .unwrap()
+                .contains_key(&unknown_thread_kind.id),
+            "the refused thread was stored"
+        );
+        assert!(
+            !store
+                .git_review_comments
+                .read()
+                .unwrap()
+                .contains_key(&first.id),
+            "the first comment of the refused thread was stored"
+        );
+
+        let known_thread = thread(&request, Uuid::now_v7());
+        let mut unknown_comment_kind = comment(
+            &known_thread,
+            Uuid::now_v7(),
+            "A comment of an unknown author kind.",
+        );
+        unknown_comment_kind.author_kind = "robot".to_string();
+        assert!(
+            matches!(
+                store
+                    .insert_thread(&known_thread, &unknown_comment_kind)
+                    .await,
+                Err(RepoError::Invalid(_))
+            ),
+            "a first comment of an unknown author kind was accepted"
+        );
+        assert!(
+            !store
+                .git_review_threads
+                .read()
+                .unwrap()
+                .contains_key(&known_thread.id),
+            "the thread of the refused comment was stored"
+        );
+
+        let mut reply = comment(&_thread, Uuid::now_v7(), "A reply of an unknown kind.");
+        reply.author_kind = "robot".to_string();
+        assert!(
+            matches!(store.add_comment(&reply).await, Err(RepoError::Invalid(_))),
+            "a reply of an unknown author kind was accepted"
+        );
+        assert!(
+            !store
+                .git_review_comments
+                .read()
+                .unwrap()
+                .contains_key(&reply.id),
+            "the refused reply was stored"
         );
     }
 }
