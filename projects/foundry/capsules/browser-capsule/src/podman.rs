@@ -252,15 +252,18 @@ impl Podman {
     }
 
     /// Name and owner label of every container this crate created and that is still on this
-    /// host. The owner says whether anyone still needs it; the managed label only says this
-    /// crate made it.
+    /// host.
+    ///
+    /// `build_create_args` is the one place both labels are written - the managed one this
+    /// filters on and the owner one it reads back. The owner says whether anyone still needs
+    /// the container; the managed label only says this crate made it.
     pub async fn managed_containers(&self) -> Result<Vec<(String, Option<String>)>> {
         let output = self
             .output_allow_failure(&[
                 "ps".into(),
                 "-a".into(),
                 "--filter".into(),
-                format!("label={MANAGED_LABEL}"),
+                format!("label={MANAGED_LABEL}=true"),
                 "--format".into(),
                 format!("{{{{.Names}}}}\t{{{{.Label \"{OWNER_LABEL}\"}}}}"),
             ])

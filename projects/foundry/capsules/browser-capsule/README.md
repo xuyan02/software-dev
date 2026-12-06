@@ -182,7 +182,9 @@ cargo run --example baidu -- /tmp/baidu.png
 1. 创建浏览器容器；
 2. 打开 `https://www.baidu.com`；
 3. 等待 2 秒让页面完成异步渲染；
-4. 截图并保存到 `/tmp/baidu.png`；
+4. 截图并保存到 `/tmp/baidu.png`（与其他 demo 一样用 `create_new` 写入：路径已存在时
+   示例会报错而不是覆盖，换一个文件名即可；`/tmp` 是所有用户共享的，固定路径可能被别的
+   账户预先创建）；
 5. 关闭并删除容器。
 
 如果还没有运行 `./install.sh` 或没有 Podman/镜像，`create()` 会返回 `Unavailable`。

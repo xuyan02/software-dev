@@ -56,7 +56,6 @@ if [[ "$(id -u)" -eq 0 ]]; then
 fi
 
 USER_NAME="$(id -un)"
-SUDO="sudo"
 
 echo "==> android-capsule host setup"
 echo "    user:    $USER_NAME"
@@ -244,9 +243,12 @@ cat <<EOF
 Next steps:
   cargo run --bin androidcapsule -- demo
 
-The demo creates the emulator, saves /tmp/android-capsule-before.png, launches
-the Settings app, saves /tmp/android-capsule-after.png, and removes the
-container. The library entry point is android_capsule::AndroidCapsule::create.
+The demo creates the emulator, saves a screenshot named
+android-capsule-before-<pid>-<nanos>.png, launches the Settings app, saves one
+named android-capsule-after-<pid>-<nanos>.png, and removes the container. Both
+land in the OS temp directory unless --out-dir names another one, and neither
+overwrites an existing file. The library entry point is
+android_capsule::AndroidCapsule::create.
 
 EOF
 if [[ "$IMAGE" != "localhost/android-capsule:1" ]]; then

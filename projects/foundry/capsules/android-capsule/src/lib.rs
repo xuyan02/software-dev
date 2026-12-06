@@ -10,7 +10,9 @@
 mod adb;
 mod podman;
 
+use std::collections::HashSet;
 use std::path::Path;
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 const DEFAULT_IMAGE: &str = "localhost/android-capsule:1";
@@ -18,10 +20,15 @@ const ADB_PORT: u16 = 5555;
 const BOOT_TIMEOUT: Duration = Duration::from_secs(300);
 /// Host port collisions are retried: the free-port probe and podman's bind are not atomic.
 const PORT_ATTEMPTS: u8 = 3;
-/// Label every container this crate creates carries. `Podman::managed_containers`
-/// reads it back to reclaim capsules an earlier run left running.
-const MANAGED_LABEL: &str = "android-capsule.managed=true";
-/// Who owns a container: `{pid}:{token}`.
+/// The label every container this crate creates carries, whose value is `true`.
+/// `Podman::managed_containers` reads it back to reclaim capsules an earlier run left
+/// running.
+///
+/// Like [`OWNER_LABEL`] it is the label's key and not a whole `key=value` pair: the value is
+/// given where the label is written ([`build_create_args`]) and where it is filtered on, so
+/// the two constants cannot be used two different ways.
+const MANAGED_LABEL: &str = "android-capsule.managed";
+/// The label that names who owns a container: `{pid}:{token}`.
 ///
 /// The managed label alone cannot say whether a container is a leftover or a capsule that
 /// another `create()` in this very process is using, so reclaiming by label removed live
@@ -31,10 +38,9 @@ const OWNER_LABEL: &str = "android-capsule.owner";
 
 /// The tokens of the capsules this process is running, so `create` never reclaims one of
 /// them (the pid in the label is the same for all of them).
-fn live_tokens() -> &'static std::sync::Mutex<std::collections::HashSet<String>> {
-    static LIVE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
-        std::sync::OnceLock::new();
-    LIVE.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+fn live_tokens() -> &'static Mutex<HashSet<String>> {
+    static LIVE: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    LIVE.get_or_init(|| Mutex::new(HashSet::new()))
 }
 
 fn new_owner() -> String {
@@ -189,7 +195,7 @@ impl AndroidCapsule {
             let name = format!("android-capsule-{}", &id[..12]);
             let port = free_port()?;
             let owner = new_owner();
-            let args = build_create_args_owned(&name, image, port, &owner);
+            let args = build_create_args(&name, image, port, &owner);
 
             if let Err(error) = podman.create(&args).await {
                 forget_owner(&owner);
@@ -310,19 +316,24 @@ impl Drop for AndroidCapsule {
     }
 }
 
-/// Arguments for the tests; production code passes the owner it registered.
+/// Arguments for the tests, with an owner of their own; production code passes the owner it
+/// registered ([`build_create_args`]).
 #[cfg(test)]
-fn build_create_args(name: &str, image: &str, host_port: u16) -> Vec<String> {
-    build_create_args_owned(name, image, host_port, &new_owner())
+fn create_args_for_test(name: &str, image: &str, host_port: u16) -> Vec<String> {
+    build_create_args(name, image, host_port, &new_owner())
 }
 
-fn build_create_args_owned(name: &str, image: &str, host_port: u16, owner: &str) -> Vec<String> {
+/// The `podman create` arguments of one capsule, with `owner` written as its label.
+///
+/// This is the one place the two labels are written: the managed one the listing filters on
+/// and the owner one it reads back.
+fn build_create_args(name: &str, image: &str, host_port: u16, owner: &str) -> Vec<String> {
     vec![
         "create".to_string(),
         "--name".to_string(),
         name.to_string(),
         "--label".to_string(),
-        MANAGED_LABEL.to_string(),
+        format!("{MANAGED_LABEL}=true"),
         "--label".to_string(),
         format!("{OWNER_LABEL}={owner}"),
         "--device".to_string(),
@@ -362,7 +373,7 @@ mod tests {
 
     #[test]
     fn build_args_pass_kvm_and_adb_port() {
-        let args = build_create_args("android-capsule-test", DEFAULT_IMAGE, 1234);
+        let args = create_args_for_test("android-capsule-test", DEFAULT_IMAGE, 1234);
         let joined = args.join(" ");
         assert!(joined.contains("--device /dev/kvm"));
         assert!(joined.contains("--shm-size 2g"));
@@ -371,9 +382,19 @@ mod tests {
         assert!(joined.contains("--pids-limit 1024"));
         assert!(joined.contains("127.0.0.1:1234:5555"));
         assert!(joined.contains("--cap-drop ALL"));
+        // The labels are written from the key constants, so the listing that filters on the
+        // managed one and reads the owner one sees exactly what `create` wrote.
+        assert!(
+            joined.contains("--label android-capsule.managed=true"),
+            "{joined}"
+        );
+        assert!(
+            joined.contains("--label android-capsule.owner="),
+            "{joined}"
+        );
         assert_eq!(args.last().unwrap(), DEFAULT_IMAGE);
 
-        let custom = build_create_args(
+        let custom = create_args_for_test(
             "android-capsule-test",
             "localhost/android-capsule:dev",
             1234,

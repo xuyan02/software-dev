@@ -275,6 +275,56 @@ fn list_repositories(repositories: &Repositories, answers: &Arc<HeldBytes>) -> R
     Ok(Answer::Body(AnswerBody::held(body.into_bytes(), held)))
 }
 
+/// `PUT /<repo>/comments`: merge the request's table into this repository's, and answer
+/// with the merged one.
+///
+/// The answer is the merged table, so it is bounded like one - but what may be answered is
+/// decided **before** the store is written: `413` and `503` are requests that wrote nothing
+/// and may be sent again (design.md §14.3 puts `503` at exactly that, and a client retries it
+/// unaltered). Writing first made the opposite true: a table that had grown past
+/// [`MAX_ANSWER_BODY`] - and a comment store only ever grows - was merged into the
+/// repository and then answered `413`, so every comment sync of that repository failed
+/// *after* its bytes landed, with no request that could ever succeed.
+fn comment_import(repo: &Repository, ask: &Ask<'_>) -> Result<Answer> {
+    comment_import_with(repo, ask.body, ask.answers, MAX_ANSWER_BODY)
+}
+
+/// [`comment_import`] under a bound the caller chooses, so a test can fill one.
+///
+/// The bound is asked of `local + incoming`: a merge holds one record per comment either end
+/// has, and one record is written once, so a table larger than the local one and this
+/// request's together is one no merge can produce. The process's room for answers is taken
+/// for that same upper bound before the write, and narrowed to what the merge actually
+/// produced before the answer travels ([`crate::body::HeldBytesCount::give_back`]).
+fn comment_import_with(
+    repo: &Repository,
+    body: &[u8],
+    answers: &Arc<HeldBytes>,
+    bound: usize,
+) -> Result<Answer> {
+    let local = repo.export_comments()?;
+    let most = local.len() + body.len();
+    if most > bound {
+        return Ok(Answer::TooLarge(too_large_message()));
+    }
+    let mut held = answers.watch();
+    if !held.count(most) {
+        return Ok(Answer::Busy(answer_room_message()));
+    }
+    let merged = repo.import_comments(body, false)?;
+    // The estimate above is what the merge may hold, and the answer holds what it did: the
+    // room is narrowed to the bytes that travel, and not kept at the estimate.
+    held.give_back(most.saturating_sub(merged.len()));
+    if merged.len() > bound {
+        // A comment another writer added between the export above and the merge is the one
+        // table the estimate cannot cover. The merge wrote what it made either way, and that
+        // table is the one every later answer refuses; what this request can still do is not
+        // answer with bytes past the bound.
+        return Ok(Answer::TooLarge(too_large_message()));
+    }
+    Ok(Answer::Body(AnswerBody::held(merged, held)))
+}
+
 /// `POST /repos:name=&source=`: make a repository, or say why it cannot be made.
 fn create_repository(repositories: &Repositories, ask: &Ask<'_>) -> Result<Answer> {
     let query = ask.path.split_once('?').map(|(_, q)| q).unwrap_or("");
@@ -340,10 +390,7 @@ fn about_a_repository(
         ("POST", "push-session") => open_session(repositories, repo),
         ("POST", "push") => bundle_push(repositories, repo, ask),
         ("GET", "comments") => Ok(comment_store_answer(repo.export_comments()?, ask.answers)),
-        ("PUT", "comments") => Ok(comment_store_answer(
-            repo.import_comments(ask.body, false)?,
-            ask.answers,
-        )),
+        ("PUT", "comments") => comment_import(repo, ask),
         ("GET", "files") => listing(repo, ask.path),
         (method, relative) => match Body::record_write(relative) {
             None => Ok(Answer::Missing),
@@ -389,11 +436,15 @@ fn ref_push(repositories: &Repositories, repo: &Repository, ask: &Ask<'_>) -> Re
     // server did not open is refused here, before any of the refs are judged: the records it
     // staged are not in an area this server holds, so there would be nothing to publish.
     let session = match push_id(ask.path) {
-        Some(name) => match repositories.sessions.take(repo, &name) {
+        Ok(Some(name)) => match repositories.sessions.take(repo, &name) {
             Ok(session) => Some(session),
             Err(error) => return Ok(Answer::Refused(format!("{error:#}"))),
         },
-        None => None,
+        Ok(None) => None,
+        // A `?push=` that is not valid percent-encoding is the request's own mistake, and
+        // it is refused before any ref is judged: a push that went on would publish nothing
+        // (there is no session whose area to publish) and move the refs anyway.
+        Err(error) => return Ok(Answer::Refused(format!("{error:#}"))),
     };
     // The same line-by-line judgement the stdio block gets, from the same code
     // ([`RefUpdates`]): one push, whatever carries its refs.
@@ -521,12 +572,19 @@ fn write_record(
     ask: &Ask<'_>,
     relative: &str,
 ) -> Result<Answer> {
-    let Some(name) = push_id(ask.path) else {
+    let name = match push_id(ask.path) {
+        Ok(Some(name)) => name,
         // The shared sentence and this transport's way of opening a session: what a client
         // of HTTP can act on ([`HTTP_SESSION_QUERY`]).
-        return Ok(Answer::Refused(format!(
-            "{RECORD_WRITES_NEED_A_SESSION} ({HTTP_SESSION_QUERY})"
-        )));
+        Ok(None) => {
+            return Ok(Answer::Refused(format!(
+                "{RECORD_WRITES_NEED_A_SESSION} ({HTTP_SESSION_QUERY})"
+            )));
+        }
+        // The parameter is there and is not a name: telling the client it lacks a session
+        // would send it to add the parameter it already carried, and the real mistake -
+        // the encoding - would be missing from the answer.
+        Err(error) => return Ok(Answer::Refused(format!("{error:#}"))),
     };
     if !valid_record_path(relative) {
         return Ok(Answer::Refused(INVALID_RECORD_NAME.to_owned()));
@@ -552,13 +610,22 @@ fn write_record(
 /// It is the name the server answered when it opened the session ([`PushSessions::open`]),
 /// carried back by the client, so reading it here is only ever comparing it with the names
 /// the registry holds - it is never a path. The query is read with the crate's one parser
-/// ([`query_pairs`], [`query_value`]); only the `push` pair is decoded, and a name that is not
-/// valid percent-encoding is no name this server answered - the write is refused as one that
-/// named no session at all.
-pub(crate) fn push_id(path: &str) -> Option<String> {
-    let query = path.split_once('?')?.1;
-    let (_, value) = query_pairs(query).find(|(key, _)| *key == "push")?;
-    query_value("push", value).ok()
+/// ([`query_pairs`], [`query_value`]); only the `push` pair is decoded.
+///
+/// `Ok(None)` is a request that carries no `push` parameter at all, and the error is a
+/// `push` value that is not valid percent-encoding: those are two different requests, and
+/// reading them as one made `PUT refs?push=%ZZ` a push with no session - the refs moved while
+/// the records the client had uploaded were never published - while the same value on a
+/// record write was answered "you need a session". A malformed request is `400`, the same
+/// rule the repository name segment and `POST /repos`'s query are read under.
+pub(crate) fn push_id(path: &str) -> Result<Option<String>> {
+    let Some((_, query)) = path.split_once('?') else {
+        return Ok(None);
+    };
+    let Some((_, value)) = query_pairs(query).find(|(key, _)| *key == "push") else {
+        return Ok(None);
+    };
+    Ok(Some(query_value("push", value)?))
 }
 
 /// The answer to a request that asked for a push session.
@@ -681,7 +748,7 @@ fn failure_is_io(error: &anyhow::Error) -> bool {
 #[cfg(test)]
 mod tests {
     use crate::body::{HeldBytes, MAX_IN_FLIGHT_ANSWERS};
-    use crate::routes::{Answer, Ask, Repositories, answer};
+    use crate::routes::{Answer, Ask, Repositories, answer, comment_import_with};
     use crate::session::PushSessions;
     use crate::stdio::StdioIdentity;
     use crate::tests::stdio_session;
@@ -859,6 +926,115 @@ mod tests {
         assert!(
             matches!(&refused, Answer::Refused(text) if text.contains("zero hash")),
             "a bundle record that is not one was not refused as the request's mistake"
+        );
+    }
+
+    /// A comment store travels whole, so the answer to a `PUT /<repo>/comments` is the
+    /// merged table and is bounded like one - but what may be answered is decided before the
+    /// store is written. `413`/`503` used to be answered after `import_comments` had merged
+    /// and written the request's table, so a table past `MAX_ANSWER_BODY` (and a store only
+    /// ever grows) was written on every attempt and answered `413` for ever after, and a
+    /// `503` - which a client retries unaltered - was a request that had already merged.
+    #[test]
+    fn a_comment_import_that_cannot_be_answered_writes_nothing() {
+        let root = TempDir::new().unwrap();
+        let repo = Repository::init(root.path().join("app")).unwrap();
+        repo.create_technical_system("app").unwrap();
+        repo.add_all().unwrap();
+        repo.commit_index("init", true).unwrap();
+        repo.comment_add("technical/app", "a comment this store carries")
+            .unwrap();
+        let before = repo.export_comments().unwrap();
+        let repositories = Repositories::new(
+            root.path().to_path_buf(),
+            Arc::new(PushSessions::with_idle(Duration::from_secs(60))),
+            Arc::from([String::from("main")]),
+        );
+
+        // A second store with a comment this end does not have: merging it would write.
+        let other = Repository::init(root.path().join("other")).unwrap();
+        other.create_technical_system("app").unwrap();
+        other.add_all().unwrap();
+        other.commit_index("init", true).unwrap();
+        other
+            .comment_add("technical/app", "a comment only the other store carries")
+            .unwrap();
+        let incoming = other.export_comments().unwrap();
+
+        // The process has no room for the answer: `503`, which a client sends again
+        // unchanged - so nothing may have been written. The route is the one that decides
+        // this, and the store is read back after it answered.
+        let full = Arc::new(HeldBytes::new(1));
+        let refused = answer(
+            &repositories,
+            &Ask {
+                method: "PUT",
+                path: "/app/comments",
+                body: &incoming,
+                admin: true,
+                answers: &full,
+            },
+        )
+        .unwrap();
+        assert!(
+            matches!(&refused, Answer::Busy(text) if text.contains("in flight")),
+            "a comment import with no room for its answer was not answered as busy"
+        );
+        assert_eq!(
+            repo.export_comments().unwrap(),
+            before,
+            "a comment import answered 503 was written anyway"
+        );
+
+        // The same judgement under a bound a test can fill: the merged table would not fit
+        // one answer, so it is `413` - and the store is the one that was here before the
+        // request, not one the refusal left behind.
+        let room = Arc::new(HeldBytes::new(MAX_IN_FLIGHT_ANSWERS));
+        let refused = comment_import_with(&repo, &incoming, &room, before.len()).unwrap();
+        assert!(
+            matches!(&refused, Answer::TooLarge(text) if text.contains("larger than")),
+            "a comment store past the answer bound was not refused"
+        );
+        assert_eq!(
+            repo.export_comments().unwrap(),
+            before,
+            "a comment import that was refused for its size was written anyway"
+        );
+
+        // What fits is written and answered, and the room it took is given back when the
+        // answer is dropped - not kept at the upper bound it was counted at.
+        let room = Arc::new(HeldBytes::new(MAX_IN_FLIGHT_ANSWERS));
+        let Answer::Body(body) = answer(
+            &repositories,
+            &Ask {
+                method: "PUT",
+                path: "/app/comments",
+                body: &incoming,
+                admin: true,
+                answers: &room,
+            },
+        )
+        .unwrap() else {
+            panic!("a comment import that fits one answer was not answered");
+        };
+        let merged = body.as_bytes().to_vec();
+        assert_eq!(
+            repo.export_comments().unwrap(),
+            merged,
+            "the answer to a comment import is not the table that was written"
+        );
+        assert_eq!(
+            repo.comment_list(None, arche_core::CommentFilter::default())
+                .unwrap()
+                .len(),
+            2,
+            "the request's comment was not merged into the store"
+        );
+        drop(body);
+        let mut whole_room_again = room.watch();
+        assert!(
+            whole_room_again.count(MAX_IN_FLIGHT_ANSWERS),
+            "the room the answer took was not given back"
         );
     }
 }

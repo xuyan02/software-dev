@@ -3,11 +3,11 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 use tokio::process::Command;
 
-/// Bound on a control call: `connect`, `getprop`, `input`, `screencap`, `emu kill`,
-/// `disconnect`. These answer in well under a second; they only take long when the guest is
-/// wedged, and `adb` waits for the remote end with no limit of its own (startup stuck in
-/// system_server, guest OOM, KVM contention), so a deadline checked only *between* polls
-/// never expires and `create()` keeps the container and its port mapping for ever.
+/// Bound on a control call: `connect`, `getprop`, `input`, `screencap`, `shell`. These
+/// answer in well under a second; they only take long when the guest is wedged, and `adb`
+/// waits for the remote end with no limit of its own (startup stuck in system_server, guest
+/// OOM, KVM contention), so a deadline checked only *between* polls never expires and
+/// `create()` keeps the container and its port mapping for ever.
 const CALL_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Bound on installing an APK. On a software-GPU guest the first install runs dexopt for
@@ -17,9 +17,10 @@ const CALL_TIMEOUT: Duration = Duration::from_secs(60);
 /// app may still appear.
 const INSTALL_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 
-/// Bound on the calls `close()` and `Drop` make. They have to give the container back
-/// (memory, cpus, pids and the host port) even when the guest does not answer, so they must
-/// not inherit [`CALL_TIMEOUT`].
+/// Bound on the calls `close()` makes: `emu kill` and `disconnect`. They have to give the
+/// container back (memory, cpus, pids and the host port) even when the guest does not answer,
+/// so they must not inherit [`CALL_TIMEOUT`] - a cleanup that waits a minute for a wedged
+/// adb holds the container, and its port, for that minute.
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(10);
 
 async fn run(args: &[&str], deadline: Duration) -> Result<std::process::Output> {
@@ -190,12 +191,12 @@ pub async fn launch(serial: &str, package: &str) -> Result<()> {
 }
 
 pub async fn emu_kill(serial: &str) -> Result<()> {
-    let _ = run(&["-s", serial, "emu", "kill"], CLOSE_TIMEOUT).await?;
+    run(&["-s", serial, "emu", "kill"], CLOSE_TIMEOUT).await?;
     Ok(())
 }
 
 pub async fn disconnect(serial: &str) -> Result<()> {
-    let _ = run(&["disconnect", serial], CLOSE_TIMEOUT).await?;
+    run(&["disconnect", serial], CLOSE_TIMEOUT).await?;
     Ok(())
 }
 

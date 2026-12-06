@@ -11,6 +11,13 @@ use arche_core::{CommentFilter, Repository, SymbolHash};
 use arche_server::{ServerOptions, serve_with_listener};
 use tempfile::TempDir;
 
+/// The whole transfer chain over HTTP, end to end: a real `arche_client` clones a repository
+/// the server serves, pushes a commit and a comment to it, and a second workspace clones
+/// what landed - then resolves the comment and pushes that, and a third clone reads the
+/// resolution back. It is the only test that runs clone, push and fetch over the transport
+/// `arche serve` actually speaks, so a protocol change that breaks them together fails here
+/// rather than in a hand-written request no client makes; the single-route tests below pin
+/// one rule each.
 #[test]
 fn clones_pushes_and_fetches_over_http() {
     let root = TempDir::new().unwrap();

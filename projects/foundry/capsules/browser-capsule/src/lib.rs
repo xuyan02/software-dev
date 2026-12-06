@@ -28,6 +28,8 @@
 mod cdp;
 mod podman;
 
+use std::collections::HashSet;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 const DEFAULT_IMAGE: &str = "localhost/browser-capsule:1";
@@ -36,16 +38,19 @@ const STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
 /// Upper bound on one readiness probe, so `STARTUP_TIMEOUT` is a bound on `create()`.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 const PAGE_LOAD_TIMEOUT: Duration = Duration::from_secs(30);
-/// Label every container this crate creates carries.
-const MANAGED_LABEL: &str = "browser-capsule.managed=true";
-/// Who owns a container: `{pid}:{token}`. The managed label alone cannot tell a leftover
-/// from a capsule another `create()` is using.
+/// The label every container this crate creates carries, whose value is `true`.
+///
+/// Like [`OWNER_LABEL`] it is the label's key and not a whole `key=value` pair: the value is
+/// given where the label is written ([`build_create_args`]) and where it is filtered on
+/// (`Podman::managed_containers`), so the two constants cannot be used two different ways.
+const MANAGED_LABEL: &str = "browser-capsule.managed";
+/// The label that names who owns a container: `{pid}:{token}`. The managed label alone
+/// cannot tell a leftover from a capsule another `create()` is using.
 const OWNER_LABEL: &str = "browser-capsule.owner";
 
-fn live_tokens() -> &'static std::sync::Mutex<std::collections::HashSet<String>> {
-    static LIVE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
-        std::sync::OnceLock::new();
-    LIVE.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+fn live_tokens() -> &'static Mutex<HashSet<String>> {
+    static LIVE: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    LIVE.get_or_init(|| Mutex::new(HashSet::new()))
 }
 
 fn new_owner() -> String {
@@ -173,7 +178,7 @@ impl BrowserCapsule {
             let name = format!("browser-capsule-{}", &id[..12]);
             let port = free_port()?;
             let owner = new_owner();
-            let args = build_create_args_owned(&name, image, port, &owner);
+            let args = build_create_args(&name, image, port, &owner);
 
             if let Err(error) = podman.create(&args).await {
                 forget_owner(&owner);
@@ -282,19 +287,24 @@ impl Drop for BrowserCapsule {
     }
 }
 
-/// Arguments for the tests; production code passes the owner it registered.
+/// Arguments for the tests, with an owner of their own; production code passes the owner it
+/// registered ([`build_create_args`]).
 #[cfg(test)]
-fn build_create_args(name: &str, image: &str, host_port: u16) -> Vec<String> {
-    build_create_args_owned(name, image, host_port, &new_owner())
+fn create_args_for_test(name: &str, image: &str, host_port: u16) -> Vec<String> {
+    build_create_args(name, image, host_port, &new_owner())
 }
 
-fn build_create_args_owned(name: &str, image: &str, host_port: u16, owner: &str) -> Vec<String> {
+/// The `podman create` arguments of one capsule, with `owner` written as its label.
+///
+/// This is the one place the two labels are written: the managed one the listing filters on
+/// and the owner one it reads back.
+fn build_create_args(name: &str, image: &str, host_port: u16, owner: &str) -> Vec<String> {
     vec![
         "create".to_string(),
         "--name".to_string(),
         name.to_string(),
         "--label".to_string(),
-        MANAGED_LABEL.to_string(),
+        format!("{MANAGED_LABEL}=true"),
         "--label".to_string(),
         format!("{OWNER_LABEL}={owner}"),
         "--cap-drop".to_string(),
@@ -377,7 +387,7 @@ mod tests {
 
     #[test]
     fn build_args_have_isolation_and_cdp_port() {
-        let args = build_create_args("browser-capsule-test", DEFAULT_IMAGE, 1234);
+        let args = create_args_for_test("browser-capsule-test", DEFAULT_IMAGE, 1234);
         let joined = args.join(" ");
         assert!(joined.contains("--cap-drop ALL"));
         assert!(joined.contains("--security-opt no-new-privileges"));
@@ -386,6 +396,16 @@ mod tests {
         assert!(joined.contains("--cpus 2"));
         assert!(joined.contains("--shm-size 1g"));
         assert!(joined.contains("127.0.0.1:1234:9223"));
+        // The labels are written from the key constants, so the listing that filters on the
+        // managed one and reads the owner one sees exactly what `create` wrote.
+        assert!(
+            joined.contains("--label browser-capsule.managed=true"),
+            "{joined}"
+        );
+        assert!(
+            joined.contains("--label browser-capsule.owner="),
+            "{joined}"
+        );
         assert_eq!(args.last().unwrap(), DEFAULT_IMAGE);
     }
 }
