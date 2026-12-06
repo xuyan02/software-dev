@@ -128,6 +128,11 @@ fn floats_round_trip_as_floats() {
     assert_eq!(one, Value::number(1.0));
     assert_eq!(one.as_i64(), Some(1));
     assert_eq!(one.as_f64(), Some(1.0));
+
+    // Equal values keep their own representation, so they write different JSON: what
+    // `from_json` built stays `1.0`, and what `Value::number` normalized writes `1`.
+    assert_eq!(one.to_json().unwrap(), json!(1.0));
+    assert_eq!(Value::number(1.0).to_json().unwrap(), json!(1));
 }
 
 #[test]

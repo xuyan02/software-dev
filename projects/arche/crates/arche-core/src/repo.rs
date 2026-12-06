@@ -479,18 +479,21 @@ impl std::error::Error for NoSuchRepository {}
 ///
 /// This is the vocabulary of the field table in this module (`doc_field_kind`): a caller that
 /// reads or writes one documented field asks which kind it is, and then uses the matching
-/// representation - a child document object for [`DocFieldKind::List`],
-/// [`DocFieldKind::ParagraphList`] and [`DocFieldKind::Mermaid`], the scalar text on the object
-/// itself for [`DocFieldKind::Text`], and the inline topic list on the object itself for
-/// [`DocFieldKind::TopicList`].
+/// representation. Every kind but [`DocFieldKind::TopicList`] is a child document object: the
+/// owner keeps the hash of that object in the field, and the document object carries the
+/// content. A topic list is written inline on the owner and has no document object at all.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DocFieldKind {
-    /// Scalar text stored on the object itself (for example `position`); it has no document
-    /// object of its own.
+    /// One text block: the field is an `ObjectHash` pointing at a `DocumentText` child (for
+    /// example `position`), created by `set_document_text`. It is not scalar text on the owner.
     Text,
-    /// An ordered list of text items, stored as a `DocumentList` whose items are document texts.
+    /// An ordered list of text items: the field points at a `DocumentList` whose items are
+    /// `DocumentText` children.
     List,
-    /// Paragraph text, stored as a `DocumentParagraphList` of document texts.
+    /// An ordered list of document blocks: the field points at a `DocumentParagraphList` whose
+    /// items are text paragraphs (`DocumentText`) and the `DocumentTopic`, `DocumentCode`,
+    /// `DocumentHtml` and `DocumentImage` blocks (for example `narrative`; an older record can
+    /// still hold a `DocumentList` as an item).
     ParagraphList,
     /// An inline `TopicList` on the object itself: titled sections, each with a paragraph body
     /// and an optional image (for example `usage`). It has no document container, which is why

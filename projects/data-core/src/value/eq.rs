@@ -74,9 +74,17 @@ fn numbers_equal(left: KindRef<'_>, right: KindRef<'_>) -> bool {
 impl PartialEq for Value {
     /// Structural (value) equality. Two separately allocated strings, arrays or
     /// objects are equal when their contents are equal; integers and integral
-    /// floats denoting the same number are equal. This matches the `as_*`
-    /// accessors and `to_json`/`from_json`, so a `Value` can be used as a
-    /// content key in maps and sets.
+    /// floats denoting the same number are equal, as the `as_*` accessors read
+    /// them.
+    ///
+    /// Equality ignores how a number is represented, and the JSON boundary keeps
+    /// the representation: [`crate::Value::from_json`] stores an integral JSON float
+    /// as a float so that `to_json` can reproduce it. Equal values can therefore
+    /// write different JSON (`1` and `1.0` are one value here and two numbers
+    /// there). That is what lets a `Value` be a content key in maps and sets - one
+    /// key for the one number - and it means the key kept for equal values decides
+    /// what is written: a map keeps the key it stored first, and writing that key
+    /// emits its representation.
     fn eq(&self, other: &Self) -> bool {
         if self.0 == other.0 {
             return true;

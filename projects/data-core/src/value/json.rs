@@ -62,6 +62,11 @@ impl Value {
     /// Build a value from its JSON form.
     ///
     /// Fails for input nested deeper than [`MAX_DEPTH`]; see [`Value::to_json`].
+    ///
+    /// An integral JSON float is kept as a float, so [`Value::to_json`] reproduces it rather
+    /// than writing an integer for it. Equality ignores that difference (an integral float
+    /// equals the integer it denotes, see `value/eq.rs`), so equal values can write different
+    /// JSON.
     pub fn from_json(value: &JsonValue) -> Result<Value, ValueError> {
         Self::from_json_at(value, 0)
     }
@@ -95,9 +100,12 @@ impl Value {
                     // to the integer `1`, and `to_json` would then write `1` where the input
                     // held `1.0` - two different JSON numbers. This is the same fidelity rule
                     // that refuses a `u64` above `i64::MAX`: a boundary may not change the
-                    // value it carries. Equality and hashing still treat an integral float and
-                    // the integer it denotes as the same number (`value/eq.rs`), so keeping
-                    // the representation does not change what the value is.
+                    // value it carries. Equality and hashing ignore the representation (an
+                    // integral float equals the integer it denotes, see `value/eq.rs`), so
+                    // equal values can now write different JSON - `1` and `1.0` are one value
+                    // here and two numbers there. A caller that deduplicates values by equality
+                    // and then writes the retained one writes whichever representation that
+                    // value carries.
                     return Ok(Value::heap(HeapKind::Float(value)));
                 }
                 Err(ValueError::NonFiniteNumber)

@@ -1116,7 +1116,7 @@ pub struct DocumentParagraphList {
     qname: SymbolHash,
     name: SymbolHash,
     parent: SymbolHash,     // owner object qname
-    items: Vec<ObjectHash>, // DocumentText | DocumentList | DocumentTopic | DocumentCode | DocumentMermaid | DocumentHtml
+    items: Vec<ObjectHash>, // DocumentText | DocumentTopic | DocumentCode | DocumentHtml | DocumentImage (an older record can hold a DocumentList)
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
