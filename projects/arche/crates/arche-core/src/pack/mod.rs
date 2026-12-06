@@ -590,9 +590,11 @@ pub fn records_of(path: &Path) -> Result<Option<Vec<RecordAt>>> {
 /// at a time as it is copied. The peak a rewrite costs is therefore the name of the record
 /// set and its index, not the bytes it holds.
 ///
-/// The one loose record that is held whole is a symbol ([`PackKind::Symbol`]), whose name is
-/// the hash of its text; every other record - loose or packed - is read and hashed a piece at
-/// a time, so a single large record does not become a copy of itself here.
+/// The loose records held whole are a symbol ([`PackKind::Symbol`]), whose name is the hash of
+/// its text, and a pack ([`PackKind::Pack`]), whose name is the name of the record set it holds
+/// rather than the hash of its bytes, so it is judged by decoding it - and decoding needs the
+/// file whole. Every other record - loose or packed - is read and hashed a piece at a time, so
+/// a single large record does not become a copy of itself here.
 pub struct PackWriter<W: Write> {
     target: W,
     indexed: bool,
