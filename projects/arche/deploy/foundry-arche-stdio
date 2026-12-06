@@ -40,6 +40,9 @@ set -eu
 # terminal, and a long value lets a client fill the log. The server reduces
 # client messages the same way before they reach a line
 # (crates/arche-server/src/stdio.rs).
+
+# >>> The checks the deploy test runs (deploy/tests/arche-stdio-args.sh sources this
+# >>> block verbatim, so a change to the rules below is a change to what that case runs).
 loggable() {
     # <tab>, <CR> and <LF> become spaces (they end or shift the record), the rest
     # of the control range is dropped, and the value is capped.
@@ -55,6 +58,53 @@ warn() {
     fi
 }
 
+# The one command this account runs is `arche serve --stdio --root <path>`.
+#
+# Which repository a session names, from the command line sshd put in
+# `SSH_ORIGINAL_COMMAND`: this prints the repository name and returns 0 when it is this
+# key's repository, and refuses with the message and the status the session gets
+# otherwise (64: not the one command this account runs, 77: not this key's repository).
+# It is a function so that the rules can be run without sshd -
+# `deploy/tests/arche-stdio-args.sh` sources this block and feeds it the strings a
+# session would carry - and it prints nothing but the repository name, so the caller
+# owns what else the session writes.
+#
+# The path is not split into shell words here. `set -- $original` split it at its
+# spaces - a repository root with a space in it is what install.sh accepts and
+# deploy/README.md documents - and expanded `*`, `?` and `[` against the service
+# account's working directory, so the value compared against the allowlist was
+# neither what the client sent nor a path. The words before the path are a fixed
+# prefix, so what follows it is the path, byte for byte. The client hands the path over
+# as one argument and quotes nothing (`crates/arche-client/src/transport/ssh.rs`,
+# `remote_root_arg`), so this is the same value on both sides: a quoted path is a
+# different value here and is refused, and the client never sends one.
+arche_stdio_repository() {
+    command_line=$1
+    root=$2
+    key_repository=$3
+    requested=""
+    case "$command_line" in
+        "arche serve --stdio --root "*) requested=${command_line#"arche serve --stdio --root "} ;;
+    esac
+    if [ -z "$requested" ]; then
+        warn "unsupported command: $command_line"
+        return 64
+    fi
+
+    case "$requested" in
+        "$root"/*) repo=${requested#"$root"/} ;;
+        /*) repo=${requested#/} ;;
+        *) repo=$requested ;;
+    esac
+
+    if [ "$repo" != "$key_repository" ]; then
+        warn "repository not allowed: $requested (this key is for '$key_repository')"
+        return 77
+    fi
+    printf '%s\n' "$repo"
+}
+# <<< end of the checks the deploy test runs
+
 repos_root=${1:-}
 allowed_repo=${2:-}
 mode=${3:-}
@@ -64,33 +114,7 @@ if [ -z "$repos_root" ] || [ -z "$allowed_repo" ]; then
 fi
 
 original=${SSH_ORIGINAL_COMMAND:-}
-# The one command this account runs is `arche serve --stdio --root <path>`.
-#
-# The path is not split into shell words here. `set -- $original` split it at its
-# spaces - a repository root with a space in it is what install.sh accepts and
-# deploy/README.md documents - and expanded `*`, `?` and `[` against the service
-# account's working directory, so the value compared against the allowlist was
-# neither what the client sent nor a path. The words before the path are a fixed
-# prefix, so what follows it is the path, byte for byte.
-requested=""
-case "$original" in
-    "arche serve --stdio --root "*) requested=${original#"arche serve --stdio --root "} ;;
-esac
-if [ -z "$requested" ]; then
-    warn "unsupported command: $original"
-    exit 64
-fi
-
-case "$requested" in
-    "$repos_root"/*) repo=${requested#"$repos_root"/} ;;
-    /*) repo=${requested#/} ;;
-    *) repo=$requested ;;
-esac
-
-if [ "$repo" != "$allowed_repo" ]; then
-    warn "repository not allowed: $requested (this key is for '$allowed_repo')"
-    exit 77
-fi
+repo=$(arche_stdio_repository "$original" "$repos_root" "$allowed_repo") || exit $?
 
 # The server opens the repository with `Repository::open`, which needs `.arche/`:
 # judge the directory the way it will be used, the same way the control plane does

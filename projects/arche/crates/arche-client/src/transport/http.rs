@@ -3,11 +3,29 @@
 use std::fs;
 use std::io::Read;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use arche_core::pack::encode_bundle;
 use arche_core::protocol::{BRANCH_NOT_FOUND, listing_cursor};
 use arche_core::{CommitHash, Repository};
+
+use crate::fetch::FetchTransfer;
+use crate::fetch::fetch_over;
+use crate::push::build_push_bundle;
+use crate::push::push_failure;
+use crate::push::record_pushed_refs;
+use crate::transport::Failure;
+use crate::transport::MAX_ERROR_BODY;
+use crate::transport::MAX_LISTING_BODY;
+use crate::transport::MAX_RESPONSE_BODY;
+use crate::transport::MAX_SOURCE_BODY;
+use crate::transport::RecordListing;
+use crate::transport::ServerBusy;
+use crate::transport::Transport;
+use crate::transport::listed_refs;
+use crate::transport::listing_path;
+use crate::transport::retry_while_busy;
 
 /// Send one request, trying it again while the server answers that it is busy.
 ///
@@ -76,12 +94,22 @@ fn busy_answer(response: reqwest::blocking::Response, what: &str) -> anyhow::Err
 }
 
 pub(crate) fn http_push(repo: &Repository, url: &str, force: bool) -> Result<()> {
+    http_push_with(repo, url, force, HTTP_BOUNDS)
+}
+
+/// [`http_push`] with the waits a request is given named ([`HttpBounds`]).
+///
+/// The bound is a parameter so that the case which proves it is a bound - a peer that
+/// accepts the connection and answers nothing - ends in seconds instead of waiting the
+/// production value out ([`http_client_with`]); the command itself always passes
+/// [`HTTP_BOUNDS`].
+fn http_push_with(repo: &Repository, url: &str, force: bool, bounds: HttpBounds) -> Result<()> {
     let bundle = build_push_bundle(repo, force)?;
     let body = encode_bundle(&bundle);
     let base = url.trim_end_matches('/');
     // One client for the whole push: the bundle and the comment store are two
     // requests to the same host, and a client per request would hand shake twice.
-    let client = http_client(url)?;
+    let client = http_client_with(url, bounds)?;
     let response = send_with_busy_retry(client.post(format!("{base}/push")).body(body), "push")?;
     if !response.status().is_success() {
         let status = response.status();
@@ -194,14 +222,17 @@ struct HttpTransport {
 }
 
 impl HttpTransport {
-    pub(crate) fn new(url: &str) -> Result<Self> {
+    /// The transport around one client for the whole transfer, built with the waits
+    /// above (`bounds`, [`HTTP_BOUNDS`] for a command and a test's own for the case that
+    /// pins them).
+    fn new(url: &str, bounds: HttpBounds) -> Result<Self> {
         Ok(Self {
             base: url.trim_end_matches('/').to_owned(),
             // One client for the whole transfer: every listing page, record, ref,
             // source and comment read of a fetch is a request to the same host, and
             // the pool plus the credential decision made for it
             // ([`authorization_for`]) are what the whole transfer shares.
-            client: http_client(url)?,
+            client: http_client_with(url, bounds)?,
         })
     }
 }
@@ -255,7 +286,18 @@ pub(crate) fn http_fetch(
     url: &str,
     branch: Option<&str>,
 ) -> Result<FetchTransfer> {
-    let mut transport = HttpTransport::new(url)?;
+    http_fetch_with(repo, url, branch, HTTP_BOUNDS)
+}
+
+/// [`http_fetch`] with the waits a request is given named ([`HttpBounds`]), as
+/// [`http_push_with`] has them.
+fn http_fetch_with(
+    repo: &Repository,
+    url: &str,
+    branch: Option<&str>,
+    bounds: HttpBounds,
+) -> Result<FetchTransfer> {
+    let mut transport = HttpTransport::new(url, bounds)?;
     fetch_over(repo, branch, &mut transport)
 }
 
@@ -345,15 +387,69 @@ fn refs_failure(response: reqwest::blocking::Response, failure: Failure) -> Stri
     format!("HTTP {status}: {reason}")
 }
 
+/// How long building a connection to the remote may take before the request is given up.
+///
+/// Without it a host that does not answer - a blackholed address, a SYN dropped in the
+/// middle - is left to the kernel's TCP retransmission timeout, and this command waits for
+/// as long as the network decides. The value is the one the ssh transport gives `ssh`'s
+/// `ConnectTimeout` (`SSH_CONNECT_TIMEOUT_SECS`), so both transports give up on an
+/// unreachable host at the same point.
+const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How long one request may take, from the connect to the last byte of the answer.
+///
+/// `reqwest`'s blocking client has no read timeout of its own, and a request without one
+/// is a wait whose length the other end decides: a server that accepts the connection and
+/// then says nothing - `arche serve` stuck on the repository lock or a hung mount, a proxy
+/// that keeps the connection open and forwards nothing, a half-open connection a NAT left
+/// behind - keeps `arche fetch` / `arche push` waiting until something else ends it, or
+/// forever when the command runs by hand.
+///
+/// The value has to be read against the largest thing the two sides exchange, one whole
+/// push bundle: [`MAX_RESPONSE_BODY`], the same 128 MiB bound the server puts on a request
+/// body (`MAX_REQUEST_BODY`). A request at the top of that range over a link that still
+/// works has to fit, so this is not a "small answer" value - four minutes is ~4.5 Mbit/s
+/// for the whole bundle, slow but working; below that the peer has stopped moving bytes
+/// rather than merely being slow. It also has to fit under `agentd`'s fallback of five
+/// minutes without output, the same bound the ssh transport's session watchdog picks
+/// (`SSH_SESSION_STALL_TIMEOUT`): the client ending with a sentence that names the timeout
+/// is what an agent can act on, while being killed by the fallback leaves nothing to read.
+/// `progress.rs`'s 30-second heartbeat keeps the fallback away from a transfer that is
+/// working, and a peer that stopped answering writes nothing at all.
+const HTTP_RESPONSE_TIMEOUT: Duration = Duration::from_secs(240);
+
+/// The two waits one HTTP request gets: a connection ([`HTTP_CONNECT_TIMEOUT`]) and the
+/// whole answer ([`HTTP_RESPONSE_TIMEOUT`]).
+///
+/// Named as a pair so that the production values are decided in one place, and so that
+/// [`http_fetch_with`] / [`http_push_with`] can be handed a pair of a test's own: the case
+/// that pins the bound must end in seconds, and it must do that without lowering the bound
+/// a real deployment gets.
+#[derive(Clone, Copy)]
+struct HttpBounds {
+    connect: Duration,
+    response: Duration,
+}
+
+/// The waits every request this client makes gets ([`HttpBounds`]).
+const HTTP_BOUNDS: HttpBounds = HttpBounds {
+    connect: HTTP_CONNECT_TIMEOUT,
+    response: HTTP_RESPONSE_TIMEOUT,
+};
+
 /// The client every request to `url` is made with, and the one place the
 /// `Authorization` header is decided ([`authorization_for`]).
+///
+/// It waits at most `bounds` for a connection and for the answer ([`HttpBounds`];
+/// [`HTTP_BOUNDS`] is what a command passes, a shorter pair is what the case that pins
+/// the bound passes).
 ///
 /// A client that cannot be built is an error and not a client without the header:
 /// the fallback this used to be dropped the token silently, and every request of
 /// the command then answered `401` with nothing saying the credential never left
 /// this process. The credential itself is read by [`bearer_token`], which applies
 /// the same rule to a token that could not be read.
-fn http_client(url: &str) -> Result<reqwest::blocking::Client> {
+fn http_client_with(url: &str, bounds: HttpBounds) -> Result<reqwest::blocking::Client> {
     let mut headers = reqwest::header::HeaderMap::new();
     if let Some(token) = bearer_token()? {
         let token_host = token.host.as_deref();
@@ -367,6 +463,8 @@ fn http_client(url: &str) -> Result<reqwest::blocking::Client> {
         }
     }
     reqwest::blocking::Client::builder()
+        .connect_timeout(bounds.connect)
+        .timeout(bounds.response)
         .default_headers(headers)
         .build()
         .with_context(|| format!("http: build the client for {url}"))
@@ -542,23 +640,6 @@ fn split_host_port(configured: &str) -> Option<(&str, Option<u16>)> {
         None => Some((configured, None)),
     }
 }
-
-use crate::fetch::FetchTransfer;
-use crate::fetch::fetch_over;
-use crate::push::build_push_bundle;
-use crate::push::push_failure;
-use crate::push::record_pushed_refs;
-use crate::transport::Failure;
-use crate::transport::MAX_ERROR_BODY;
-use crate::transport::MAX_LISTING_BODY;
-use crate::transport::MAX_RESPONSE_BODY;
-use crate::transport::MAX_SOURCE_BODY;
-use crate::transport::RecordListing;
-use crate::transport::ServerBusy;
-use crate::transport::Transport;
-use crate::transport::listed_refs;
-use crate::transport::listing_path;
-use crate::transport::retry_while_busy;
 
 /// The token this command was given, from the environment or from the first of the
 /// files that has one.
@@ -919,5 +1000,66 @@ mod tests {
             "{message}"
         );
         assert!(message.contains("cannot be read"), "{message}");
+    }
+
+    /// A peer that accepts the connection and then says nothing is the wait this
+    /// transport used to leave to the other end of it: both directions of a transfer
+    /// have to end within their bound, with an error that names the timeout.
+    ///
+    /// The bounds are the test's own ([`HttpBounds`]), short enough that the case is
+    /// over in seconds. What it pins is that a request is bounded at all and that the
+    /// bound is the one this client builds into the request; that the production values
+    /// are [`HTTP_RESPONSE_TIMEOUT`] this many seconds is the constants above, not
+    /// something a test can afford to wait for.
+    #[test]
+    fn a_peer_that_accepts_and_says_nothing_ends_the_fetch_and_the_push() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a local listener");
+        let address = listener.local_addr().expect("the listener's address");
+        // Accept and hold: the TCP handshake succeeds and no byte of an answer follows,
+        // which is what a server that stopped moving bytes looks like from here. The
+        // thread ends with the process, and the connections it holds with it.
+        std::thread::spawn(move || {
+            let mut held = Vec::new();
+            for stream in listener.incoming() {
+                match stream {
+                    Ok(stream) => held.push(stream),
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let directory = tempfile::tempdir().expect("a temporary directory");
+        let repo = Repository::init(directory.path()).expect("init the repository");
+        let url = format!("http://{address}");
+        let bounds = HttpBounds {
+            connect: Duration::from_secs(1),
+            response: Duration::from_secs(1),
+        };
+
+        let started = std::time::Instant::now();
+        let fetched = http_fetch_with(&repo, &url, None, bounds);
+        let pushed = http_push_with(&repo, &url, false, bounds);
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "the two requests took {elapsed:?}, more than the bound they were given"
+        );
+
+        let error = match fetched {
+            Ok(_) => panic!("a fetch against a peer that answers nothing returned a transfer"),
+            Err(error) => error,
+        };
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("timed out"),
+            "the fetch error does not name the timeout: {message}"
+        );
+
+        let error = pushed.expect_err("a push against a peer that answers nothing succeeded");
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("timed out"),
+            "the push error does not name the timeout: {message}"
+        );
     }
 }
