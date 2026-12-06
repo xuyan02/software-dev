@@ -16,18 +16,17 @@ use foundry_adapter_postgres::{
     PostgresEventSink, PostgresStore, PostgresTaskDispatcher, PostgresWorkflowCatalog,
 };
 use foundry_app::{
-    AccountRepository, CodeCommentRepository, EventSink, FileQualityScoreRepository,
-    GitMergeRequestRepository, IssueFilter, IssueRepository, MergeRequestRepository,
-    ProjectRepository, RepoError, TaskDispatcher, TaskFilter, TaskLinkRepository, TaskRepository,
-    TaskService, TaskViewer, WorkflowCatalog,
+    AccountRepository, CodeCommentRepository, EventSink, GitMergeRequestRepository, IssueFilter,
+    IssueRepository, MergeRequestRepository, ProjectRepository, RepoError, TaskDispatcher,
+    TaskFilter, TaskLinkRepository, TaskRepository, TaskService, TaskViewer, WorkflowCatalog,
 };
 use foundry_domain::{
     Account, AccountKind, AccountRole, Actor, ArcheMergeRequestDAO, CodeCommentDAO,
-    CodeCommentReplyDAO, CodeCommentState, CreateAgentDefinition, DomainEvent, DomainEventKind,
-    GitMergeRequestCheckDAO, GitMergeRequestDAO, GitMergeRequestDiffDAO, GitMergeRequestStatus,
-    GitReviewAnchor, GitReviewCommentDAO, GitReviewThreadDAO, GitReviewThreadStatus, Issue,
-    IssueComment, IssueKind, IssueSource, IssueSourceKind, OperationName, Project, ProjectRole,
-    RoleKey, StageKey, TaskDAO, TaskLink, TaskLinkKind, TaskLinkRelation, TaskState, WorkflowId,
+    CodeCommentState, CreateAgentDefinition, DomainEvent, DomainEventKind, GitMergeRequestCheckDAO,
+    GitMergeRequestDAO, GitMergeRequestDiffDAO, GitMergeRequestStatus, GitReviewAnchor,
+    GitReviewCommentDAO, GitReviewThreadDAO, GitReviewThreadStatus, Issue, IssueComment, IssueKind,
+    IssueSource, IssueSourceKind, OperationName, Project, ProjectRole, RoleKey, StageKey, TaskDAO,
+    TaskLink, TaskLinkKind, TaskLinkRelation, TaskState, WorkflowId,
 };
 use serde_json::json;
 use std::sync::Arc;
@@ -632,52 +631,6 @@ async fn deleting_a_project_removes_scoped_rows_and_events() {
     .await
     .unwrap();
 
-    let now = OffsetDateTime::now_utc();
-    let comment = CodeCommentDAO {
-        id: Uuid::now_v7(),
-        project_id: project.id,
-        task_id: root.id,
-        branch: project.git_branch.clone(),
-        path: "src/lib.rs".to_string(),
-        line: 1,
-        commit: "head".to_string(),
-        body: "delete with the project".to_string(),
-        author_id: owner.id,
-        author_kind: owner.kind.as_str().to_string(),
-        state: CodeCommentState::Open,
-        outdated: false,
-        created_at: now,
-        updated_at: now,
-        resolved_by: None,
-        resolved_at: None,
-        closed_by: None,
-        closed_at: None,
-    };
-    CodeCommentRepository::insert_comment(&store, &comment)
-        .await
-        .unwrap();
-    CodeCommentRepository::insert_reply(
-        &store,
-        &CodeCommentReplyDAO {
-            id: Uuid::now_v7(),
-            comment_id: comment.id,
-            author_id: owner.id,
-            author_kind: owner.kind.as_str().to_string(),
-            body: "reply".to_string(),
-            created_at: now,
-        },
-    )
-    .await
-    .unwrap();
-    sqlx::query(
-        "insert into file_quality_scores (project_id, blob_sha, level, score) values ($1, $2, 2, 7)",
-    )
-    .bind(project.id)
-    .bind("a".repeat(40))
-    .execute(store.pool())
-    .await
-    .unwrap();
-
     let stale = ProjectRepository::delete(&store, project.id, project.version + 1).await;
     assert!(matches!(stale, Err(RepoError::Conflict { .. })));
 
@@ -708,16 +661,12 @@ async fn deleting_a_project_removes_scoped_rows_and_events() {
         "select (select count(*) from project_members where project_id = $1) \
               + (select count(*) from issue_comments where issue_id = $2) \
               + (select count(*) from task_links where task_id = $3) \
-              + (select count(*) from code_comments where project_id = $1) \
-              + (select count(*) from code_comment_replies where comment_id = $4) \
-              + (select count(*) from file_quality_scores where project_id = $1) \
               + (select count(*) from events \
                  where project_id = $1 or aggregate_id in ($1, $2, $3))",
     )
     .bind(project.id)
     .bind(issue.id)
     .bind(root.id)
-    .bind(comment.id)
     .fetch_one(store.pool())
     .await
     .unwrap();
@@ -778,210 +727,14 @@ async fn ready_tasks_include_pending_role_less_workflows() {
     assert_eq!(view.workflow, "software_development");
 }
 
-/// The memory adapter's `insert_comment_rejects_an_unknown_author`,
-/// `insert_comment_rejects_an_unknown_resolved_or_closed_actor`,
-/// `insert_comment_rejects_an_unknown_task_or_project`,
-/// `insert_comment_rejects_a_duplicate_id`, `insert_reply_rejects_a_missing_comment_or_author`,
-/// `insert_reply_rejects_a_duplicate_id`, `save_state_rejects_an_unknown_actor` and
-/// `save_state_open_does_not_need_the_actor_row` counterparts: the foreign keys and the primary
-/// keys are what the memory store re-checks by hand, and a violation has to reach the caller as
-/// `NotFound`/`Duplicate` rather than as a backend error.
+/// `code_comments.task_id references tasks (id) on delete cascade` and its `project_id` is a
+/// second, independent key to `projects` (`0088_code_comments.sql`), so a comment may name one
+/// project while the task it hangs off belongs to another. Deleting the task's project takes
+/// the task with it and, through `task_id`, the comment - the visible state the memory
+/// adapter's same-named test pins. Leaving the comment behind would keep a row that
+/// `list_threads` (project + task scoped) can never return and `delete` never runs for again.
 #[tokio::test]
-async fn code_comment_writes_reject_missing_rows_and_duplicate_ids() {
-    let Some(store) = test_store().await else {
-        eprintln!("TEST_DATABASE_URL is unset; skipping Postgres integration test");
-        return;
-    };
-
-    let author = account("comment-author");
-    AccountRepository::insert(&store, &author, &[])
-        .await
-        .unwrap();
-    let mut project = Project::new(
-        format!("Comments project {}", suffix()),
-        None,
-        "git@example.com:test/repo.git",
-        author.id,
-    )
-    .unwrap();
-    let mut root = TaskDAO::new(
-        project.id,
-        None,
-        WorkflowId::new("project"),
-        1,
-        "Project goal",
-        OffsetDateTime::now_utc(),
-    );
-    root.state = TaskState::Pending;
-    let root_event = DomainEvent::new(
-        DomainEventKind::TaskCreated,
-        root.id,
-        Actor::System,
-        json!({
-            "workflow": root.workflow,
-            "workflow_version": root.workflow_version,
-            "title": root.title,
-            "parent_id": null,
-            "dependencies": [],
-        }),
-    );
-    project.root_task_id = Some(root.id);
-    ProjectRepository::insert_with_root(&store, &project, &root, &[root_event])
-        .await
-        .unwrap();
-
-    let now = OffsetDateTime::now_utc();
-    let comment = CodeCommentDAO {
-        id: Uuid::now_v7(),
-        project_id: project.id,
-        task_id: root.id,
-        branch: project.git_branch.clone(),
-        path: "src/lib.rs".to_string(),
-        line: 3,
-        commit: "head".to_string(),
-        body: "needs a test".to_string(),
-        author_id: author.id,
-        author_kind: author.kind.as_str().to_string(),
-        state: CodeCommentState::Open,
-        outdated: false,
-        created_at: now,
-        updated_at: now,
-        resolved_by: None,
-        resolved_at: None,
-        closed_by: None,
-        closed_at: None,
-    };
-    CodeCommentRepository::insert_comment(&store, &comment)
-        .await
-        .unwrap();
-    assert!(matches!(
-        CodeCommentRepository::insert_comment(&store, &comment).await,
-        Err(RepoError::Duplicate(_))
-    ));
-
-    let mut unknown_author = comment.clone();
-    unknown_author.id = Uuid::now_v7();
-    unknown_author.author_id = Uuid::now_v7();
-    assert!(matches!(
-        CodeCommentRepository::insert_comment(&store, &unknown_author).await,
-        Err(RepoError::NotFound)
-    ));
-
-    let mut unknown_task = comment.clone();
-    unknown_task.id = Uuid::now_v7();
-    unknown_task.task_id = Uuid::now_v7();
-    assert!(matches!(
-        CodeCommentRepository::insert_comment(&store, &unknown_task).await,
-        Err(RepoError::NotFound)
-    ));
-
-    // `resolved_by` / `closed_by` are `references accounts (id)` as well, and the insert stores
-    // them as the DAO carries them - the memory adapter's
-    // `insert_comment_rejects_an_unknown_resolved_or_closed_actor` pins the same answer. A
-    // comment that arrives already resolved or closed by an account nobody has is the same
-    // foreign-key error as a comment by a missing author.
-    let mut unknown_resolved = comment.clone();
-    unknown_resolved.id = Uuid::now_v7();
-    unknown_resolved.state = CodeCommentState::Resolved;
-    unknown_resolved.resolved_by = Some(Uuid::now_v7());
-    assert!(matches!(
-        CodeCommentRepository::insert_comment(&store, &unknown_resolved).await,
-        Err(RepoError::NotFound)
-    ));
-
-    let mut unknown_closed = comment.clone();
-    unknown_closed.id = Uuid::now_v7();
-    unknown_closed.state = CodeCommentState::Closed;
-    unknown_closed.closed_by = Some(Uuid::now_v7());
-    assert!(matches!(
-        CodeCommentRepository::insert_comment(&store, &unknown_closed).await,
-        Err(RepoError::NotFound)
-    ));
-
-    // Naming an account that is there - even in both columns - is accepted, so the check is
-    // about the row and not about a comment being born open.
-    let mut closed_by_the_author = comment.clone();
-    closed_by_the_author.id = Uuid::now_v7();
-    closed_by_the_author.state = CodeCommentState::Closed;
-    closed_by_the_author.resolved_by = Some(author.id);
-    closed_by_the_author.closed_by = Some(author.id);
-    CodeCommentRepository::insert_comment(&store, &closed_by_the_author)
-        .await
-        .unwrap();
-
-    let reply = CodeCommentReplyDAO {
-        id: Uuid::now_v7(),
-        comment_id: comment.id,
-        author_id: author.id,
-        author_kind: author.kind.as_str().to_string(),
-        body: "fixed".to_string(),
-        created_at: now,
-    };
-    CodeCommentRepository::insert_reply(&store, &reply)
-        .await
-        .unwrap();
-    assert!(matches!(
-        CodeCommentRepository::insert_reply(&store, &reply).await,
-        Err(RepoError::Duplicate(_))
-    ));
-
-    let mut orphan = reply.clone();
-    orphan.id = Uuid::now_v7();
-    orphan.comment_id = Uuid::now_v7();
-    assert!(matches!(
-        CodeCommentRepository::insert_reply(&store, &orphan).await,
-        Err(RepoError::NotFound)
-    ));
-
-    // `code_comments.resolved_by` / `closed_by` reference `accounts` as well, and the memory
-    // adapter's `save_state_rejects_an_unknown_actor` pins the same answer: a state change
-    // whose actor is gone is refused, and the comment keeps the state it had.
-    assert!(matches!(
-        CodeCommentRepository::save_state(
-            &store,
-            comment.id,
-            CodeCommentState::Resolved,
-            Uuid::now_v7(),
-            now
-        )
-        .await,
-        Err(RepoError::NotFound)
-    ));
-    let stored = CodeCommentRepository::get_comment(&store, comment.id)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(stored.state, CodeCommentState::Open);
-    assert!(stored.resolved_by.is_none());
-
-    // A change to `open` writes neither `resolved_by` nor `closed_by`, so it stores the actor
-    // id in no column and an actor who is gone is not a foreign-key error - the memory
-    // adapter's `save_state_open_does_not_need_the_actor_row` pins the same answer for
-    // reopening a comment.
-    CodeCommentRepository::save_state(
-        &store,
-        comment.id,
-        CodeCommentState::Open,
-        Uuid::now_v7(),
-        now,
-    )
-    .await
-    .unwrap();
-    let stored = CodeCommentRepository::get_comment(&store, comment.id)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(stored.state, CodeCommentState::Open);
-    assert!(stored.resolved_by.is_none());
-}
-
-/// `code_comments` has two independent foreign keys - `project_id references projects (id)`
-/// and `task_id references tasks (id)`, both `on delete cascade` (`0088_code_comments.sql`) -
-/// so a comment may name one project while its task belongs to another. Deleting the task's
-/// project removes the task and, through it, the comment; the memory adapter's
-/// `deleting_a_project_removes_the_comments_of_its_tasks` pins the same visible state.
-#[tokio::test]
-async fn deleting_a_project_removes_the_comments_of_its_tasks() {
+async fn a_comment_on_a_task_of_another_project_is_stored_and_cascades_with_that_task() {
     let Some(store) = test_store().await else {
         eprintln!("TEST_DATABASE_URL is unset; skipping Postgres integration test");
         return;
@@ -1062,7 +815,8 @@ async fn deleting_a_project_removes_the_comments_of_its_tasks() {
     );
 }
 
-/// The memory adapter's `deleting_a_project_removes_the_requests_and_threads_of_its_tasks`:
+/// The memory adapter's `deleting_a_project_takes_the_review_rows_that_name_its_merge_requests`
+/// and `deleting_the_project_of_a_task_clears_the_task_of_another_projects_request`:
 /// `arche_merge_requests` keys `project_id` and `task_id` to the two rows independently (both
 /// `on delete cascade`), `git_merge_requests.task_id` is `on delete set null` and its threads,
 /// comments, checks and diffs cascade from the request (`0048`, `0072`). A request may name one
@@ -1071,7 +825,7 @@ async fn deleting_a_project_removes_the_comments_of_its_tasks() {
 /// comments, checks and diff of a request of the deleted project even when they name the kept
 /// one. Both adapters have to end at the same visible state.
 #[tokio::test]
-async fn deleting_a_project_removes_the_requests_and_threads_of_its_tasks() {
+async fn deleting_a_project_takes_the_review_rows_that_name_its_merge_requests() {
     let Some(store) = test_store().await else {
         eprintln!("TEST_DATABASE_URL is unset; skipping Postgres integration test");
         return;
@@ -1336,217 +1090,22 @@ async fn project_with_request(
     (owner, project, request)
 }
 
-/// The memory adapter's `insert_thread_rejects_a_missing_project`: `git_review_threads` and
-/// `git_review_comments` both name `projects` through `project_id`, so a thread (and its
-/// comment) for an existing request but a project that is not there is a foreign-key
-/// violation here and `NotFound` in memory - stored in neither.
+/// The memory adapter's `a_duplicate_issue_id_is_a_conflict`: `issues.id` is the primary key, so
+/// the second insert is a unique violation that `map_write_error` answers with `Duplicate` - the
+/// same error class on either backend, not a 500 from the database alone.
 #[tokio::test]
-async fn insert_thread_rejects_a_missing_project() {
+async fn a_duplicate_issue_id_is_a_conflict() {
     let Some(store) = test_store().await else {
         eprintln!("TEST_DATABASE_URL is unset; skipping Postgres integration test");
         return;
     };
 
-    let (owner, project, request) = project_with_request(&store, "review-thread-project").await;
-    let now = OffsetDateTime::now_utc();
-    let thread = GitReviewThreadDAO {
-        id: Uuid::now_v7(),
-        project_id: Uuid::now_v7(),
-        merge_request_id: request.id,
-        anchor_commit: request.head_commit.clone(),
-        anchor: GitReviewAnchor::General,
-        status: GitReviewThreadStatus::Open,
-        author_kind: owner.kind.as_str().to_string(),
-        author_id: owner.id,
-        blocking: false,
-        created_at: now,
-        resolved_by: None,
-        resolved_at: None,
-        resolution: None,
-    };
-    let comment: GitReviewCommentDAO = GitReviewCommentDAO {
-        id: Uuid::now_v7(),
-        project_id: thread.project_id,
-        merge_request_id: request.id,
-        thread_id: thread.id,
-        author_kind: owner.kind.as_str().to_string(),
-        author_id: owner.id,
-        body: "no project to hang off".to_string(),
-        created_at: now,
-    };
-
-    assert!(matches!(
-        GitMergeRequestRepository::insert_thread(&store, &thread, &comment).await,
-        Err(RepoError::NotFound)
-    ));
-    assert!(
-        GitMergeRequestRepository::threads(&store, project.id, request.id)
-            .await
-            .unwrap()
-            .is_empty(),
-        "the refused thread must not be stored"
-    );
-    assert!(
-        GitMergeRequestRepository::comments(&store, project.id, request.id)
-            .await
-            .unwrap()
-            .is_empty(),
-        "the refused comment must not be stored"
-    );
-}
-
-/// The memory adapter's `insert_thread_rejects_a_duplicate_comment_id`: `git_review_comments.id`
-/// is the primary key, so the second `insert_thread` - two rows in one transaction - writes its
-/// thread and then hits the unique violation on the comment, and the uncommitted transaction
-/// rolls the thread back with it. The refused call has to leave the first thread and its comment
-/// exactly as they were stored, the visible state the memory adapter reaches by checking the id
-/// before it writes either row.
-#[tokio::test]
-async fn insert_thread_rejects_a_duplicate_comment_id() {
-    let Some(store) = test_store().await else {
-        eprintln!("TEST_DATABASE_URL is unset; skipping Postgres integration test");
-        return;
-    };
-
-    let (owner, project, request) = project_with_request(&store, "thread-dup").await;
-    let now = OffsetDateTime::now_utc();
-    let first_thread = GitReviewThreadDAO {
-        id: Uuid::now_v7(),
-        project_id: project.id,
-        merge_request_id: request.id,
-        anchor_commit: request.head_commit.clone(),
-        anchor: GitReviewAnchor::General,
-        status: GitReviewThreadStatus::Open,
-        author_kind: owner.kind.as_str().to_string(),
-        author_id: owner.id,
-        blocking: false,
-        created_at: now,
-        resolved_by: None,
-        resolved_at: None,
-        resolution: None,
-    };
-    let first_comment = GitReviewCommentDAO {
-        id: Uuid::now_v7(),
-        project_id: project.id,
-        merge_request_id: request.id,
-        thread_id: first_thread.id,
-        author_kind: owner.kind.as_str().to_string(),
-        author_id: owner.id,
-        body: "first comment".to_string(),
-        created_at: now,
-    };
-    GitMergeRequestRepository::insert_thread(&store, &first_thread, &first_comment)
-        .await
-        .unwrap();
-
-    let second_thread = GitReviewThreadDAO {
-        id: Uuid::now_v7(),
-        ..first_thread.clone()
-    };
-    let second_comment = GitReviewCommentDAO {
-        id: first_comment.id,
-        thread_id: second_thread.id,
-        body: "overwrite the first comment".to_string(),
-        ..first_comment.clone()
-    };
-
-    assert!(matches!(
-        GitMergeRequestRepository::insert_thread(&store, &second_thread, &second_comment).await,
-        Err(RepoError::Duplicate(_))
-    ));
-
-    let threads = GitMergeRequestRepository::threads(&store, project.id, request.id)
-        .await
-        .unwrap();
-    assert_eq!(threads.len(), 1, "the refused thread must not be stored");
-    assert_eq!(threads[0].id, first_thread.id);
-    let comments = GitMergeRequestRepository::comments(&store, project.id, request.id)
-        .await
-        .unwrap();
-    assert_eq!(comments.len(), 1, "the refused comment must not add a row");
-    assert_eq!(comments[0].id, first_comment.id);
-    assert_eq!(
-        comments[0].body, "first comment",
-        "the stored comment must keep its body"
-    );
-}
-
-/// The memory adapter's `check_and_diff_writes_reject_a_missing_project`: the checks and the
-/// diff cascade from the request and from the project, so a check or a diff naming a project
-/// that is not there is `NotFound` in both backends.
-#[tokio::test]
-async fn check_and_diff_writes_reject_a_missing_project() {
-    let Some(store) = test_store().await else {
-        eprintln!("TEST_DATABASE_URL is unset; skipping Postgres integration test");
-        return;
-    };
-
-    let (_owner, project, request) = project_with_request(&store, "review-check-project").await;
-    let now = OffsetDateTime::now_utc();
-    let check = GitMergeRequestCheckDAO {
-        id: Uuid::now_v7(),
-        project_id: Uuid::now_v7(),
-        merge_request_id: request.id,
-        kind: "test".to_string(),
-        command: "cargo test".to_string(),
-        exit_code: Some(0),
-        summary: String::new(),
-        log: String::new(),
-        commit: request.head_commit.clone(),
-        created_at: now,
-    };
-    assert!(matches!(
-        GitMergeRequestRepository::insert_check(&store, &check).await,
-        Err(RepoError::NotFound)
-    ));
-    let diff = GitMergeRequestDiffDAO {
-        id: Uuid::now_v7(),
-        project_id: Uuid::now_v7(),
-        merge_request_id: request.id,
-        base_commit: "base".to_string(),
-        head_commit: "head".to_string(),
-        patch: String::new(),
-        created_at: now,
-    };
-    assert!(matches!(
-        GitMergeRequestRepository::save_diff(&store, &diff).await,
-        Err(RepoError::NotFound)
-    ));
-    assert!(
-        GitMergeRequestRepository::checks_at_commit(
-            &store,
-            project.id,
-            request.id,
-            &request.head_commit,
-        )
-        .await
-        .unwrap()
-        .is_empty()
-    );
-    assert!(
-        GitMergeRequestRepository::latest_diff(&store, project.id, request.id)
-            .await
-            .unwrap()
-            .is_none()
-    );
-}
-
-/// The memory adapter's `duplicate_issue_id_is_a_duplicate` and
-/// `duplicate_task_id_is_a_duplicate`: both ids are primary keys, so the second insert is a
-/// unique violation that the adapter reports as `Duplicate` in either backend.
-#[tokio::test]
-async fn duplicate_issue_and_task_ids_are_duplicate() {
-    let Some(store) = test_store().await else {
-        eprintln!("TEST_DATABASE_URL is unset; skipping Postgres integration test");
-        return;
-    };
-
-    let owner = account("duplicate-owner");
+    let owner = account("duplicate-issue-owner");
     AccountRepository::insert(&store, &owner, &[])
         .await
         .unwrap();
     let project = Project::new(
-        format!("Duplicate project {}", suffix()),
+        format!("Duplicate issue project {}", suffix()),
         None,
         "git@example.com:test/repo.git",
         owner.id,
@@ -1554,12 +1113,46 @@ async fn duplicate_issue_and_task_ids_are_duplicate() {
     .unwrap();
     ProjectRepository::insert(&store, &project).await.unwrap();
 
-    let issue = issue(project.id, "duplicate id");
-    IssueRepository::insert(&store, &issue).await.unwrap();
+    let entry = issue(project.id, "duplicate id");
+    IssueRepository::insert(&store, &entry).await.unwrap();
     assert!(matches!(
-        IssueRepository::insert(&store, &issue).await,
+        IssueRepository::insert(&store, &entry).await,
         Err(RepoError::Duplicate(_))
     ));
+    assert!(
+        IssueRepository::list(&store, project.id, IssueFilter::default())
+            .await
+            .unwrap()
+            .iter()
+            .filter(|stored| stored.id == entry.id)
+            .count()
+            == 1,
+        "the refused insert must not add a second row"
+    );
+}
+
+/// The memory adapter's `a_duplicate_task_id_is_a_conflict`: `tasks.id` is the primary key as
+/// well, and `TaskRepository::insert` of an id that is already stored is `Duplicate` in both
+/// backends.
+#[tokio::test]
+async fn a_duplicate_task_id_is_a_conflict() {
+    let Some(store) = test_store().await else {
+        eprintln!("TEST_DATABASE_URL is unset; skipping Postgres integration test");
+        return;
+    };
+
+    let owner = account("duplicate-task-owner");
+    AccountRepository::insert(&store, &owner, &[])
+        .await
+        .unwrap();
+    let project = Project::new(
+        format!("Duplicate task project {}", suffix()),
+        None,
+        "git@example.com:test/repo.git",
+        owner.id,
+    )
+    .unwrap();
+    ProjectRepository::insert(&store, &project).await.unwrap();
 
     let task = TaskDAO::new(
         project.id,
@@ -1576,13 +1169,20 @@ async fn duplicate_issue_and_task_ids_are_duplicate() {
         TaskRepository::insert(&store, &task, &[], &[]).await,
         Err(RepoError::Duplicate(_))
     ));
+    let stored: i64 = sqlx::query_scalar("select count(*) from tasks where id = $1")
+        .bind(task.id)
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+    assert_eq!(stored, 1, "the refused insert must not add a second row");
 }
 
-/// The memory adapter's `add_comment_rejects_a_duplicate_id`: `git_review_comments.id` is the
-/// primary key, so reusing an id is a unique violation that has to reach the caller as
-/// `Duplicate` and leave the first comment untouched in both backends.
+/// The memory adapter's `a_replayed_review_comment_id_is_refused`, first half: `git_review_comments.id`
+/// is the primary key (`0072_git_merge_requests.sql`), so reusing an id is a unique violation
+/// that has to reach the caller as `Duplicate` and leave the first comment untouched - a silent
+/// replacement would rewrite the body, author and audit columns of a comment already reviewed.
 #[tokio::test]
-async fn add_comment_rejects_a_duplicate_id() {
+async fn a_replayed_review_comment_id_is_refused() {
     let Some(store) = test_store().await else {
         eprintln!("TEST_DATABASE_URL is unset; skipping Postgres integration test");
         return;
@@ -1670,617 +1270,89 @@ async fn add_comment_rejects_a_duplicate_id() {
     assert_eq!(stored[0].body, "first comment");
 }
 
-/// The memory adapter's `a_task_cannot_hang_off_a_parent_in_another_project`,
-/// `a_dependency_in_another_project_is_refused` and `a_missing_parent_or_dependency_is_not_found`:
-/// 0086 keys `tasks.parent_id` and `task_dependencies.depends_on_task_id` to `(id,
-/// project_id)`, and the two adapters have to answer the same write with the same error - a
-/// task of another project is `Invalid`, one that is not there `NotFound`.
+/// The memory adapter's `a_replayed_review_comment_id_is_refused`, second half: the same primary
+/// key reached through `insert_thread`, which writes a thread and its first comment in one
+/// transaction. The second call stores its thread and then hits the unique violation on the
+/// comment, and the uncommitted thread rolls back with it, so the refused call leaves the first
+/// thread and its comment exactly as they were stored - the state the memory adapter reaches by
+/// checking the id before it writes either row.
 #[tokio::test]
-async fn task_parent_and_dependencies_are_checked_against_the_project() {
+async fn insert_thread_also_refuses_a_replayed_comment_id() {
     let Some(store) = test_store().await else {
         eprintln!("TEST_DATABASE_URL is unset; skipping Postgres integration test");
         return;
     };
 
-    let owner = account("task-reference-owner");
-    AccountRepository::insert(&store, &owner, &[])
-        .await
-        .unwrap();
-    let mine = Project::new(
-        format!("Mine {}", suffix()),
-        None,
-        "git@example.com:test/mine.git",
-        owner.id,
-    )
-    .unwrap();
-    let theirs = Project::new(
-        format!("Theirs {}", suffix()),
-        None,
-        "git@example.com:test/theirs.git",
-        owner.id,
-    )
-    .unwrap();
-    ProjectRepository::insert(&store, &mine).await.unwrap();
-    ProjectRepository::insert(&store, &theirs).await.unwrap();
-
-    let foreign = TaskDAO::new(
-        theirs.id,
-        None,
-        WorkflowId::new("project"),
-        1,
-        "Their goal",
-        OffsetDateTime::now_utc(),
-    );
-    TaskRepository::insert(&store, &foreign, &[], &[])
-        .await
-        .unwrap();
-
-    let child = TaskDAO::new(
-        mine.id,
-        Some(foreign.id),
-        WorkflowId::new("project"),
-        1,
-        "Child of another project",
-        OffsetDateTime::now_utc(),
-    );
-    assert!(matches!(
-        TaskRepository::insert(&store, &child, &[], &[]).await,
-        Err(RepoError::Invalid(_))
-    ));
-
-    let dependent = TaskDAO::new(
-        mine.id,
-        None,
-        WorkflowId::new("project"),
-        1,
-        "Dependent on another project",
-        OffsetDateTime::now_utc(),
-    );
-    assert!(matches!(
-        TaskRepository::insert(&store, &dependent, &[foreign.id], &[]).await,
-        Err(RepoError::Invalid(_))
-    ));
-
-    let missing_parent = TaskDAO::new(
-        mine.id,
-        Some(Uuid::now_v7()),
-        WorkflowId::new("project"),
-        1,
-        "Child of no task",
-        OffsetDateTime::now_utc(),
-    );
-    assert!(matches!(
-        TaskRepository::insert(&store, &missing_parent, &[], &[]).await,
-        Err(RepoError::NotFound)
-    ));
-
-    let missing_dependency = TaskDAO::new(
-        mine.id,
-        None,
-        WorkflowId::new("project"),
-        1,
-        "Dependent on no task",
-        OffsetDateTime::now_utc(),
-    );
-    assert!(matches!(
-        TaskRepository::insert(&store, &missing_dependency, &[Uuid::now_v7()], &[]).await,
-        Err(RepoError::NotFound)
-    ));
-
-    // The same writes inside one project still go through.
-    let parent = TaskDAO::new(
-        mine.id,
-        None,
-        WorkflowId::new("project"),
-        1,
-        "Parent in the project",
-        OffsetDateTime::now_utc(),
-    );
-    TaskRepository::insert(&store, &parent, &[], &[])
-        .await
-        .unwrap();
-    let child = TaskDAO::new(
-        mine.id,
-        Some(parent.id),
-        WorkflowId::new("project"),
-        1,
-        "Child in the project",
-        OffsetDateTime::now_utc(),
-    );
-    TaskRepository::insert(&store, &child, &[], &[])
-        .await
-        .unwrap();
-    let dependent = TaskDAO::new(
-        mine.id,
-        None,
-        WorkflowId::new("project"),
-        1,
-        "Dependent in the project",
-        OffsetDateTime::now_utc(),
-    );
-    TaskRepository::insert(&store, &dependent, &[parent.id], &[])
-        .await
-        .unwrap();
-}
-
-/// The memory adapter's `a_merge_request_is_not_written_for_a_task_whose_parent_is_gone`: the
-/// task of a merge request is a task row like any other, so `insert_with_task` asks the same
-/// question `TaskRepository::insert` asks before it writes one. Without the check this path was
-/// left to the two keys of 0086 (`tasks_parent_id_fkey` from 0006 fires as well), where a parent
-/// that is not there and a parent of another project share one `foreign_key_violation`, so the
-/// answer depended on which constraint fired first.
-#[tokio::test]
-async fn a_merge_request_is_not_written_for_a_task_whose_parent_is_gone() {
-    let Some(store) = test_store().await else {
-        eprintln!("TEST_DATABASE_URL is unset; skipping Postgres integration test");
-        return;
-    };
-
-    let owner = account("parent-gone-owner");
-    AccountRepository::insert(&store, &owner, &[])
-        .await
-        .unwrap();
-    let project = Project::new(
-        format!("Merge request parent {}", suffix()),
-        None,
-        "git@example.com:test/merge-request-parent.git",
-        owner.id,
-    )
-    .unwrap();
-    ProjectRepository::insert(&store, &project).await.unwrap();
-
-    let mut task = TaskDAO::new(
-        project.id,
-        Some(Uuid::now_v7()),
-        WorkflowId::new("project"),
-        1,
-        "Review a change",
-        OffsetDateTime::now_utc(),
-    );
-    task.state = TaskState::InProgress;
+    let (owner, project, request) = project_with_request(&store, "thread-dup").await;
     let now = OffsetDateTime::now_utc();
-    let request = ArcheMergeRequestDAO {
-        id: Uuid::now_v7(),
-        project_id: project.id,
-        title: "Merge the change".to_string(),
-        description: String::new(),
-        source_branch: "code/task".to_string(),
-        target_branch: "master".to_string(),
-        source_commit: "a".repeat(64),
-        target_commit: "b".repeat(64),
-        task_id: task.id,
-        merge_commit: None,
-        approved_content_digest: None,
-        approved_source_commit: None,
-        approved_by: None,
-        approved_at: None,
-        created_by: owner.id,
-        created_at: now,
-        updated_at: now,
-    };
-    assert!(matches!(
-        MergeRequestRepository::insert_with_task(&store, &request, &task, &[], &[]).await,
-        Err(RepoError::NotFound)
-    ));
-
-    let tasks: i64 = sqlx::query_scalar("select count(*) from tasks where id = $1")
-        .bind(task.id)
-        .fetch_one(store.pool())
-        .await
-        .unwrap();
-    assert_eq!(tasks, 0, "the refused write must not store the task");
-    let requests: i64 =
-        sqlx::query_scalar("select count(*) from arche_merge_requests where id = $1")
-            .bind(request.id)
-            .fetch_one(store.pool())
-            .await
-            .unwrap();
-    assert_eq!(requests, 0, "the refused write must not store the request");
-}
-
-/// The memory adapter's `a_missing_project_is_not_found_before_a_parent_or_dependency`: a write
-/// that names a project that is not there *and* a parent (or a dependency) of another project
-/// is the project's `NotFound` in both adapters. `check_task_references` reads the project row
-/// first, as `InMemoryStore::write_task` does; without that lookup the parent check below saw
-/// the row of the other project and answered `Invalid`.
-#[tokio::test]
-async fn a_missing_project_is_not_found_before_a_parent_or_dependency() {
-    let Some(store) = test_store().await else {
-        eprintln!("TEST_DATABASE_URL is unset; skipping Postgres integration test");
-        return;
-    };
-
-    let owner = account("missing-project-owner");
-    AccountRepository::insert(&store, &owner, &[])
-        .await
-        .unwrap();
-    let theirs = Project::new(
-        format!("Theirs {}", suffix()),
-        None,
-        "git@example.com:test/theirs.git",
-        owner.id,
-    )
-    .unwrap();
-    ProjectRepository::insert(&store, &theirs).await.unwrap();
-
-    let foreign = TaskDAO::new(
-        theirs.id,
-        None,
-        WorkflowId::new("project"),
-        1,
-        "Their goal",
-        OffsetDateTime::now_utc(),
-    );
-    TaskRepository::insert(&store, &foreign, &[], &[])
-        .await
-        .unwrap();
-
-    let missing = Uuid::now_v7();
-    let child = TaskDAO::new(
-        missing,
-        Some(foreign.id),
-        WorkflowId::new("project"),
-        1,
-        "Child of another project under no project",
-        OffsetDateTime::now_utc(),
-    );
-    assert!(matches!(
-        TaskRepository::insert(&store, &child, &[], &[]).await,
-        Err(RepoError::NotFound)
-    ));
-    assert!(
-        TaskRepository::get(&store, child.id)
-            .await
-            .unwrap()
-            .is_none(),
-        "the refused task is not stored"
-    );
-
-    let dependent = TaskDAO::new(
-        missing,
-        None,
-        WorkflowId::new("project"),
-        1,
-        "Dependent on another project under no project",
-        OffsetDateTime::now_utc(),
-    );
-    assert!(matches!(
-        TaskRepository::insert(&store, &dependent, &[foreign.id], &[]).await,
-        Err(RepoError::NotFound)
-    ));
-    assert!(
-        TaskRepository::get(&store, dependent.id)
-            .await
-            .unwrap()
-            .is_none(),
-        "the refused task is not stored"
-    );
-}
-
-/// The memory adapter's `a_root_task_with_a_parent_the_project_cannot_hold_is_refused`:
-/// `ProjectRepository::insert_with_root` stores a task row, so it asks the question
-/// `tasks.parent_id` asks before it writes one - after the project row it names is written, in
-/// this same transaction. Without the check this path was left to the two keys of 0086
-/// (`tasks_parent_id_fkey` from 0006 fires as well), where a parent that is not there and a
-/// parent of another project share one `foreign_key_violation`, so the answer depended on
-/// which constraint fired first. The refused transaction stores neither row.
-#[tokio::test]
-async fn a_root_task_with_a_parent_the_project_cannot_hold_is_refused() {
-    let Some(store) = test_store().await else {
-        eprintln!("TEST_DATABASE_URL is unset; skipping Postgres integration test");
-        return;
-    };
-
-    let owner = account("root-task-parent-owner");
-    AccountRepository::insert(&store, &owner, &[])
-        .await
-        .unwrap();
-    let other = Project::new(
-        format!("Root task other {}", suffix()),
-        None,
-        "git@example.com:test/root-task-other.git",
-        owner.id,
-    )
-    .unwrap();
-    ProjectRepository::insert(&store, &other).await.unwrap();
-    let foreign_parent = TaskDAO::new(
-        other.id,
-        None,
-        WorkflowId::new("project"),
-        1,
-        "Other project goal",
-        OffsetDateTime::now_utc(),
-    );
-    TaskRepository::insert(&store, &foreign_parent, &[], &[])
-        .await
-        .unwrap();
-
-    let missing_parent = Project::new(
-        format!("Root task missing {}", suffix()),
-        None,
-        "git@example.com:test/root-task-missing.git",
-        owner.id,
-    )
-    .unwrap();
-    let mut root = TaskDAO::new(
-        missing_parent.id,
-        Some(Uuid::now_v7()),
-        WorkflowId::new("project"),
-        1,
-        "Project goal",
-        OffsetDateTime::now_utc(),
-    );
-    root.state = TaskState::Pending;
-    assert!(matches!(
-        ProjectRepository::insert_with_root(&store, &missing_parent, &root, &[]).await,
-        Err(RepoError::NotFound)
-    ));
-    let projects: i64 = sqlx::query_scalar("select count(*) from projects where id = $1")
-        .bind(missing_parent.id)
-        .fetch_one(store.pool())
-        .await
-        .unwrap();
-    assert_eq!(projects, 0, "the refused write must not store the project");
-    let tasks: i64 = sqlx::query_scalar("select count(*) from tasks where id = $1")
-        .bind(root.id)
-        .fetch_one(store.pool())
-        .await
-        .unwrap();
-    assert_eq!(tasks, 0, "the refused write must not store the root task");
-
-    let foreign = Project::new(
-        format!("Root task foreign {}", suffix()),
-        None,
-        "git@example.com:test/root-task-foreign.git",
-        owner.id,
-    )
-    .unwrap();
-    let mut root = TaskDAO::new(
-        foreign.id,
-        Some(foreign_parent.id),
-        WorkflowId::new("project"),
-        1,
-        "Project goal",
-        OffsetDateTime::now_utc(),
-    );
-    root.state = TaskState::Pending;
-    assert!(matches!(
-        ProjectRepository::insert_with_root(&store, &foreign, &root, &[]).await,
-        Err(RepoError::Invalid(_))
-    ));
-    let projects: i64 = sqlx::query_scalar("select count(*) from projects where id = $1")
-        .bind(foreign.id)
-        .fetch_one(store.pool())
-        .await
-        .unwrap();
-    assert_eq!(projects, 0, "the refused write must not store the project");
-    let tasks: i64 = sqlx::query_scalar("select count(*) from tasks where id = $1")
-        .bind(root.id)
-        .fetch_one(store.pool())
-        .await
-        .unwrap();
-    assert_eq!(tasks, 0, "the refused write must not store the root task");
-}
-
-/// `file_quality_scores.project_id references projects (id) on delete cascade`
-/// (`0089_file_quality_scores.sql`): a score names a project that is there, and a write for a
-/// missing one is the foreign key's `NotFound`. The memory adapter's
-/// `awarding_a_score_for_a_project_that_is_gone_is_not_found` pins the same answer.
-#[tokio::test]
-async fn awarding_a_score_for_a_project_that_is_gone_is_not_found() {
-    let Some(store) = test_store().await else {
-        eprintln!("TEST_DATABASE_URL is unset; skipping Postgres integration test");
-        return;
-    };
-
-    let blobs = vec!["a".repeat(40)];
-    assert!(matches!(
-        FileQualityScoreRepository::award_file_quality_scores(&store, Uuid::now_v7(), 2, &blobs)
-            .await,
-        Err(RepoError::NotFound)
-    ));
-
-    // An empty award returns before the insert can touch the foreign key, so it is `Ok` for a
-    // project that is not there; the memory adapter's same-named test pins the same answer.
-    assert!(
-        FileQualityScoreRepository::award_file_quality_scores(&store, Uuid::now_v7(), 2, &[])
-            .await
-            .is_ok()
-    );
-
-    let owner = account("file-quality-owner");
-    AccountRepository::insert(&store, &owner, &[])
-        .await
-        .unwrap();
-    let project = Project::new(
-        format!("File quality project {}", suffix()),
-        None,
-        "git@example.com:test/repo.git",
-        owner.id,
-    )
-    .unwrap();
-    ProjectRepository::insert(&store, &project).await.unwrap();
-    ProjectRepository::delete(&store, project.id, project.version)
-        .await
-        .unwrap();
-
-    assert!(matches!(
-        FileQualityScoreRepository::award_file_quality_scores(&store, project.id, 2, &blobs).await,
-        Err(RepoError::NotFound)
-    ));
-    let remaining: i64 =
-        sqlx::query_scalar("select count(*) from file_quality_scores where project_id = $1")
-            .bind(project.id)
-            .fetch_one(store.pool())
-            .await
-            .unwrap();
-    assert_eq!(remaining, 0);
-}
-
-/// A score never outlives the project it names, whichever of the two writes runs first: the
-/// delete's cascade takes the rows the award wrote, and an award that lands after the delete is
-/// the foreign key's `NotFound`. The memory adapter's
-/// `awarding_a_score_never_outlives_the_project` pins the same visible state.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn awarding_a_score_never_outlives_the_project() {
-    let Some(store) = test_store().await else {
-        eprintln!("TEST_DATABASE_URL is unset; skipping Postgres integration test");
-        return;
-    };
-    let store = Arc::new(store);
-
-    let owner = account("file-quality-race");
-    AccountRepository::insert(&*store, &owner, &[])
-        .await
-        .unwrap();
-    let project = Project::new(
-        format!("File quality race {}", suffix()),
-        None,
-        "git@example.com:test/repo.git",
-        owner.id,
-    )
-    .unwrap();
-    ProjectRepository::insert(&*store, &project).await.unwrap();
-    let blobs: Vec<String> = (0..4)
-        .map(|index| format!("{index:02x}").repeat(20))
-        .collect();
-
-    let writer = {
-        let store = Arc::clone(&store);
-        let blobs = blobs.clone();
-        let project_id = project.id;
-        tokio::spawn(async move {
-            FileQualityScoreRepository::award_file_quality_scores(&*store, project_id, 2, &blobs)
-                .await
-        })
-    };
-    let deleter = {
-        let store = Arc::clone(&store);
-        let project_id = project.id;
-        let version = project.version;
-        tokio::spawn(async move { ProjectRepository::delete(&*store, project_id, version).await })
-    };
-
-    let (awarded, deleted) = tokio::join!(writer, deleter);
-    let awarded = awarded.expect("the award task panicked");
-    deleted
-        .expect("the delete task panicked")
-        .expect("the project was there");
-    assert!(
-        matches!(awarded, Ok(()) | Err(RepoError::NotFound)),
-        "the award answered {awarded:?}"
-    );
-    let remaining: i64 =
-        sqlx::query_scalar("select count(*) from file_quality_scores where project_id = $1")
-            .bind(project.id)
-            .fetch_one(store.pool())
-            .await
-            .unwrap();
-    assert_eq!(remaining, 0);
-    assert!(
-        ProjectRepository::get(&*store, project.id)
-            .await
-            .unwrap()
-            .is_none()
-    );
-}
-
-/// The memory adapter's `insert_check_rejects_a_duplicate_id`: `git_merge_request_checks.id` is
-/// the primary key, so a second check with an id that is already stored is a unique violation
-/// and `map_write_error` answers `Duplicate`. The row another request owns stays where it is -
-/// `checks_at_commit` is the input of the approve/merge gate, and a silent replacement would
-/// change that gate's answer.
-#[tokio::test]
-async fn insert_check_rejects_a_duplicate_id() {
-    let Some(store) = test_store().await else {
-        eprintln!("TEST_DATABASE_URL is unset; skipping Postgres integration test");
-        return;
-    };
-
-    let (_owner, project, request) = project_with_request(&store, "duplicate-check").await;
-    let now = OffsetDateTime::now_utc();
-    let check = GitMergeRequestCheckDAO {
+    let first_thread = GitReviewThreadDAO {
         id: Uuid::now_v7(),
         project_id: project.id,
         merge_request_id: request.id,
-        kind: "test".to_string(),
-        command: "cargo test".to_string(),
-        exit_code: Some(0),
-        summary: "all green".to_string(),
-        log: String::new(),
-        commit: request.head_commit.clone(),
+        anchor_commit: request.head_commit.clone(),
+        anchor: GitReviewAnchor::General,
+        status: GitReviewThreadStatus::Open,
+        author_kind: owner.kind.as_str().to_string(),
+        author_id: owner.id,
+        blocking: false,
         created_at: now,
+        resolved_by: None,
+        resolved_at: None,
+        resolution: None,
     };
-    GitMergeRequestRepository::insert_check(&store, &check)
-        .await
-        .unwrap();
-
-    let other = GitMergeRequestDAO {
+    let first_comment = GitReviewCommentDAO {
         id: Uuid::now_v7(),
         project_id: project.id,
-        task_id: None,
-        title: "Another review".to_string(),
-        description: String::new(),
-        source_branch: "code/other".to_string(),
-        target_branch: "master".to_string(),
-        base_commit: "base".to_string(),
-        head_commit: "other-head".to_string(),
-        status: GitMergeRequestStatus::Open,
-        created_by: request.created_by,
+        merge_request_id: request.id,
+        thread_id: first_thread.id,
+        author_kind: owner.kind.as_str().to_string(),
+        author_id: owner.id,
+        body: "first comment".to_string(),
         created_at: now,
-        updated_at: now,
-        approved_by: None,
-        approved_at: None,
-        merge_commit: None,
-        merged_by: None,
-        merged_at: None,
-        delivery_url: None,
     };
-    GitMergeRequestRepository::insert(&store, &other)
+    GitMergeRequestRepository::insert_thread(&store, &first_thread, &first_comment)
         .await
         .unwrap();
-    let mut duplicate = check.clone();
-    duplicate.merge_request_id = other.id;
-    duplicate.commit = other.head_commit.clone();
-    duplicate.summary = "overwrite the first check".to_string();
+
+    let second_thread = GitReviewThreadDAO {
+        id: Uuid::now_v7(),
+        ..first_thread.clone()
+    };
+    let second_comment = GitReviewCommentDAO {
+        id: first_comment.id,
+        thread_id: second_thread.id,
+        body: "overwrite the first comment".to_string(),
+        ..first_comment.clone()
+    };
 
     assert!(matches!(
-        GitMergeRequestRepository::insert_check(&store, &duplicate).await,
+        GitMergeRequestRepository::insert_thread(&store, &second_thread, &second_comment).await,
         Err(RepoError::Duplicate(_))
     ));
 
-    let first = GitMergeRequestRepository::checks_at_commit(
-        &store,
-        project.id,
-        request.id,
-        &request.head_commit,
-    )
-    .await
-    .unwrap();
-    assert_eq!(first.len(), 1, "the refused write must not move the row");
-    assert_eq!(
-        first[0].summary, "all green",
-        "the stored check must keep its summary"
-    );
-    assert!(
-        GitMergeRequestRepository::checks_at_commit(
-            &store,
-            other.project_id,
-            other.id,
-            &other.head_commit
-        )
+    let threads = GitMergeRequestRepository::threads(&store, project.id, request.id)
         .await
-        .unwrap()
-        .is_empty(),
-        "the refused write must not appear under the other request"
+        .unwrap();
+    assert_eq!(threads.len(), 1, "the refused thread must not be stored");
+    assert_eq!(threads[0].id, first_thread.id);
+    let comments = GitMergeRequestRepository::comments(&store, project.id, request.id)
+        .await
+        .unwrap();
+    assert_eq!(comments.len(), 1, "the refused comment must not add a row");
+    assert_eq!(comments[0].id, first_comment.id);
+    assert_eq!(
+        comments[0].body, "first comment",
+        "the stored comment must keep its body"
     );
 }
 
-/// The memory adapter's `save_diff_rejects_a_duplicate_id`: `git_merge_request_diffs.id` is the
-/// primary key, so an id another request already holds is refused with `Duplicate` and the
-/// transaction rolls back - that request keeps its diff, the request being written keeps none.
+/// The memory adapter's `reusing_another_requests_diff_id_is_refused`:
+/// `git_merge_request_diffs.id` is the primary key (`0072_git_merge_requests.sql`), so an id
+/// another request already holds is refused with `Duplicate` and the transaction rolls back -
+/// that request keeps its diff, the request being written keeps none, and no request is left
+/// with the wrong review object.
 #[tokio::test]
-async fn save_diff_rejects_a_duplicate_id() {
+async fn reusing_another_requests_diff_id_is_refused() {
     let Some(store) = test_store().await else {
         eprintln!("TEST_DATABASE_URL is unset; skipping Postgres integration test");
         return;

@@ -1,4 +1,17 @@
 //! In-memory persistence for Git merge requests.
+//!
+//! Lock order: `projects` -> `tasks` -> `git_merge_requests` -> `git_review_threads` ->
+//! `git_review_comments`, with the checks and the diff of a request taken after the request
+//! they belong to (`git_merge_requests` -> `git_merge_request_checks` in `insert_check`,
+//! `git_merge_requests` -> `git_merge_request_diffs` in `save_diff`).
+//! `ProjectRepository::delete` takes the same locks and clears the same rows in that order.
+//! Each write re-checks the parent rows it names before it stores anything: `insert` the
+//! project and the task, `insert_thread` the project and the merge request, `insert_check` and
+//! `save_diff` the project and the merge request. A parent row that is not there is
+//! `RepoError::NotFound`, the way the foreign key in `0072_git_merge_requests.sql` refuses it.
+//! Every write here follows it, so two of them cannot wait for each other's locks:
+//! `insert_thread` stores the thread under `git_review_threads` and only then the comment
+//! under `git_review_comments`, and `add_comment` takes that same pair in the same order.
 
 use crate::InMemoryStore;
 use async_trait::async_trait;
@@ -243,34 +256,21 @@ impl GitMergeRequestRepository for InMemoryStore {
                 "review comment does not belong to thread".to_string(),
             ));
         }
-        // `git_review_threads.project_id` and `git_review_comments.project_id` are foreign
-        // keys into `projects` (`0072_git_merge_requests.sql`), so Postgres rejects a thread
-        // (or a comment) naming a project that is not there. Checked under the same critical
-        // section that stores the two rows: written without the check, the pair stayed in the
-        // store naming a project no reader ever asks about (`thread`/`threads` filter by
-        // `project_id`) and no cascade ever reached (they start at the project or the
-        // request) - the same "stored, but cannot be read back" rows the code comment writer
-        // no longer produces.
-        //
-        // Lock order: `projects` -> `git_merge_requests` -> `git_review_threads` ->
-        // `git_review_comments`, the order `ProjectRepository::delete` takes its locks in.
+        // Two foreign keys of `git_review_threads` and of its first comment are checked here
+        // (`0072_git_merge_requests.sql`): `merge_request_id ... references git_merge_requests
+        // (id) on delete cascade` and `project_id ... references projects (id) on delete
+        // cascade`. A merge request row that is gone takes its threads with it, and so does a
+        // project row. Checked here under the same critical section that stores both rows, so
+        // neither delete can land in between: `projects` is the first lock of the crate's
+        // order and is held until the thread and comment are written.
         let projects = self.projects.read().expect("lock poisoned");
-        // The consistency check above makes the two columns the same value; both are listed
-        // anyway so this check reads the way the two foreign keys do.
-        for project_id in [thread.project_id, comment.project_id] {
-            if !projects.contains_key(&project_id) {
-                return Err(RepoError::NotFound);
-            }
+        if !projects.contains_key(&thread.project_id) {
+            return Err(RepoError::NotFound);
         }
-        // `git_review_threads.merge_request_id` is a foreign key in Postgres
-        // (`0072_git_merge_requests.sql`), and it cascades: a merge request row that is gone
-        // takes its threads with it. Checked here under the same critical section that stores
-        // the thread, so a delete of the merge request cannot land in between.
         let requests = self.git_merge_requests.read().expect("lock poisoned");
         if !requests.contains_key(&thread.merge_request_id) {
             return Err(RepoError::NotFound);
         }
-        // Lock order: `git_review_threads` then `git_review_comments`, as in `add_comment`.
         let mut threads = self.git_review_threads.write().expect("lock poisoned");
         if threads.contains_key(&thread.id) {
             return Err(RepoError::Duplicate(format!(
@@ -278,6 +278,12 @@ impl GitMergeRequestRepository for InMemoryStore {
                 thread.id
             )));
         }
+        // The first comment is stored under the same `git_review_comments` lock, and its id is
+        // that table's primary key in Postgres (`0072_git_merge_requests.sql`): a second write
+        // of an id that is already stored is refused as `Duplicate` there (SQLSTATE 23505,
+        // mapped by `map_write_error`), not silently replaced. Both locks are taken before
+        // either row goes in, so a refused comment leaves no thread behind; the order stays
+        // `git_review_threads` -> `git_review_comments`.
         let mut comments = self.git_review_comments.write().expect("lock poisoned");
         if comments.contains_key(&comment.id) {
             return Err(RepoError::Duplicate(format!(
@@ -297,12 +303,10 @@ impl GitMergeRequestRepository for InMemoryStore {
         // `git_review_comments.thread_id ... references git_review_threads (id)` rejects that
         // write in Postgres.
         //
-        // The lock order is `git_review_threads` then `git_review_comments`, the order
-        // `insert_thread` takes the same two locks in. This call used to take them the other
-        // way round, so an `insert_thread` and an `add_comment` running at the same time could
-        // each hold the lock the other was waiting for and both blocked for good. Every writer
-        // that touches both rows has to follow this order; a writer of one table alone cannot
-        // close a cycle.
+        // The locks are taken in the module's order, `git_review_threads` before
+        // `git_review_comments`. Taken the other way round, this function and `insert_thread`
+        // (threads -> comments) each held the lock the other needed, so two concurrent
+        // requests - one creating a thread, one replying to another - blocked for ever.
         let threads = self.git_review_threads.read().expect("lock poisoned");
         let mut comments = self.git_review_comments.write().expect("lock poisoned");
         let belongs = threads.get(&comment.thread_id).is_some_and(|thread| {
@@ -313,10 +317,11 @@ impl GitMergeRequestRepository for InMemoryStore {
         if !belongs {
             return Ok(false);
         }
-        // `git_review_comments.id` is the primary key in Postgres, so reusing an id is a
-        // unique violation that `map_write_error` reports as `Duplicate`. Checked after
-        // `belongs`, the order Postgres takes: a comment on a missing or closed thread
-        // returns `Ok(false)` without ever reaching the insert.
+        // `git_review_comments.id` is the table's primary key, so the Postgres adapter's write
+        // of an id that is already stored fails with SQLSTATE 23505 and comes back as
+        // `Duplicate`. A `HashMap::insert` replaced the stored comment instead - body, author
+        // and audit columns of the first write - and reported `Ok(true)`, so a replayed or
+        // retried comment silently rewrote the review history.
         if comments.contains_key(&comment.id) {
             return Err(RepoError::Duplicate(format!(
                 "git review comment {}",
@@ -407,9 +412,12 @@ impl GitMergeRequestRepository for InMemoryStore {
     }
 
     async fn insert_check(&self, check: &GitMergeRequestCheckDAO) -> Result<(), RepoError> {
-        // `git_merge_request_checks.merge_request_id` and `.project_id` are cascading foreign
-        // keys in Postgres, so a check can outlive neither row. Lock order as in
-        // `insert_thread`: `projects` -> `git_merge_requests` -> `git_merge_request_checks`.
+        // `git_merge_request_checks.project_id` and `.merge_request_id` are both cascading
+        // foreign keys in Postgres (`0072_git_merge_requests.sql`), so a check cannot outlive
+        // either its project or its merge request. Both rows are re-checked under the locks
+        // that store the check, in the crate's `projects` -> `git_merge_requests` ->
+        // `git_merge_request_checks` order, so a delete of either parent cannot land between
+        // the check and the write.
         let projects = self.projects.read().expect("lock poisoned");
         if !projects.contains_key(&check.project_id) {
             return Err(RepoError::NotFound);
@@ -418,16 +426,12 @@ impl GitMergeRequestRepository for InMemoryStore {
         if !requests.contains_key(&check.merge_request_id) {
             return Err(RepoError::NotFound);
         }
+        // `git_merge_request_checks.id` is the table's primary key as well, so the same
+        // `Duplicate` the Postgres adapter answers for a replayed check id.
         let mut checks = self
             .git_merge_request_checks
             .write()
             .expect("lock poisoned");
-        // `git_merge_request_checks.id` is the primary key in Postgres, so reusing an id is a
-        // unique violation that `map_write_error` reports as `Duplicate`. `HashMap::insert`
-        // overwrote the row instead, silently replacing another request's review evidence while
-        // the caller was told the write succeeded. Checked under the same critical section that
-        // stores the check, in the `projects` -> `git_merge_requests` ->
-        // `git_merge_request_checks` order taken above.
         if checks.contains_key(&check.id) {
             return Err(RepoError::Duplicate(format!(
                 "git merge request check {}",
@@ -461,9 +465,10 @@ impl GitMergeRequestRepository for InMemoryStore {
     }
 
     async fn save_diff(&self, diff: &GitMergeRequestDiffDAO) -> Result<(), RepoError> {
-        // Same two cascading foreign keys as the checks: a diff belongs to a merge request
-        // row and to a project row. Lock order as in `insert_thread`: `projects` ->
-        // `git_merge_requests` -> `git_merge_request_diffs`.
+        // Same two cascading foreign keys as the checks (`0072_git_merge_requests.sql`): a diff
+        // belongs to a project row and to a merge request row, and both deletes take it with
+        // them. Re-checked under the locks that store the diff, in the crate's `projects` ->
+        // `git_merge_requests` -> `git_merge_request_diffs` order.
         let projects = self.projects.read().expect("lock poisoned");
         if !projects.contains_key(&diff.project_id) {
             return Err(RepoError::NotFound);
@@ -475,14 +480,15 @@ impl GitMergeRequestRepository for InMemoryStore {
         // One diff per merge request, like the Postgres adapter's delete-and-insert: the
         // stored diff is the current review object, and `latest_diff` is the only reader.
         let mut diffs = self.git_merge_request_diffs.write().expect("lock poisoned");
-        // `git_merge_request_diffs.id` is the primary key in Postgres too, so an id another row
-        // already holds is a unique violation that `map_write_error` reports as `Duplicate`.
-        // Checked before the `retain` below: that call drops this request's previous diff, and a
-        // refusal after it would leave the request without a diff. A row of *this* request is
-        // not a duplicate - Postgres deletes it in the same transaction before the insert.
-        if diffs.get(&diff.id).is_some_and(|stored| {
-            stored.project_id != diff.project_id || stored.merge_request_id != diff.merge_request_id
-        }) {
+        // `git_merge_request_diffs.id` is the table's primary key as well. Reusing the id of
+        // another merge request's diff is SQLSTATE 23505 in Postgres and rolls the whole
+        // transaction back, so both that diff and the one this call would replace stay. The
+        // retain + insert below replaced the other request's row and dropped this request's
+        // old one, leaving neither with a diff, and answered `Ok(())`.
+        if let Some(existing) = diffs.get(&diff.id)
+            && (existing.project_id != diff.project_id
+                || existing.merge_request_id != diff.merge_request_id)
+        {
             return Err(RepoError::Duplicate(format!(
                 "git merge request diff {}",
                 diff.id
@@ -519,9 +525,19 @@ mod tests {
     use super::*;
     use crate::InMemoryStore;
     use foundry_app::ProjectRepository;
-    use foundry_domain::{GitReviewAnchor, Project};
-    use std::sync::mpsc;
+    use foundry_domain::{GitReviewAnchor, GitReviewSide, Project, TaskDAO, WorkflowId};
+    use std::sync::Arc;
     use std::time::Duration;
+
+    fn project() -> Project {
+        Project::new(
+            "Foundry",
+            None,
+            "git@example.com:test/repo.git",
+            Uuid::now_v7(),
+        )
+        .unwrap()
+    }
 
     fn merge_request(project_id: Uuid) -> GitMergeRequestDAO {
         let now = OffsetDateTime::now_utc();
@@ -529,12 +545,12 @@ mod tests {
             id: Uuid::now_v7(),
             project_id,
             task_id: None,
-            title: "Review the change".to_string(),
+            title: "Code: fix login".to_string(),
             description: String::new(),
-            source_branch: "code/task".to_string(),
-            target_branch: "master".to_string(),
-            base_commit: "base".to_string(),
-            head_commit: "head".to_string(),
+            source_branch: "code/task-1".to_string(),
+            target_branch: "main".to_string(),
+            base_commit: "a".repeat(64),
+            head_commit: "b".repeat(64),
             status: GitMergeRequestStatus::Open,
             created_by: Uuid::now_v7(),
             created_at: now,
@@ -548,16 +564,21 @@ mod tests {
         }
     }
 
-    fn draft_thread(request: &GitMergeRequestDAO) -> GitReviewThreadDAO {
+    fn thread(request: &GitMergeRequestDAO, author_id: Uuid) -> GitReviewThreadDAO {
         GitReviewThreadDAO {
             id: Uuid::now_v7(),
             project_id: request.project_id,
             merge_request_id: request.id,
             anchor_commit: request.head_commit.clone(),
-            anchor: GitReviewAnchor::General,
+            anchor: GitReviewAnchor::FileLine {
+                path: "src/login.rs".to_string(),
+                line: 12,
+                side: GitReviewSide::Head,
+                blob_sha: "c".repeat(64),
+            },
             status: GitReviewThreadStatus::Open,
-            author_kind: "agent".to_string(),
-            author_id: Uuid::now_v7(),
+            author_kind: "human".to_string(),
+            author_id,
             blocking: false,
             created_at: OffsetDateTime::now_utc(),
             resolved_by: None,
@@ -566,385 +587,421 @@ mod tests {
         }
     }
 
-    fn draft_comment(thread: &GitReviewThreadDAO) -> GitReviewCommentDAO {
+    fn comment(thread: &GitReviewThreadDAO, author_id: Uuid, body: &str) -> GitReviewCommentDAO {
         GitReviewCommentDAO {
             id: Uuid::now_v7(),
             project_id: thread.project_id,
             merge_request_id: thread.merge_request_id,
             thread_id: thread.id,
-            author_kind: "agent".to_string(),
-            author_id: Uuid::now_v7(),
-            body: "Please fix this".to_string(),
+            author_kind: "human".to_string(),
+            author_id,
+            body: body.to_string(),
             created_at: OffsetDateTime::now_utc(),
         }
     }
 
-    async fn store_with_thread() -> (
-        std::sync::Arc<InMemoryStore>,
-        GitMergeRequestDAO,
-        GitReviewThreadDAO,
-    ) {
-        let store = std::sync::Arc::new(InMemoryStore::new());
-        let project = Project::new(
-            "Foundry",
-            None,
-            "git@example.com:test/repo.git",
-            Uuid::now_v7(),
-        )
-        .unwrap();
+    fn check(request: &GitMergeRequestDAO) -> GitMergeRequestCheckDAO {
+        GitMergeRequestCheckDAO {
+            id: Uuid::now_v7(),
+            project_id: request.project_id,
+            merge_request_id: request.id,
+            kind: "test".to_string(),
+            command: "cargo test".to_string(),
+            exit_code: Some(0),
+            summary: "ok".to_string(),
+            log: String::new(),
+            commit: request.head_commit.clone(),
+            created_at: OffsetDateTime::now_utc(),
+        }
+    }
+
+    fn diff(request: &GitMergeRequestDAO, patch: &str) -> GitMergeRequestDiffDAO {
+        GitMergeRequestDiffDAO {
+            id: Uuid::now_v7(),
+            project_id: request.project_id,
+            merge_request_id: request.id,
+            base_commit: request.base_commit.clone(),
+            head_commit: request.head_commit.clone(),
+            patch: patch.to_string(),
+            created_at: OffsetDateTime::now_utc(),
+        }
+    }
+
+    /// A store holding one project, one merge request and one open review thread.
+    async fn store_with_thread() -> (Arc<InMemoryStore>, GitMergeRequestDAO, GitReviewThreadDAO) {
+        let store = Arc::new(InMemoryStore::new());
+        let project = project();
         ProjectRepository::insert(&*store, &project).await.unwrap();
         let request = merge_request(project.id);
         GitMergeRequestRepository::insert(&*store, &request)
             .await
             .unwrap();
-        let thread = draft_thread(&request);
-        let first = draft_comment(&thread);
-        GitMergeRequestRepository::insert_thread(&*store, &thread, &first)
-            .await
-            .unwrap();
+        let thread = thread(&request, Uuid::now_v7());
+        let first = comment(&thread, Uuid::now_v7(), "This branch drops the error path.");
+        store.insert_thread(&thread, &first).await.unwrap();
         (store, request, thread)
     }
 
-    /// `insert_thread` takes `git_review_threads` and then `git_review_comments`;
-    /// `add_comment` took the two locks the other way round. One `insert_thread` and one
-    /// `add_comment` running at the same time could each hold the lock the other was waiting
-    /// for, and both blocked until the process was restarted - the two writes never meet in a
-    /// single-threaded test, so this one runs them on four threads. Each worker also reports
-    /// what it wrote: a lost row (a write refused, or a write that succeeded without storing
-    /// anything) fails here as loudly as a deadlock, which the earlier version of this test,
-    /// discarding both results and checking only that the threads finished, did not.
-    #[test]
-    fn concurrent_thread_writes_and_comment_writes_do_not_deadlock() {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .build()
-            .unwrap();
-        let (store, request, thread) = runtime.block_on(store_with_thread());
-        let (finished, wait) = mpsc::channel();
-        for worker in 0..4 {
-            let store = store.clone();
-            let request = request.clone();
-            let thread = thread.clone();
-            let finished = finished.clone();
-            std::thread::spawn(move || {
-                let runtime = tokio::runtime::Builder::new_current_thread()
-                    .build()
-                    .unwrap();
-                let mut written = 0;
-                for _ in 0..50 {
-                    let written_here = if worker % 2 == 0 {
-                        let new_thread = draft_thread(&request);
-                        let new_comment = draft_comment(&new_thread);
-                        runtime
-                            .block_on(GitMergeRequestRepository::insert_thread(
-                                &*store,
-                                &new_thread,
-                                &new_comment,
-                            ))
-                            .map(|()| 1)
-                    } else {
-                        let new_comment = draft_comment(&thread);
-                        runtime
-                            .block_on(GitMergeRequestRepository::add_comment(
-                                &*store,
-                                &new_comment,
-                            ))
-                            .map(usize::from)
-                    };
-                    match written_here {
-                        Ok(stored) => written += stored,
-                        Err(error) => {
-                            let _ = finished.send(Err((worker, error)));
-                            return;
-                        }
-                    }
-                }
-                let _ = finished.send(Ok(written));
-            });
+    /// `add_comment` takes `git_review_threads` before `git_review_comments`.
+    ///
+    /// The crate's one lock order is `git_merge_requests` -> `git_review_threads` ->
+    /// `git_review_comments` (see the module doc): `insert_thread` takes the thread lock and
+    /// then the comment lock, and `ProjectRepository::delete` takes the same pair in the same
+    /// order. `add_comment` used to take them the other way round, so one request creating a
+    /// thread and one replying each held the lock the other needed, and both blocked for ever.
+    ///
+    /// The thread lock is held here, which stops `add_comment` at its first acquisition. The
+    /// comment lock must still be free: a writer that took it before waiting for the thread
+    /// lock would hold it here, which is exactly the reverse order.
+    // The thread lock is held across the awaits below on purpose: it is what stops
+    // `add_comment` at its first acquisition, and the test has to look at the comment lock
+    // while it waits.
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn adding_a_comment_takes_the_thread_lock_before_the_comment_lock() {
+        let (store, _request, thread) = store_with_thread().await;
+        let reply = comment(
+            &thread,
+            Uuid::now_v7(),
+            "Fixed and added a regression test.",
+        );
+
+        let held = store.git_review_threads.write().expect("lock poisoned");
+        let writer = {
+            let store = Arc::clone(&store);
+            let reply = reply.clone();
+            tokio::spawn(async move { store.add_comment(&reply).await })
+        };
+        for _ in 0..200 {
+            tokio::task::yield_now().await;
         }
-        let mut written = 0;
-        for _ in 0..4 {
-            let outcome = wait
-                .recv_timeout(Duration::from_secs(30))
-                .expect("insert_thread and add_comment deadlocked on the two locks");
-            match outcome {
-                Ok(writes) => written += writes,
-                Err((worker, error)) => {
-                    panic!("worker {worker} had a write refused: {error:?}")
-                }
-            }
-        }
-        assert_eq!(written, 200, "every write has to be accepted");
-        let threads = runtime
-            .block_on(GitMergeRequestRepository::threads(
-                &*store,
-                request.project_id,
-                request.id,
-            ))
-            .unwrap();
-        let comments = runtime
-            .block_on(GitMergeRequestRepository::comments(
-                &*store,
-                request.project_id,
-                request.id,
-            ))
-            .unwrap();
-        assert_eq!(threads.len(), 101, "1 stored thread + 2 workers x 50");
-        assert_eq!(comments.len(), 201, "1 stored comment + 2 x 50 + 2 x 50");
+        assert!(
+            !writer.is_finished(),
+            "add_comment finished although the thread lock is held"
+        );
+        assert!(
+            store.git_review_comments.try_write().is_ok(),
+            "add_comment held git_review_comments while it waited for git_review_threads, the \
+             reverse of insert_thread's threads -> comments order: two concurrent writers \
+             deadlock"
+        );
+        drop(held);
+        assert!(
+            writer
+                .await
+                .expect("the writing task does not panic")
+                .expect("the comment is stored")
+        );
+        assert!(
+            store
+                .git_review_comments
+                .read()
+                .unwrap()
+                .contains_key(&reply.id)
+        );
     }
 
-    /// `git_review_comments.id` is the primary key in Postgres; the second `insert_thread`
-    /// with the same comment id is a `Duplicate` there.
+    /// A thread create and a reply to another thread, started together, both finish.
+    ///
+    /// This is the pair that used to deadlock: `insert_thread` is `threads` -> `comments` and
+    /// took both write locks, `add_comment` was `comments` -> `threads`. The timeout reports a
+    /// deadlock instead of hanging the test binary - the two writers block two worker threads
+    /// of the four, so the timer still runs.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_new_thread_and_a_reply_started_together_both_finish() {
+        for _ in 0..16 {
+            let (store, request, existing) = store_with_thread().await;
+            let barrier = Arc::new(tokio::sync::Barrier::new(2));
+
+            let creating = {
+                let store = Arc::clone(&store);
+                let barrier = Arc::clone(&barrier);
+                let thread = thread(&request, Uuid::now_v7());
+                let first = comment(&thread, Uuid::now_v7(), "A comment on a new thread.");
+                tokio::spawn(async move {
+                    barrier.wait().await;
+                    store.insert_thread(&thread, &first).await
+                })
+            };
+            let replying = {
+                let store = Arc::clone(&store);
+                let barrier = Arc::clone(&barrier);
+                let reply = comment(&existing, Uuid::now_v7(), "A reply on the existing thread.");
+                tokio::spawn(async move {
+                    barrier.wait().await;
+                    store.add_comment(&reply).await
+                })
+            };
+
+            let joined = tokio::time::timeout(Duration::from_secs(10), async {
+                (creating.await, replying.await)
+            })
+            .await;
+            let (created, replied) = joined.expect(
+                "a new review thread and a reply started together never finished: the writers \
+                 wait for each other's locks",
+            );
+            created
+                .expect("the creating task does not panic")
+                .expect("the thread is stored");
+            assert!(
+                replied
+                    .expect("the replying task does not panic")
+                    .expect("the reply is stored")
+            );
+        }
+    }
+
+    /// `git_review_comments.id` is a primary key in Postgres, so a second write of the same id
+    /// is `Duplicate` there (SQLSTATE 23505, `map_write_error`), not a replacement.
+    ///
+    /// Both in-memory writes used `HashMap::insert`: `add_comment` returned `Ok(true)` and
+    /// `insert_thread` `Ok(())`, so a replayed or retried delivery rewrote the stored comment -
+    /// body, author and audit columns - of a review thread that was already there, and the
+    /// caller saw no error.
     #[tokio::test]
-    async fn insert_thread_rejects_a_duplicate_comment_id() {
-        let (store, request, _first_thread) = store_with_thread().await;
-        let second_thread = draft_thread(&request);
-        let mut second_comment = draft_comment(&second_thread);
-        let stored = GitMergeRequestRepository::comments(&*store, request.project_id, request.id)
+    async fn a_replayed_review_comment_id_is_refused() {
+        let (store, request, first_thread) = store_with_thread().await;
+        let first = store
+            .git_review_comments
+            .read()
+            .unwrap()
+            .values()
+            .find(|comment| comment.thread_id == first_thread.id)
+            .cloned()
+            .expect("the first comment of the thread is stored");
+
+        let mut replayed = first.clone();
+        replayed.body = "Replayed body.".to_string();
+        replayed.author_id = Uuid::now_v7();
+        assert!(
+            matches!(
+                store.add_comment(&replayed).await,
+                Err(RepoError::Duplicate(_))
+            ),
+            "a replayed comment id was accepted"
+        );
+
+        // The first comment of a new thread is checked under the same lock: the refused call
+        // leaves neither the comment nor the thread it named in the store.
+        let other = thread(&request, Uuid::now_v7());
+        let mut duplicate = comment(&other, Uuid::now_v7(), "Another body.");
+        duplicate.id = first.id;
+        assert!(
+            matches!(
+                store.insert_thread(&other, &duplicate).await,
+                Err(RepoError::Duplicate(_))
+            ),
+            "a new thread reusing a stored comment id was accepted"
+        );
+        assert!(
+            !store
+                .git_review_threads
+                .read()
+                .unwrap()
+                .contains_key(&other.id),
+            "the refused thread was stored anyway"
+        );
+
+        let stored = store
+            .git_review_comments
+            .read()
+            .unwrap()
+            .get(&first.id)
+            .cloned()
+            .expect("the first comment is still stored");
+        assert_eq!(stored.body, first.body, "the stored body was replaced");
+        assert_eq!(
+            stored.author_id, first.author_id,
+            "the stored author was replaced"
+        );
+        assert_eq!(stored.created_at, first.created_at);
+    }
+
+    /// `git_merge_requests.task_id ... references tasks (id) on delete set null` (0072).
+    ///
+    /// A git merge request of one project may name a task of another (`task_id` is `nullable`
+    /// and not tied to the request's project). Deleting the task's project clears the column
+    /// and keeps the request; the in-memory delete only dropped the requests of the deleted
+    /// project and left this one pointing at a task that was no longer there.
+    #[tokio::test]
+    async fn deleting_the_project_of_a_task_clears_the_task_of_another_projects_request() {
+        let store = Arc::new(InMemoryStore::new());
+        let owner = project();
+        let task = TaskDAO::new(
+            owner.id,
+            None,
+            WorkflowId::new("development_iteration"),
+            1,
+            "iteration".to_string(),
+            OffsetDateTime::now_utc(),
+        );
+        ProjectRepository::insert_with_root(&*store, &owner, &task, &[])
             .await
             .unwrap();
-        second_comment.id = stored[0].id;
 
-        let result =
-            GitMergeRequestRepository::insert_thread(&*store, &second_thread, &second_comment)
-                .await;
-        assert!(matches!(result, Err(RepoError::Duplicate(_))));
+        let other = project();
+        ProjectRepository::insert(&*store, &other).await.unwrap();
+        let mut request = merge_request(other.id);
+        request.task_id = Some(task.id);
+        GitMergeRequestRepository::insert(&*store, &request)
+            .await
+            .unwrap();
+
+        ProjectRepository::delete(&*store, owner.id, owner.version)
+            .await
+            .expect("the task's project is deleted");
+
         assert!(
-            GitMergeRequestRepository::thread(
-                &*store,
-                request.project_id,
-                request.id,
-                second_thread.id
-            )
+            !store.tasks.read().unwrap().contains(task.id),
+            "the task of the deleted project stayed in the store"
+        );
+        let stored = GitMergeRequestRepository::get(&*store, other.id, request.id)
             .await
             .unwrap()
-            .is_none(),
-            "the refused thread is not stored either"
-        );
-    }
-
-    /// `git_review_threads.project_id` and `git_review_comments.project_id` are foreign keys
-    /// into `projects` in Postgres; the pair this test writes names a project that is not
-    /// there, so both rows have to be refused with `NotFound` instead of being stored where no
-    /// query would reach them.
-    #[tokio::test]
-    async fn insert_thread_rejects_a_missing_project() {
-        let (store, request, _first_thread) = store_with_thread().await;
-        let mut thread = draft_thread(&request);
-        thread.project_id = Uuid::now_v7();
-        // `draft_comment` copies the thread's columns, so the consistency check still passes
-        // and the project check is the one that answers.
-        let comment = draft_comment(&thread);
-
-        let result = GitMergeRequestRepository::insert_thread(&*store, &thread, &comment).await;
-        assert!(matches!(result, Err(RepoError::NotFound)));
+            .expect("the other project's request was deleted with the task's project");
         assert_eq!(
-            GitMergeRequestRepository::threads(&*store, request.project_id, request.id)
-                .await
-                .unwrap()
-                .len(),
-            1,
-            "the refused thread must not be stored"
-        );
-        assert_eq!(
-            GitMergeRequestRepository::comments(&*store, request.project_id, request.id)
-                .await
-                .unwrap()
-                .len(),
-            1,
-            "the refused comment must not be stored"
-        );
-    }
-
-    /// The checks and the diff cascade from the request and from the project, so a check or a
-    /// diff naming a project that is not there has to be `NotFound` in both backends - the
-    /// memory store used to accept the write and hide the row behind a `project_id` no reader
-    /// asks for.
-    #[tokio::test]
-    async fn check_and_diff_writes_reject_a_missing_project() {
-        let (store, request, _thread) = store_with_thread().await;
-        let missing_project = Uuid::now_v7();
-        let check = GitMergeRequestCheckDAO {
-            id: Uuid::now_v7(),
-            project_id: missing_project,
-            merge_request_id: request.id,
-            kind: "test".to_string(),
-            command: "cargo test".to_string(),
-            exit_code: Some(0),
-            summary: String::new(),
-            log: String::new(),
-            commit: request.head_commit.clone(),
-            created_at: OffsetDateTime::now_utc(),
-        };
-        assert!(matches!(
-            GitMergeRequestRepository::insert_check(&*store, &check).await,
-            Err(RepoError::NotFound)
-        ));
-        let diff = GitMergeRequestDiffDAO {
-            id: Uuid::now_v7(),
-            project_id: missing_project,
-            merge_request_id: request.id,
-            base_commit: "base".to_string(),
-            head_commit: "head".to_string(),
-            patch: String::new(),
-            created_at: OffsetDateTime::now_utc(),
-        };
-        assert!(matches!(
-            GitMergeRequestRepository::save_diff(&*store, &diff).await,
-            Err(RepoError::NotFound)
-        ));
-        assert!(
-            GitMergeRequestRepository::checks_at_commit(
-                &*store,
-                request.project_id,
-                request.id,
-                &check.commit,
-            )
-            .await
-            .unwrap()
-            .is_empty()
+            stored.task_id, None,
+            "the request still names the task that was deleted"
         );
         assert!(
-            GitMergeRequestRepository::latest_diff(&*store, request.project_id, request.id)
-                .await
+            store
+                .git_merge_requests
+                .read()
                 .unwrap()
-                .is_none()
+                .contains_key(&request.id),
+            "the other project's request stayed in the store"
         );
     }
 
-    /// `git_review_comments.id` is the primary key in Postgres; a second `add_comment` with an
-    /// id that is already stored is a unique violation and reaches the caller as `Duplicate`,
-    /// with the first row untouched. The memory store used to overwrite the row and report
-    /// success, so the two backends disagreed on the very same call.
+    /// `git_review_threads.project_id`, `git_merge_request_checks.project_id` and
+    /// `git_merge_request_diffs.project_id` are all `references projects (id) on delete
+    /// cascade` in `0072_git_merge_requests.sql`, and `insert_thread` only re-checked the
+    /// merge request a thread named. A thread (or a check, or a diff) filed under a project
+    /// row that was not there was stored anyway, and no path could ever reclaim it: the
+    /// project id never existed, so `ProjectRepository::delete` answers `NotFound` for it.
     #[tokio::test]
-    async fn add_comment_rejects_a_duplicate_id() {
-        let (store, request, thread) = store_with_thread().await;
-        let stored = GitMergeRequestRepository::comments(&*store, request.project_id, request.id)
+    async fn a_thread_a_check_and_a_diff_need_their_project() {
+        let store = Arc::new(InMemoryStore::new());
+        let owner = project();
+        ProjectRepository::insert(&*store, &owner).await.unwrap();
+        let request = merge_request(owner.id);
+        GitMergeRequestRepository::insert(&*store, &request)
             .await
             .unwrap();
+        let gone = Uuid::now_v7();
+
+        let mut orphan_thread = thread(&request, Uuid::now_v7());
+        orphan_thread.project_id = gone;
+        let first = comment(
+            &orphan_thread,
+            Uuid::now_v7(),
+            "A comment on a thread of a project that is not there.",
+        );
+        assert!(
+            matches!(
+                store.insert_thread(&orphan_thread, &first).await,
+                Err(RepoError::NotFound)
+            ),
+            "a thread of a project that does not exist was accepted"
+        );
+        assert!(
+            !store
+                .git_review_threads
+                .read()
+                .unwrap()
+                .contains_key(&orphan_thread.id),
+            "the refused thread was stored anyway"
+        );
+        assert!(
+            !store
+                .git_review_comments
+                .read()
+                .unwrap()
+                .contains_key(&first.id),
+            "the first comment of the refused thread was stored anyway"
+        );
+
+        let mut orphan_check = check(&request);
+        orphan_check.project_id = gone;
+        assert!(
+            matches!(
+                store.insert_check(&orphan_check).await,
+                Err(RepoError::NotFound)
+            ),
+            "a check of a project that does not exist was accepted"
+        );
+        assert!(
+            !store
+                .git_merge_request_checks
+                .read()
+                .unwrap()
+                .contains_key(&orphan_check.id)
+        );
+
+        let mut orphan_diff = diff(&request, "a patch");
+        orphan_diff.project_id = gone;
+        assert!(
+            matches!(
+                store.save_diff(&orphan_diff).await,
+                Err(RepoError::NotFound)
+            ),
+            "a diff of a project that does not exist was accepted"
+        );
+        assert!(
+            store.git_merge_request_diffs.read().unwrap().is_empty(),
+            "the refused diff was stored anyway"
+        );
+    }
+
+    /// `git_merge_request_diffs.id` is the table's primary key in Postgres (`0072`), so
+    /// reusing the id of another merge request's diff is SQLSTATE 23505 -> `Duplicate`, and
+    /// the transaction rolls back with both rows kept.
+    ///
+    /// The in-memory `save_diff` retained this request's old diff and then inserted by id: a
+    /// reused id replaced the other request's diff and dropped this request's, leaving neither
+    /// with a diff and answering `Ok(())`. A replay of the same diff, for the request it
+    /// belongs to, still succeeds like the Postgres delete-and-insert.
+    #[tokio::test]
+    async fn reusing_another_requests_diff_id_is_refused() {
+        let (store, first_request, _thread) = store_with_thread().await;
+        let second_request = merge_request(first_request.project_id);
+        GitMergeRequestRepository::insert(&*store, &second_request)
+            .await
+            .unwrap();
+
+        let first = diff(&first_request, "the first patch");
+        store.save_diff(&first).await.unwrap();
+        let mut reused = diff(&second_request, "the second patch");
+        reused.id = first.id;
+        assert!(
+            matches!(store.save_diff(&reused).await, Err(RepoError::Duplicate(_))),
+            "a diff id that belongs to another merge request was accepted"
+        );
+        {
+            let stored = store.git_merge_request_diffs.read().unwrap();
+            assert_eq!(
+                stored.len(),
+                1,
+                "the refused write changed the stored diffs"
+            );
+            let kept = stored
+                .get(&first.id)
+                .expect("the first diff is still stored");
+            assert_eq!(
+                kept.merge_request_id, first_request.id,
+                "the first request's diff was replaced by the refused write"
+            );
+            assert_eq!(kept.patch, first.patch);
+        }
+
+        // The same diff, replayed for the request it belongs to, replaces itself.
+        store.save_diff(&first).await.unwrap();
+        let stored = store.git_merge_request_diffs.read().unwrap();
         assert_eq!(stored.len(), 1);
-        let mut duplicate = draft_comment(&thread);
-        duplicate.id = stored[0].id;
-        duplicate.body = "overwrite the first comment".to_string();
-
-        let result = GitMergeRequestRepository::add_comment(&*store, &duplicate).await;
-        assert!(matches!(result, Err(RepoError::Duplicate(_))));
-
-        let after = GitMergeRequestRepository::comments(&*store, request.project_id, request.id)
-            .await
-            .unwrap();
-        assert_eq!(after.len(), 1, "the refused write must not add a row");
         assert_eq!(
-            after[0].body, "Please fix this",
-            "the stored comment must keep its body"
-        );
-    }
-
-    /// `git_merge_request_checks.id` is the primary key in Postgres, so a second check with an
-    /// id that is already stored is a unique violation that `map_write_error` reports as
-    /// `Duplicate`. The memory store used `HashMap::insert` and answered `Ok`, which replaced
-    /// another request's row without a word while `checks_at_commit` - the input of the
-    /// approve/merge gate - silently lost it.
-    #[tokio::test]
-    async fn insert_check_rejects_a_duplicate_id() {
-        let (store, request, _thread) = store_with_thread().await;
-        let check = GitMergeRequestCheckDAO {
-            id: Uuid::now_v7(),
-            project_id: request.project_id,
-            merge_request_id: request.id,
-            kind: "test".to_string(),
-            command: "cargo test".to_string(),
-            exit_code: Some(0),
-            summary: "all green".to_string(),
-            log: String::new(),
-            commit: request.head_commit.clone(),
-            created_at: OffsetDateTime::now_utc(),
-        };
-        GitMergeRequestRepository::insert_check(&*store, &check)
-            .await
-            .unwrap();
-
-        let other = merge_request(request.project_id);
-        GitMergeRequestRepository::insert(&*store, &other)
-            .await
-            .unwrap();
-        let mut duplicate = check.clone();
-        duplicate.merge_request_id = other.id;
-        duplicate.commit = other.head_commit.clone();
-        duplicate.summary = "overwrite the first check".to_string();
-
-        let result = GitMergeRequestRepository::insert_check(&*store, &duplicate).await;
-        assert!(matches!(result, Err(RepoError::Duplicate(_))));
-
-        let first = GitMergeRequestRepository::checks_at_commit(
-            &*store,
-            request.project_id,
-            request.id,
-            &check.commit,
-        )
-        .await
-        .unwrap();
-        assert_eq!(first.len(), 1, "the refused write must not move the row");
-        assert_eq!(
-            first[0].summary, "all green",
-            "the stored check must keep its summary"
-        );
-        assert!(
-            GitMergeRequestRepository::checks_at_commit(
-                &*store,
-                other.project_id,
-                other.id,
-                &duplicate.commit
-            )
-            .await
-            .unwrap()
-            .is_empty(),
-            "the refused write must not appear under the other request"
-        );
-    }
-
-    /// `git_merge_request_diffs.id` is the primary key in Postgres: reusing an id that belongs
-    /// to another request is a unique violation, answered `Duplicate`, and the transaction
-    /// rolls back. The memory store used to `retain` this request's old diff and then overwrite
-    /// the other request's row by id - that request's `latest_diff` was gone with no error.
-    #[tokio::test]
-    async fn save_diff_rejects_a_duplicate_id() {
-        let (store, request, _thread) = store_with_thread().await;
-        let diff = GitMergeRequestDiffDAO {
-            id: Uuid::now_v7(),
-            project_id: request.project_id,
-            merge_request_id: request.id,
-            base_commit: "base".to_string(),
-            head_commit: "head".to_string(),
-            patch: "the first patch".to_string(),
-            created_at: OffsetDateTime::now_utc(),
-        };
-        GitMergeRequestRepository::save_diff(&*store, &diff)
-            .await
-            .unwrap();
-
-        let other = merge_request(request.project_id);
-        GitMergeRequestRepository::insert(&*store, &other)
-            .await
-            .unwrap();
-        let mut duplicate = diff.clone();
-        duplicate.merge_request_id = other.id;
-        duplicate.patch = "the other patch".to_string();
-
-        let result = GitMergeRequestRepository::save_diff(&*store, &duplicate).await;
-        assert!(matches!(result, Err(RepoError::Duplicate(_))));
-
-        let first = GitMergeRequestRepository::latest_diff(&*store, request.project_id, request.id)
-            .await
-            .unwrap()
-            .expect("the refused write must not take the first request's diff away");
-        assert_eq!(first.id, diff.id);
-        assert_eq!(first.patch, "the first patch");
-        assert!(
-            GitMergeRequestRepository::latest_diff(&*store, other.project_id, other.id)
-                .await
-                .unwrap()
-                .is_none(),
-            "the refused write must not become the other request's diff"
+            stored.get(&first.id).unwrap().merge_request_id,
+            first_request.id
         );
     }
 }

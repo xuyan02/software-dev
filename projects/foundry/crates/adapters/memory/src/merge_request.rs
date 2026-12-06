@@ -16,11 +16,10 @@ impl MergeRequestRepository for InMemoryStore {
         actors: &[TaskActorDAO],
         events: &[DomainEvent],
     ) -> Result<(), RepoError> {
-        // Everything is checked before anything is written, and every row written here is one
-        // of the rows checked: the request's project, the task it belongs to (which points at
-        // the same project) and the actors are all verified under the locks that store them, in
-        // the `projects` -> `tasks` -> `merge_requests` order `ProjectRepository::delete` takes
-        // the same three locks in.
+        // Everything is checked before anything is written, under the locks that store it: the
+        // request's project, the task this call writes, the task the request names and the
+        // actors. Those locks are taken in the `projects` -> `tasks` -> `merge_requests` order
+        // `ProjectRepository::delete` takes its locks in, before the first row is written.
         //
         // These used to be two critical sections: the task and its actors were written under
         // `projects.read()` + `tasks.write()`, both guards released with the block, and only
@@ -39,13 +38,16 @@ impl MergeRequestRepository for InMemoryStore {
                 merge_request.id
             )));
         }
+        // `task_id uuid not null unique` in 0048: one request per task, whichever task the
+        // request names, so the key checked is the request's own `task_id` and not the task
+        // this call writes.
         if requests
             .values()
-            .any(|existing| existing.task_id == task.id)
+            .any(|existing| existing.task_id == merge_request.task_id)
         {
             return Err(RepoError::Duplicate(format!(
                 "merge request for task {}",
-                task.id
+                merge_request.task_id
             )));
         }
         // The task of a merge request is a task row like any other: its project and the
@@ -68,6 +70,26 @@ impl MergeRequestRepository for InMemoryStore {
             .iter()
             .any(|actor| actor.task_id != task.id && !tasks.contains(actor.task_id))
         {
+            return Err(RepoError::NotFound);
+        }
+        // The request names the task it belongs to: `arche_merge_requests.task_id ...
+        // references tasks (id)` in Postgres (`migrations/0048_design_space_merge_requests.sql`,
+        // renamed to `arche_merge_requests` in 0074). The task row is written by this call, so
+        // a request that names it is checked against the row this call stores; a request that
+        // names another task has to name one the store already holds. Nothing checked it on
+        // this entry point, unlike `insert` below: a call stored the task and then a request
+        // whose `task_id` pointed at no row at all. Postgres refuses that write with 23503,
+        // which `map_write_error` turns into `Backend` (500) for the moment; here it is
+        // `NotFound`, the crate's answer for a write that names a missing row (see `lib.rs`
+        // and Issue 01a247c8-589d-75f5-aa88-10d6c829d5b4).
+        //
+        // The request's project and its task stay independent keys, exactly as in 0048:
+        // `project_id references projects (id)` and `task_id references tasks (id)` are two
+        // separate foreign keys, and nothing ties the task's own project to the request's. A
+        // request filed under one project may name a task of another; `insert` below accepts
+        // that pair for the same reason, and refusing it here answered 409 where Postgres
+        // answers 200.
+        if merge_request.task_id != task.id && !tasks.contains(merge_request.task_id) {
             return Err(RepoError::NotFound);
         }
         Self::write_task(&projects, &mut tasks, task, &[], events)?;
@@ -375,40 +397,6 @@ mod tests {
         );
     }
 
-    /// A merge request is not written for a task whose parent is not there, even when the
-    /// task itself would be a new row of a live project.
-    ///
-    /// The request's task is a task row like any other (`arche_merge_requests.task_id
-    /// references tasks (id)`), so the call has to answer the question `tasks.parent_id`
-    /// asks before it writes anything: `InMemoryStore::write_task` answers `NotFound`. Postgres
-    /// used to leave this write path to the two keys of 0086, where a missing parent and a
-    /// parent of another project share one `foreign_key_violation` (and 0006's single-column
-    /// key fires as well), so the answer depended on which constraint fired first.
-    #[tokio::test]
-    async fn a_merge_request_is_not_written_for_a_task_whose_parent_is_gone() {
-        let store = InMemoryStore::new();
-        let project = project();
-        ProjectRepository::insert(&store, &project).await.unwrap();
-
-        let mut task = review_task(project.id);
-        task.parent_id = Some(Uuid::now_v7());
-        let merge_request = request(project.id, task.id);
-        assert!(matches!(
-            store
-                .insert_with_task(&merge_request, &task, &[], &[event(&task)])
-                .await,
-            Err(RepoError::NotFound)
-        ));
-        assert!(
-            store.merge_requests.read().unwrap().is_empty(),
-            "the request of a task whose parent is not there was stored"
-        );
-        assert!(
-            !store.tasks.read().unwrap().contains(task.id),
-            "the task of a request that was refused was stored"
-        );
-    }
-
     /// The request row is written while the project and task rows it points at are still
     /// checked - one critical section, not two.
     ///
@@ -544,5 +532,98 @@ mod tests {
                 }
             }
         }
+    }
+    /// `insert_with_task` writes the task, so the request has to name a task that is there.
+    ///
+    /// `arche_merge_requests.task_id ... references tasks (id)` is a foreign key in Postgres
+    /// (`migrations/0048_design_space_merge_requests.sql`): a request naming a task no row
+    /// holds is refused there before any row is stored (SQLSTATE 23503, which
+    /// `map_write_error` answers with `Backend` for the moment - here `NotFound`, the crate's
+    /// error for a write that names a missing row). This call used to store the task and then
+    /// a request whose `task_id` pointed at nothing.
+    ///
+    /// What 0048 does not tie together is the request's project and its task:
+    /// `project_id references projects (id)` and `task_id references tasks (id)` are two
+    /// independent foreign keys, so a request filed under one project naming a task of another
+    /// is a pair Postgres stores - and this adapter stores it too.
+    #[tokio::test]
+    async fn a_request_stored_with_its_task_names_a_task_that_is_there() {
+        let store = InMemoryStore::new();
+        let owner_project = project();
+        ProjectRepository::insert(&store, &owner_project)
+            .await
+            .unwrap();
+        let task = review_task(owner_project.id);
+
+        let missing_task = request(owner_project.id, Uuid::now_v7());
+        assert!(matches!(
+            MergeRequestRepository::insert_with_task(&store, &missing_task, &task, &[], &[]).await,
+            Err(RepoError::NotFound)
+        ));
+        assert!(
+            !store.tasks.read().unwrap().contains(task.id),
+            "the task of a refused request was stored"
+        );
+
+        let elsewhere = project();
+        ProjectRepository::insert(&store, &elsewhere).await.unwrap();
+        let elsewhere_task = review_task(elsewhere.id);
+        {
+            let (projects, mut tasks) = store.lock_project_tasks();
+            InMemoryStore::write_task(&projects, &mut tasks, &elsewhere_task, &[], &[]).unwrap();
+        }
+
+        // `project_id` is this project and `task_id` a task of the other one: two independent
+        // foreign keys, both satisfied, so the pair is stored.
+        let cross_project = request(owner_project.id, elsewhere_task.id);
+        MergeRequestRepository::insert_with_task(&store, &cross_project, &task, &[], &[])
+            .await
+            .expect(
+                "a request naming an existing task of another project is a pair Postgres stores",
+            );
+        assert!(
+            store
+                .merge_requests
+                .read()
+                .unwrap()
+                .contains_key(&cross_project.id),
+            "the request was not stored"
+        );
+        assert_eq!(
+            store
+                .find_for_task(owner_project.id, elsewhere_task.id)
+                .await
+                .unwrap()
+                .map(|request| request.id),
+            Some(cross_project.id),
+            "the stored request is not found under the task it names"
+        );
+        assert!(
+            store.tasks.read().unwrap().contains(task.id),
+            "the task written with the request was not stored"
+        );
+
+        // `arche_merge_requests.task_id ... references tasks (id) on delete cascade`: deleting
+        // the project the named task lives in takes the request, although the request's own
+        // project stays.
+        ProjectRepository::delete(&store, elsewhere.id, elsewhere.version)
+            .await
+            .expect("the other project is deleted");
+        assert!(
+            !store
+                .merge_requests
+                .read()
+                .unwrap()
+                .contains_key(&cross_project.id),
+            "a request naming a deleted task stayed behind"
+        );
+        assert!(
+            store
+                .projects
+                .read()
+                .unwrap()
+                .contains_key(&owner_project.id),
+            "deleting the other project also deleted this one"
+        );
     }
 }

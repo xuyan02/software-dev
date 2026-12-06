@@ -282,55 +282,31 @@ fn backend(error: sqlx::Error) -> RepoError {
     }
 }
 
-/// The sentence both adapters answer with when a task write names a parent that belongs to
-/// another project. 0086's `tasks_parent_same_project` key also rejects that row,
-/// and `check_task_references` answers it before the insert; the sentence lives here so the
-/// key's mapping and the pre-check cannot drift apart. The memory adapter writes the same
-/// sentence out as a literal in `InMemoryStore::write_task` (`memory/src/task/write.rs`, the
-/// parent branch's `RepoError::Invalid`) - a change here has to be made there too.
-pub(crate) const PARENT_IN_ANOTHER_PROJECT: &str = "the parent task belongs to another project";
-
-/// The same sentence for a dependency, on 0086's `task_dependencies_dep_same_project` key; the
-/// memory adapter's copy is the dependency branch's `RepoError::Invalid` in
-/// `InMemoryStore::write_task` (`memory/src/task/write.rs`) as well.
-pub(crate) const DEPENDENCY_IN_ANOTHER_PROJECT: &str = "a dependency belongs to another project";
-
+/// Turns a failed write into the error class the callers above the ports reason with.
+///
+/// A write that names an id that is already stored is one answer on both adapters: the database
+/// refuses it as SQLSTATE 23505, and `DatabaseError::is_unique_violation` is the same test
+/// `insert_task_link_row` already uses. Every write path that maps its errors through this
+/// function - accounts, agents, issues, tasks, projects, code comments, review rows and file
+/// quality scores - therefore classifies a repeated key the same way, instead of each one
+/// reading the code itself. The memory adapter answers the same write `Duplicate`, so the two
+/// backends agree; a `Backend` here would have been a 500 for a request the other adapter
+/// rejects as a conflict.
+///
+/// A foreign-key violation (23503) is deliberately *not* mapped here yet: the memory adapter
+/// answers a write that names a row that is not there `NotFound` (or `Invalid`, for a parent or
+/// dependency of another project), while this adapter still answers `Backend`. Issue
+/// 01a247c8-589d-75f5-aa88-10d6c829d5b4 tracks the mapping that aligns them, and
+/// `memory/src/lib.rs`'s contract states the gap for the same reason.
 fn map_write_error(error: sqlx::Error) -> RepoError {
-    if let sqlx::Error::Database(database) = &error {
-        // `unique_violation`: the row this write names already exists. The memory adapter's
-        // row checks answer `Duplicate` for the same write.
-        if database.is_unique_violation() {
-            let detail = database
-                .constraint()
-                .map(str::to_string)
-                .unwrap_or_else(|| "unique value".to_string());
-            return RepoError::Duplicate(detail);
-        }
-        // `foreign_key_violation`: a row this write names is not there. Without this the
-        // request came back as a 500 from the database alone while the memory adapter -
-        // which re-checks the same rows - answered it as a missing row: a review comment
-        // whose author or task is gone, a task under a deleted project, and every other
-        // write that points at a row it does not own.
-        //
-        // 0086's `(id, project_id)` keys are the one exception: they are violated by a task
-        // of another project as well as by a missing one, and the memory adapter calls the
-        // first `Invalid` (`InMemoryStore::write_task`). `check_task_references` looks the
-        // parent and the dependencies up before the row is written, and every write path that
-        // stores a task row asks it first (`TaskRepository::insert`,
-        // `MergeRequestRepository::insert_with_task`, `ProjectRepository::insert_with_root`),
-        // so on those paths only a task deleted between the read and the insert still lands
-        // here - the keys mean "not a task of this project", which is `Invalid`.
-        if database.is_foreign_key_violation() {
-            return match database.constraint() {
-                Some("tasks_parent_same_project") => {
-                    RepoError::Invalid(PARENT_IN_ANOTHER_PROJECT.to_owned())
-                }
-                Some("task_dependencies_dep_same_project") => {
-                    RepoError::Invalid(DEPENDENCY_IN_ANOTHER_PROJECT.to_owned())
-                }
-                _ => RepoError::NotFound,
-            };
-        }
+    if let sqlx::Error::Database(database) = &error
+        && database.is_unique_violation()
+    {
+        let detail = database
+            .constraint()
+            .map(str::to_string)
+            .unwrap_or_else(|| "unique value".to_string());
+        return RepoError::Duplicate(detail);
     }
     backend(error)
 }

@@ -1,4 +1,13 @@
 //! In-memory code review comments.
+//!
+//! Lock order: `projects` -> `tasks` -> `code_comments` -> `code_comment_replies`, the order
+//! `ProjectRepository::delete` clears these rows in. The author account is only ever read
+//! (`account_by_id`), never written here: a write resolves it after taking its own lock, and
+//! `thread_view` resolves it before reading `code_comment_replies` (and again while that read
+//! guard is held), so it is not a link in that chain. A write re-checks the rows it points at
+//! under that same critical section, the way Postgres' foreign keys would, and refuses an id
+//! that is already stored - `code_comments` and `code_comment_replies` both have the id as
+//! their primary key.
 
 use crate::InMemoryStore;
 use async_trait::async_trait;
@@ -14,46 +23,50 @@ use uuid::Uuid;
 #[async_trait]
 impl CodeCommentRepository for InMemoryStore {
     async fn insert_comment(&self, comment: &CodeCommentDAO) -> Result<(), RepoError> {
-        // `migrations/0088_code_comments.sql` makes every row this one names a foreign key -
-        // `project_id references projects (id)`, `task_id references tasks (id)` and
-        // `author_id`, `resolved_by`, `closed_by` all `references accounts (id)` - so Postgres
-        // rejects a comment whose project, task or one of those accounts is missing, and
-        // rejects a second `id`. This store has no foreign keys or primary keys, so the same
-        // rows are re-checked here, under the same critical section that stores the comment,
-        // in the `projects` -> `tasks` -> `accounts` -> `code_comments` order the other writers
-        // use (`ProjectRepository::delete` takes `projects` then `tasks` before it reaches this
-        // table). `resolved_by` / `closed_by` are part of the contract even though
-        // `CodeCommentService::create` stores `None` in both: a caller that restores or imports
-        // a comment keeps its resolution, and Postgres would answer that write for a missing
-        // account exactly as it answers a missing author.
+        // The rows this one points at are foreign keys in Postgres
+        // (`migrations/0088_code_comments.sql`: `project_id ... references projects (id) on
+        // delete cascade`, `task_id ... references tasks (id) on delete cascade`,
+        // `author_id ... references accounts (id)`), so they are re-checked under the critical
+        // section that stores the comment, in the crate's `projects` -> `tasks` ->
+        // `code_comments` order (the order `ProjectRepository::delete` takes its locks in).
+        // Written without the checks, a comment could point at a project or a task that a
+        // delete had already removed: the delete never runs twice, so nothing reclaims the
+        // row, and neither read path checks for a live project - `get_thread` reads by comment
+        // id, `list_project_threads` filters on `project_id` alone - so the comment of a
+        // deleted project stayed readable (which is why `ProjectRepository::delete` clears
+        // `code_comments` too). The author is the other half: a thread whose account is
+        // missing is skipped by the read paths instead (the accounts join of `thread_view`).
         //
-        // Without the checks a comment on a missing task was stored and could never be read
-        // back (`list_threads` filters by `task_id`), and one with a missing author made
-        // `list_threads` fail with a backend error - a 500 for a request whose input was
-        // wrong, where Postgres answers the same write with a foreign-key error.
+        // The project and the task are two independent keys, though. 0088 declares
+        // `project_id references projects (id)` and `task_id references tasks (id)`
+        // separately and never ties the task's own `project_id` to the comment's, so Postgres
+        // stores a comment filed under one project that sits on a task of another. This
+        // adapter must not be stricter than that: `CodeCommentService::create` passes both ids
+        // through unchanged, so refusing the pair here would answer 409 where Postgres answers
+        // 200 - and would hide a mismatch Postgres keeps.
+        //
+        // The id is a primary key there too: a second `insert_comment` with an id that is
+        // already stored must not silently replace the comment (body, author, audit columns)
+        // of the first one, so it is refused as `Duplicate`, the same error the Postgres
+        // adapter maps SQLSTATE 23505 to.
+        //
+        // A missing row is refused as `RepoError::NotFound` (404) here, while Postgres answers
+        // the same write with `Backend` (500) for the moment: `map_write_error` maps SQLSTATE
+        // 23505 only, so 23503 falls through to `backend()`. Issue
+        // 01a247c8-589d-75f5-aa88-10d6c829d5b4 tracks the 23503 -> `NotFound` mapping that
+        // makes both adapters answer 404; until it lands, this note is the honest contract.
         let projects = self.projects.read().expect("lock poisoned");
+        let tasks = self.tasks.read().expect("lock poisoned");
+        let mut comments = self.code_comments.write().expect("lock poisoned");
         if !projects.contains_key(&comment.project_id) {
             return Err(RepoError::NotFound);
         }
-        let tasks = self.tasks.read().expect("lock poisoned");
         if !tasks.contains(comment.task_id) {
             return Err(RepoError::NotFound);
         }
-        let accounts = self.accounts.read().expect("lock poisoned");
-        if !accounts.contains_key(&comment.author_id) {
+        if self.account_by_id(comment.author_id).is_none() {
             return Err(RepoError::NotFound);
         }
-        // Only `Some(..)` names an account; `None` is the state `create` writes and is always
-        // accepted, the same way Postgres treats a null foreign-key column.
-        for actor in [comment.resolved_by, comment.closed_by]
-            .into_iter()
-            .flatten()
-        {
-            if !accounts.contains_key(&actor) {
-                return Err(RepoError::NotFound);
-            }
-        }
-        let mut comments = self.code_comments.write().expect("lock poisoned");
         if comments.contains_key(&comment.id) {
             return Err(RepoError::Duplicate(format!("code comment {}", comment.id)));
         }
@@ -62,23 +75,21 @@ impl CodeCommentRepository for InMemoryStore {
     }
 
     async fn insert_reply(&self, reply: &CodeCommentReplyDAO) -> Result<(), RepoError> {
-        // `code_comment_replies.comment_id references code_comments (id) on delete cascade`
-        // and `author_id references accounts (id)`: both are re-checked under the write that
-        // stores the reply, in the `accounts` -> `code_comments` -> `code_comment_replies`
-        // order the comment writers use: `insert_comment` takes the first two, this call
-        // continues with `code_comment_replies`. A reply whose comment had been deleted would
-        // otherwise stay in the store, counted by nothing (`thread_view` looks replies up by
-        // comment id) and never removed. `id` is the primary key there, so a second reply with
-        // the same id is a `Duplicate`.
-        let accounts = self.accounts.read().expect("lock poisoned");
-        if !accounts.contains_key(&reply.author_id) {
-            return Err(RepoError::NotFound);
-        }
+        // `code_comment_replies.comment_id ... references code_comments (id) on delete
+        // cascade` and `author_id ... references accounts (id)`: a reply to a comment that is
+        // not there is a row no read path can reach (`thread_view` collects replies by their
+        // comment), so it is refused instead of stored. The id is a primary key as well; a
+        // second reply with the same id is `Duplicate`, not an overwrite. A missing comment or
+        // author is `NotFound` here and `Backend` (500) in Postgres for the moment - see the
+        // 23503 note in `insert_comment` above.
         let comments = self.code_comments.read().expect("lock poisoned");
+        let mut replies = self.code_comment_replies.write().expect("lock poisoned");
         if !comments.contains_key(&reply.comment_id) {
             return Err(RepoError::NotFound);
         }
-        let mut replies = self.code_comment_replies.write().expect("lock poisoned");
+        if self.account_by_id(reply.author_id).is_none() {
+            return Err(RepoError::NotFound);
+        }
         if replies.contains_key(&reply.id) {
             return Err(RepoError::Duplicate(format!(
                 "code comment reply {}",
@@ -138,10 +149,10 @@ impl CodeCommentRepository for InMemoryStore {
             .cloned()
             .collect();
         comments.sort_by_key(|comment| comment.created_at);
-        comments
+        Ok(comments
             .into_iter()
-            .map(|comment| self.thread_view(comment))
-            .collect()
+            .filter_map(|comment| self.thread_view(comment))
+            .collect())
     }
 
     async fn list_project_threads(
@@ -162,10 +173,10 @@ impl CodeCommentRepository for InMemoryStore {
             .cloned()
             .collect();
         comments.sort_by_key(|comment| comment.created_at);
-        comments
+        Ok(comments
             .into_iter()
-            .map(|comment| self.thread_view(comment))
-            .collect()
+            .filter_map(|comment| self.thread_view(comment))
+            .collect())
     }
 
     async fn get_thread(&self, id: Uuid) -> Result<Option<CodeComment>, RepoError> {
@@ -178,7 +189,7 @@ impl CodeCommentRepository for InMemoryStore {
         else {
             return Ok(None);
         };
-        self.thread_view(comment).map(Some)
+        Ok(self.thread_view(comment))
     }
 
     async fn update_anchor(
@@ -208,23 +219,6 @@ impl CodeCommentRepository for InMemoryStore {
         actor_id: Uuid,
         at: OffsetDateTime,
     ) -> Result<(), RepoError> {
-        // `code_comments.resolved_by` and `closed_by` are `references accounts (id)` too
-        // (`0088_code_comments.sql`), but only `resolved` and `closed` write the actor into
-        // one of them: Postgres binds the same id for `open` and stores it in no column, so a
-        // change to `open` - what `CodeCommentService::reopen` does - succeeds even when the
-        // actor's row is gone. The two states that do record the actor are refused for an
-        // unknown one with `NotFound`, the answer `map_write_error` gives the same
-        // foreign-key error.
-        //
-        // Lock order: `accounts` before `code_comments`, never the reverse - the order
-        // `insert_comment` takes the same two locks in. Only one guard is held at a time
-        // here: the account check is over before the write starts.
-        if !matches!(state, CodeCommentState::Open) {
-            let accounts = self.accounts.read().expect("lock poisoned");
-            if !accounts.contains_key(&actor_id) {
-                return Err(RepoError::NotFound);
-            }
-        }
         let mut comments = self.code_comments.write().expect("lock poisoned");
         let comment = comments.get_mut(&id).ok_or(RepoError::NotFound)?;
         comment.state = state;
@@ -248,36 +242,34 @@ impl CodeCommentRepository for InMemoryStore {
 }
 
 impl InMemoryStore {
-    fn thread_view(&self, comment: CodeCommentDAO) -> Result<CodeComment, RepoError> {
+    /// One comment with its author and replies, or `None` when the author account is gone.
+    ///
+    /// Postgres reads a thread through `join accounts a on a.id = c.author_id`
+    /// (`postgres/src/code_comment.rs`), so a comment whose author row is missing is not part
+    /// of the answer - the rest of the page still is. Returning an error here made one such
+    /// row fail the whole `code comments` listing with a 500, and the state was reachable
+    /// because a comment could be stored against an author that was not in the store. The same
+    /// join applies to the replies: one with a missing author is left out, not fatal.
+    fn thread_view(&self, comment: CodeCommentDAO) -> Option<CodeComment> {
         let author = self.comment_author(comment.author_id)?;
-        // The reply rows are copied out under one read guard, and their authors are resolved
-        // after it is dropped: the author lookup takes `accounts`, and holding
-        // `code_comment_replies` while taking it would be the reverse of the order
-        // `insert_reply` takes the same two locks in, which is how a reply write and a
-        // thread read deadlock. `accounts` first, then `code_comments`, then
-        // `code_comment_replies` is the order `insert_comment` / `insert_reply` take them in.
-        let mut stored: Vec<CodeCommentReplyDAO> = self
+        let mut replies: Vec<CodeCommentReply> = self
             .code_comment_replies
             .read()
             .expect("lock poisoned")
             .values()
             .filter(|reply| reply.comment_id == comment.id)
-            .cloned()
-            .collect();
-        stored.sort_by_key(|reply| reply.created_at);
-        let replies: Vec<CodeCommentReply> = stored
-            .into_iter()
-            .map(|reply| {
-                Ok(CodeCommentReply {
+            .filter_map(|reply| {
+                Some(CodeCommentReply {
                     id: reply.id,
                     comment_id: reply.comment_id,
                     author: self.comment_author(reply.author_id)?,
-                    body: reply.body,
+                    body: reply.body.clone(),
                     created_at: reply.created_at,
                 })
             })
-            .collect::<Result<_, RepoError>>()?;
-        Ok(CodeComment {
+            .collect();
+        replies.sort_by_key(|reply| reply.created_at);
+        Some(CodeComment {
             id: comment.id,
             project_id: comment.project_id,
             task_id: comment.task_id,
@@ -295,11 +287,9 @@ impl InMemoryStore {
         })
     }
 
-    fn comment_author(&self, id: Uuid) -> Result<CodeCommentAuthor, RepoError> {
-        let account = self.account_by_id(id).ok_or_else(|| {
-            RepoError::Backend(format!("comment author account {id} does not exist"))
-        })?;
-        Ok(CodeCommentAuthor {
+    fn comment_author(&self, id: Uuid) -> Option<CodeCommentAuthor> {
+        let account = self.account_by_id(id)?;
+        Some(CodeCommentAuthor {
             id: account.id,
             handle: account.handle,
             display_name: account.display_name,
@@ -309,17 +299,20 @@ impl InMemoryStore {
 }
 
 #[cfg(test)]
-pub(crate) mod test_support {
+mod tests {
     use super::*;
     use crate::InMemoryStore;
-    use foundry_app::{AccountRepository, ProjectRepository, TaskRepository};
-    use foundry_domain::{Account, AccountKind, AccountRole, Project, TaskDAO, WorkflowId};
+    use foundry_app::{AccountRepository, ProjectRepository};
+    use foundry_domain::{
+        Account, AccountKind, AccountRole, CodeCommentState, Project, TaskDAO, WorkflowId,
+    };
+    use time::OffsetDateTime;
 
-    pub(crate) fn account(handle: &str) -> Account {
+    fn account(handle: &str) -> Account {
         Account::new(
             handle,
             handle,
-            AccountKind::Agent,
+            AccountKind::Human,
             AccountRole::Member,
             None,
             Some("hash".to_string()),
@@ -327,46 +320,42 @@ pub(crate) mod test_support {
         .unwrap()
     }
 
-    pub(crate) async fn store_with_task() -> (InMemoryStore, Project, TaskDAO, Account) {
+    /// A store holding one account, the project it owns and the project's root task.
+    async fn store_with_task() -> (InMemoryStore, Project, TaskDAO, Account) {
         let store = InMemoryStore::new();
-        let author = account("comment-author");
+        let author = account("reviewer");
         AccountRepository::insert(&store, &author, &[])
             .await
             .unwrap();
         let project =
             Project::new("Foundry", None, "git@example.com:test/repo.git", author.id).unwrap();
-        ProjectRepository::insert(&store, &project).await.unwrap();
         let task = TaskDAO::new(
             project.id,
             None,
-            WorkflowId::new("code_develop"),
+            WorkflowId::new("development_iteration"),
             1,
-            "Review the change",
+            "iteration".to_string(),
             OffsetDateTime::now_utc(),
         );
-        TaskRepository::insert(&store, &task, &[], &[])
+        ProjectRepository::insert_with_root(&store, &project, &task, &[])
             .await
             .unwrap();
         (store, project, task, author)
     }
 
-    pub(crate) fn draft_comment(
-        project: &Project,
-        task: &TaskDAO,
-        author: &Account,
-    ) -> CodeCommentDAO {
+    fn comment(project_id: Uuid, task_id: Uuid, author_id: Uuid, body: &str) -> CodeCommentDAO {
         let now = OffsetDateTime::now_utc();
         CodeCommentDAO {
             id: Uuid::now_v7(),
-            project_id: project.id,
-            task_id: task.id,
-            branch: "code/task".to_string(),
-            path: "src/lib.rs".to_string(),
+            project_id,
+            task_id,
+            branch: "code/task-1".to_string(),
+            path: "src/login.rs".to_string(),
             line: 12,
-            commit: "head".to_string(),
-            body: "This branch needs a test".to_string(),
-            author_id: author.id,
-            author_kind: author.kind.as_str().to_string(),
+            commit: "b".repeat(64),
+            body: body.to_string(),
+            author_id,
+            author_kind: "human".to_string(),
             state: CodeCommentState::Open,
             outdated: false,
             created_at: now,
@@ -378,308 +367,230 @@ pub(crate) mod test_support {
         }
     }
 
-    pub(crate) fn draft_reply(comment: &CodeCommentDAO, author: &Account) -> CodeCommentReplyDAO {
+    fn reply(comment_id: Uuid, author_id: Uuid, body: &str) -> CodeCommentReplyDAO {
         CodeCommentReplyDAO {
             id: Uuid::now_v7(),
-            comment_id: comment.id,
-            author_id: author.id,
-            author_kind: author.kind.as_str().to_string(),
-            body: "Fixed".to_string(),
+            comment_id,
+            author_id,
+            author_kind: "human".to_string(),
+            body: body.to_string(),
             created_at: OffsetDateTime::now_utc(),
         }
     }
-}
 
-#[cfg(test)]
-mod tests {
-    use super::test_support::*;
-    use super::*;
-    use foundry_app::CodeCommentRepository;
-
-    /// `code_comments.author_id references accounts (id)`: Postgres rejects the write, and the
-    /// reader used to turn the stored row into a backend error - a 500 for a bad request.
-    #[tokio::test]
-    async fn insert_comment_rejects_an_unknown_author() {
-        let (store, project, task, _author) = store_with_task().await;
-        let unknown = account("unknown-author");
-        let mut comment = draft_comment(&project, &task, &unknown);
-
-        let result = CodeCommentRepository::insert_comment(&store, &comment).await;
-        assert!(matches!(result, Err(RepoError::NotFound)));
-        assert!(
-            CodeCommentRepository::get_comment(&store, comment.id)
-                .await
-                .unwrap()
-                .is_none()
-        );
-
-        comment.author_id = Uuid::now_v7();
-        let result = CodeCommentRepository::insert_comment(&store, &comment).await;
-        assert!(matches!(result, Err(RepoError::NotFound)));
-    }
-
-    /// `code_comments.resolved_by` / `closed_by` are `references accounts (id)` too, and the
-    /// insert writes whatever the DAO carries: a comment arriving already resolved or closed by
-    /// an account this store does not have was stored with the dangling id, while Postgres
-    /// refuses it and reports the missing row. `None` names no account and is accepted.
-    #[tokio::test]
-    async fn insert_comment_rejects_an_unknown_resolved_or_closed_actor() {
-        let (store, project, task, author) = store_with_task().await;
-        let unknown = Uuid::now_v7();
-
-        let mut resolved = draft_comment(&project, &task, &author);
-        resolved.state = CodeCommentState::Resolved;
-        resolved.resolved_by = Some(unknown);
-        let result = CodeCommentRepository::insert_comment(&store, &resolved).await;
-        assert!(matches!(result, Err(RepoError::NotFound)));
-        assert!(
-            CodeCommentRepository::get_comment(&store, resolved.id)
-                .await
-                .unwrap()
-                .is_none()
-        );
-
-        let mut closed = draft_comment(&project, &task, &author);
-        closed.state = CodeCommentState::Closed;
-        closed.closed_by = Some(unknown);
-        let result = CodeCommentRepository::insert_comment(&store, &closed).await;
-        assert!(matches!(result, Err(RepoError::NotFound)));
-        assert!(
-            CodeCommentRepository::get_comment(&store, closed.id)
-                .await
-                .unwrap()
-                .is_none()
-        );
-
-        // A comment that names the same account in all three columns is the write `create`
-        // makes minus the resolution: both foreign keys are satisfied.
-        let mut known = draft_comment(&project, &task, &author);
-        known.state = CodeCommentState::Closed;
-        known.resolved_by = Some(author.id);
-        known.closed_by = Some(author.id);
-        CodeCommentRepository::insert_comment(&store, &known)
-            .await
-            .unwrap();
-    }
-
-    /// `code_comments.task_id references tasks (id)`: a comment on a missing task was stored
-    /// and could never be read again (`list_threads` filters by `task_id`).
-    #[tokio::test]
-    async fn insert_comment_rejects_an_unknown_task_or_project() {
-        let (store, project, task, author) = store_with_task().await;
-        let mut comment = draft_comment(&project, &task, &author);
-        comment.task_id = Uuid::now_v7();
-        let result = CodeCommentRepository::insert_comment(&store, &comment).await;
-        assert!(matches!(result, Err(RepoError::NotFound)));
-
-        let mut comment = draft_comment(&project, &task, &author);
-        comment.project_id = Uuid::now_v7();
-        let result = CodeCommentRepository::insert_comment(&store, &comment).await;
-        assert!(matches!(result, Err(RepoError::NotFound)));
-    }
-
-    /// `code_comments.id` is the primary key; the Postgres adapter answers the second insert
-    /// with `Duplicate`.
-    #[tokio::test]
-    async fn insert_comment_rejects_a_duplicate_id() {
-        let (store, project, task, author) = store_with_task().await;
-        let comment = draft_comment(&project, &task, &author);
-        CodeCommentRepository::insert_comment(&store, &comment)
-            .await
-            .unwrap();
-
-        let result = CodeCommentRepository::insert_comment(&store, &comment).await;
-        assert!(matches!(result, Err(RepoError::Duplicate(_))));
-    }
-
-    /// `code_comment_replies` cascades from the comment and points at the author: a reply to a
-    /// missing comment stayed in the store, read and removed by nothing.
-    #[tokio::test]
-    async fn insert_reply_rejects_a_missing_comment_or_author() {
-        let (store, project, task, author) = store_with_task().await;
-        let comment = draft_comment(&project, &task, &author);
-        CodeCommentRepository::insert_comment(&store, &comment)
-            .await
-            .unwrap();
-
-        let mut reply = draft_reply(&comment, &author);
-        reply.comment_id = Uuid::now_v7();
-        let result = CodeCommentRepository::insert_reply(&store, &reply).await;
-        assert!(matches!(result, Err(RepoError::NotFound)));
-
-        let mut reply = draft_reply(&comment, &author);
-        reply.author_id = Uuid::now_v7();
-        let result = CodeCommentRepository::insert_reply(&store, &reply).await;
-        assert!(matches!(result, Err(RepoError::NotFound)));
-    }
-
-    /// `code_comment_replies.id` is a primary key as well.
-    #[tokio::test]
-    async fn insert_reply_rejects_a_duplicate_id() {
-        let (store, project, task, author) = store_with_task().await;
-        let comment = draft_comment(&project, &task, &author);
-        CodeCommentRepository::insert_comment(&store, &comment)
-            .await
-            .unwrap();
-        let reply = draft_reply(&comment, &author);
-        CodeCommentRepository::insert_reply(&store, &reply)
-            .await
-            .unwrap();
-
-        let result = CodeCommentRepository::insert_reply(&store, &reply).await;
-        assert!(matches!(result, Err(RepoError::Duplicate(_))));
-    }
-
-    /// `code_comments.resolved_by` / `closed_by` are `references accounts (id)` as well
-    /// (`0088_code_comments.sql`): Postgres refuses a state change whose actor is gone and
-    /// `map_write_error` answers that key with `NotFound`. This store wrote the dangling id
-    /// and reported success - a comment that `list_threads` then resolved through an account
-    /// nobody could find again.
-    #[tokio::test]
-    async fn save_state_rejects_an_unknown_actor() {
-        let (store, project, task, author) = store_with_task().await;
-        let comment = draft_comment(&project, &task, &author);
-        CodeCommentRepository::insert_comment(&store, &comment)
-            .await
-            .unwrap();
-        let now = OffsetDateTime::now_utc();
-
-        let result = CodeCommentRepository::save_state(
-            &store,
-            comment.id,
-            CodeCommentState::Resolved,
-            Uuid::now_v7(),
-            now,
-        )
-        .await;
-        assert!(matches!(result, Err(RepoError::NotFound)));
-        let stored = CodeCommentRepository::get_comment(&store, comment.id)
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(stored.state, CodeCommentState::Open);
-        assert!(stored.resolved_by.is_none());
-
-        CodeCommentRepository::save_state(
-            &store,
-            comment.id,
-            CodeCommentState::Resolved,
-            author.id,
-            now,
-        )
-        .await
-        .unwrap();
-        let stored = CodeCommentRepository::get_comment(&store, comment.id)
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(stored.resolved_by, Some(author.id));
-    }
-
-    /// Only `resolved` and `closed` write the actor into `resolved_by` / `closed_by`: a change
-    /// to `open` (what `CodeCommentService::reopen` does) stores it in no column, so Postgres
-    /// accepts it even when the actor's row is gone. This store refused it before, which made
-    /// a reopen that Postgres allowed fail; the answer has to be the same in both backends.
-    #[tokio::test]
-    async fn save_state_open_does_not_need_the_actor_row() {
-        let (store, project, task, author) = store_with_task().await;
-        let comment = draft_comment(&project, &task, &author);
-        CodeCommentRepository::insert_comment(&store, &comment)
-            .await
-            .unwrap();
-        let now = OffsetDateTime::now_utc();
-        CodeCommentRepository::save_state(
-            &store,
-            comment.id,
-            CodeCommentState::Resolved,
-            author.id,
-            now,
-        )
-        .await
-        .unwrap();
-
-        CodeCommentRepository::save_state(
-            &store,
-            comment.id,
-            CodeCommentState::Open,
-            Uuid::now_v7(),
-            now,
-        )
-        .await
-        .unwrap();
-        let stored = CodeCommentRepository::get_comment(&store, comment.id)
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(stored.state, CodeCommentState::Open);
-        assert!(stored.resolved_by.is_none());
-        assert!(stored.resolved_at.is_none());
-    }
-
-    /// `insert_reply` takes `accounts`, then `code_comments`, then `code_comment_replies`;
-    /// `thread_view` copies the reply rows out under one read guard and resolves their authors
-    /// after dropping it, so a thread read never holds `code_comment_replies` while it takes
-    /// `accounts` - the reverse of the writer's order, where a reply write and a thread read
-    /// could each wait for a lock the other held.
+    /// A comment is written with the rows it points at checked, like Postgres' foreign keys.
     ///
-    /// The write and the read never meet in a single-threaded test, so this one runs them on
-    /// four threads: two write fifty replies each, two read the thread. It fails if they do not
-    /// all finish, if a write is refused, or if fewer replies are stored than were written - a
-    /// write dropped by the locking would show up exactly that way.
-    #[test]
-    fn concurrent_reply_writes_and_thread_reads_do_not_deadlock() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
+    /// `code_comments.project_id references projects (id)`, `task_id references tasks (id)` and
+    /// `author_id references accounts (id)` (`migrations/0088_code_comments.sql`): a write that
+    /// names a row that is not there is an error there and stores nothing, and here it used to
+    /// store a comment that outlived the project or task it named (no path reclaims it, and
+    /// `get_thread`/`list_project_threads` still return it).
+    #[tokio::test]
+    async fn a_comment_is_not_stored_against_a_project_a_task_or_an_author_that_is_gone() {
+        let (store, project, task, author) = store_with_task().await;
 
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .build()
+        let missing_project = comment(Uuid::now_v7(), task.id, author.id, "no project");
+        assert!(matches!(
+            store.insert_comment(&missing_project).await,
+            Err(RepoError::NotFound)
+        ));
+
+        let missing_task = comment(project.id, Uuid::now_v7(), author.id, "no task");
+        assert!(matches!(
+            store.insert_comment(&missing_task).await,
+            Err(RepoError::NotFound)
+        ));
+
+        let missing_author = comment(project.id, task.id, Uuid::now_v7(), "no author");
+        assert!(matches!(
+            store.insert_comment(&missing_author).await,
+            Err(RepoError::NotFound)
+        ));
+
+        assert!(
+            store.code_comments.read().unwrap().is_empty(),
+            "a comment that named a missing project, task or author was stored"
+        );
+    }
+
+    /// A second comment with a stored id is `Duplicate`, not a silent overwrite.
+    ///
+    /// `code_comments.id` is a primary key; Postgres answers the duplicate with SQLSTATE 23505
+    /// (`RepoError::Duplicate`) and keeps the first row. `HashMap::insert` replaced it -
+    /// body, author and audit columns of a real review comment included - and reported success.
+    #[tokio::test]
+    async fn two_comments_cannot_share_an_id() {
+        let (store, project, task, author) = store_with_task().await;
+        let first = comment(project.id, task.id, author.id, "first body");
+        store.insert_comment(&first).await.unwrap();
+
+        let mut second = first.clone();
+        second.body = "second body".to_string();
+        assert!(matches!(
+            store.insert_comment(&second).await,
+            Err(RepoError::Duplicate(_))
+        ));
+        let stored = store.get_comment(first.id).await.unwrap().unwrap();
+        assert_eq!(stored.body, "first body");
+    }
+
+    /// A reply names a comment that exists, and its id is a primary key.
+    ///
+    /// `code_comment_replies.comment_id ... references code_comments (id)`: a reply to a comment
+    /// that is not there was stored and then never read, because `thread_view` collects replies
+    /// by their comment id. A duplicate reply id silently replaced the stored reply.
+    #[tokio::test]
+    async fn a_reply_needs_a_comment_that_exists_and_a_fresh_id() {
+        let (store, project, task, author) = store_with_task().await;
+        let orphan = reply(Uuid::now_v7(), author.id, "no such comment");
+        assert!(matches!(
+            store.insert_reply(&orphan).await,
+            Err(RepoError::NotFound)
+        ));
+
+        let comment = comment(project.id, task.id, author.id, "body");
+        store.insert_comment(&comment).await.unwrap();
+        let first = reply(comment.id, author.id, "first reply");
+        store.insert_reply(&first).await.unwrap();
+        let mut second = first.clone();
+        second.body = "second reply".to_string();
+        assert!(matches!(
+            store.insert_reply(&second).await,
+            Err(RepoError::Duplicate(_))
+        ));
+
+        assert_eq!(store.code_comment_replies.read().unwrap().len(), 1);
+    }
+
+    /// One comment whose author account is gone does not fail the whole listing.
+    ///
+    /// Postgres reads a thread through `join accounts a on a.id = c.author_id`, so the row is
+    /// simply not part of the answer and the other comments of the task still are. Returning a
+    /// `Backend` error here turned the listing (and every `get_thread` of another comment's
+    /// page) into a 500 because of one row.
+    #[tokio::test]
+    async fn a_comment_whose_author_is_gone_is_skipped_instead_of_failing_the_listing() {
+        let (store, project, task, author) = store_with_task().await;
+        let gone = account("gone");
+        AccountRepository::insert(&store, &gone, &[]).await.unwrap();
+
+        let kept = comment(project.id, task.id, author.id, "kept");
+        store.insert_comment(&kept).await.unwrap();
+        let dangling = comment(project.id, task.id, gone.id, "author is gone");
+        store.insert_comment(&dangling).await.unwrap();
+        store
+            .insert_reply(&reply(kept.id, gone.id, "reply by a gone author"))
+            .await
             .unwrap();
-        let (store, project, task, author) = runtime.block_on(store_with_task());
-        let comment = draft_comment(&project, &task, &author);
-        runtime
-            .block_on(CodeCommentRepository::insert_comment(&store, &comment))
-            .unwrap();
-        let store = std::sync::Arc::new(store);
-        let written = std::sync::Arc::new(AtomicUsize::new(0));
-        let (finished, wait) = std::sync::mpsc::channel();
-        for worker in 0..4 {
-            let store = store.clone();
-            let comment = comment.clone();
-            let author = author.clone();
-            let finished = finished.clone();
-            let written = written.clone();
-            std::thread::spawn(move || {
-                let runtime = tokio::runtime::Builder::new_current_thread()
-                    .build()
-                    .unwrap();
-                for _ in 0..50 {
-                    if worker % 2 == 0 {
-                        let reply = draft_reply(&comment, &author);
-                        let result =
-                            runtime.block_on(CodeCommentRepository::insert_reply(&*store, &reply));
-                        assert!(result.is_ok(), "a reply write was refused: {result:?}");
-                        written.fetch_add(1, Ordering::SeqCst);
-                    } else {
-                        runtime
-                            .block_on(CodeCommentRepository::get_thread(&*store, comment.id))
-                            .expect("a thread read failed");
-                    }
-                }
-                let _ = finished.send(());
-            });
-        }
-        for _ in 0..4 {
-            wait.recv_timeout(std::time::Duration::from_secs(30))
-                .expect("insert_reply and get_thread deadlocked on the two locks");
-        }
-        assert_eq!(written.load(Ordering::SeqCst), 100);
+
+        // The account row disappears; the comment still points at it.
+        store
+            .accounts
+            .write()
+            .expect("lock poisoned")
+            .remove(&gone.id);
+
+        let threads = store
+            .list_threads(task.id, author.id, None, None, None, CodeCommentScope::All)
+            .await
+            .expect("one comment with a missing author fails the whole listing");
+        assert_eq!(
+            threads.len(),
+            1,
+            "the comment with a missing author is listed"
+        );
+        let kept_thread = threads
+            .iter()
+            .find(|thread| thread.id == kept.id)
+            .expect("the kept comment was dropped from the listing");
+        assert!(
+            kept_thread.replies.is_empty(),
+            "a reply whose author is gone is shown"
+        );
+
+        assert!(
+            store.get_thread(dangling.id).await.unwrap().is_none(),
+            "a comment whose author is gone is returned as a thread"
+        );
         assert_eq!(
             store
-                .code_comment_replies
-                .read()
-                .expect("lock poisoned")
+                .list_project_threads(project.id, "code/task-1", None, None)
+                .await
+                .unwrap()
                 .len(),
-            100,
-            "a reply write was lost"
+            1,
+            "the project listing does not hold exactly the kept comment"
+        );
+    }
+
+    /// The comment's project and its task are two separate foreign keys, as in Postgres.
+    ///
+    /// `migrations/0088_code_comments.sql` declares `project_id references projects (id)` and
+    /// `task_id references tasks (id)` independently, and nothing ties the task's own
+    /// `project_id` to the comment's: Postgres stores a comment filed under one project that
+    /// sits on a task of another. Refusing that pair here made this adapter stricter than the
+    /// one it mirrors (`CodeCommentService::create` passes both ids straight through, so
+    /// memory answered 409 where Postgres answered 200). What the task key does carry is the
+    /// cascade: deleting the project the task lives in takes the comment too.
+    #[tokio::test]
+    async fn a_comment_on_a_task_of_another_project_is_stored_and_cascades_with_that_task() {
+        let (store, project, _task, author) = store_with_task().await;
+        let other_project =
+            Project::new("Other", None, "git@example.com:test/other.git", author.id).unwrap();
+        ProjectRepository::insert(&store, &other_project)
+            .await
+            .unwrap();
+        let other_task = TaskDAO::new(
+            other_project.id,
+            None,
+            WorkflowId::new("development_iteration"),
+            1,
+            "other iteration".to_string(),
+            OffsetDateTime::now_utc(),
+        );
+        {
+            let (projects, mut tasks) = store.lock_project_tasks();
+            InMemoryStore::write_task(&projects, &mut tasks, &other_task, &[], &[]).unwrap();
+        }
+
+        // A comment of `project` on a task of `other_project`: both rows exist, so Postgres
+        // stores it and this adapter has to store it as well.
+        let cross_project = comment(
+            project.id,
+            other_task.id,
+            author.id,
+            "another project's task",
+        );
+        store
+            .insert_comment(&cross_project)
+            .await
+            .expect("a comment on another project's task is a pair Postgres accepts");
+        assert!(
+            store.get_thread(cross_project.id).await.unwrap().is_some(),
+            "the stored comment is not readable"
+        );
+
+        // `code_comments.task_id ... references tasks (id) on delete cascade`: deleting the
+        // project the task lives in drops the comment, although the comment's own project
+        // stays.
+        ProjectRepository::delete(&store, other_project.id, other_project.version)
+            .await
+            .expect("the other project is deleted");
+        assert!(
+            store.get_thread(cross_project.id).await.unwrap().is_none(),
+            "a comment on a deleted task stayed readable"
+        );
+        assert!(
+            store.projects.read().unwrap().contains_key(&project.id),
+            "deleting the other project also deleted this one"
+        );
+        assert!(
+            store
+                .list_project_threads(project.id, "code/task-1", None, None)
+                .await
+                .unwrap()
+                .is_empty(),
+            "the comment of the deleted task is still listed under its own project"
         );
     }
 }

@@ -1,6 +1,6 @@
 use crate::{
-    DEPENDENCY_IN_ANOTHER_PROJECT, PARENT_IN_ANOTHER_PROJECT, PostgresStore, backend, enum_text,
-    insert_issue_row, insert_task_link_row, map_write_error, parse_enum,
+    PostgresStore, backend, enum_text, insert_issue_row, insert_task_link_row, map_write_error,
+    parse_enum,
 };
 use async_trait::async_trait;
 use foundry_app::{
@@ -17,7 +17,7 @@ use foundry_domain::{
 use serde_json::{Value, json};
 use sqlx::postgres::PgPool;
 use sqlx::{Postgres, Transaction};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -91,7 +91,6 @@ impl TaskRepository for PostgresStore {
         events: &[DomainEvent],
     ) -> Result<(), RepoError> {
         let mut tx = self.pool.begin().await.map_err(backend)?;
-        check_task_references(&mut tx, task, dependencies).await?;
         insert_task(&mut tx, task).await?;
         for dependency in dependencies {
             insert_dependency(&mut tx, task.id, *dependency).await?;
@@ -1535,84 +1534,6 @@ pub(crate) async fn insert_task(
     .execute(&mut **tx)
     .await
     .map_err(map_write_error)?;
-    Ok(())
-}
-
-/// Answers the question the composite keys of 0086 ask, before the row is written.
-///
-/// `tasks.parent_id` and `task_dependencies.depends_on_task_id` are keyed to `(id,
-/// project_id)`, so one `foreign_key_violation` on those keys covers two answers the memory
-/// adapter tells apart: a task that is not there (`NotFound`) and one of another project
-/// (`Invalid`, `InMemoryStore::write_task`). Both columns are still covered by their older
-/// single-column key from 0006 as well, so a missing task violates two constraints and
-/// Postgres reports whichever trigger fires first - the constraint name alone cannot say
-/// which of the two answers applies. The rows are looked up here instead, in the order
-/// `write_task` checks them (project, then parent, then dependencies), so every adapter
-/// answers the same write the same way and the keys only decide the race - a task deleted
-/// between this read and the insert.
-///
-/// The project row is looked up first for the same reason: `tasks.project_id references
-/// projects (id)` makes a row under a project that is not there a `NotFound`, and
-/// `InMemoryStore::write_task` answers it before it looks at the parent and the dependencies.
-/// Without this lookup a write that names a missing project *and* a parent (or a dependency)
-/// of another project was answered `Invalid` here - the checks below see the referenced row
-/// and the project mismatch - while the memory adapter answered `NotFound` from the project
-/// check that runs before them. Both refuse the row, but the two answers belong in the same
-/// bucket.
-///
-/// Every write path that stores a task row asks this before it does: `TaskRepository::insert`,
-/// `MergeRequestRepository::insert_with_task` (the merge request's task is a task row like any
-/// other, and `InMemoryStore::insert_with_task` goes through the same `write_task`) and
-/// `ProjectRepository::insert_with_root` (the project row is written first, in this same
-/// transaction, and the root task is checked against it - the order
-/// `InMemoryStore::insert_with_root` uses when it stores the project row and then calls
-/// `write_task`).
-pub(crate) async fn check_task_references(
-    tx: &mut Transaction<'_, Postgres>,
-    task: &TaskDAO,
-    dependencies: &[Uuid],
-) -> Result<(), RepoError> {
-    let project = sqlx::query("select 1 from projects where id = $1")
-        .bind(task.project_id)
-        .fetch_optional(&mut **tx)
-        .await
-        .map_err(backend)?;
-    if project.is_none() {
-        return Err(RepoError::NotFound);
-    }
-    let mut referenced: Vec<Uuid> = dependencies.to_vec();
-    referenced.extend(task.parent_id);
-    if referenced.is_empty() {
-        return Ok(());
-    }
-    referenced.sort_unstable();
-    referenced.dedup();
-    let rows: Vec<(Uuid, Uuid)> =
-        sqlx::query_as("select id, project_id from tasks where id = any($1)")
-            .bind(referenced.as_slice())
-            .fetch_all(&mut **tx)
-            .await
-            .map_err(backend)?;
-    let project_of: HashMap<Uuid, Uuid> = rows.into_iter().collect();
-
-    if let Some(parent_id) = task.parent_id {
-        match project_of.get(&parent_id) {
-            None => return Err(RepoError::NotFound),
-            Some(project_id) if *project_id != task.project_id => {
-                return Err(RepoError::Invalid(PARENT_IN_ANOTHER_PROJECT.to_owned()));
-            }
-            Some(_) => {}
-        }
-    }
-    for dependency in dependencies {
-        match project_of.get(dependency) {
-            None => return Err(RepoError::NotFound),
-            Some(project_id) if *project_id != task.project_id => {
-                return Err(RepoError::Invalid(DEPENDENCY_IN_ANOTHER_PROJECT.to_owned()));
-            }
-            Some(_) => {}
-        }
-    }
     Ok(())
 }
 
