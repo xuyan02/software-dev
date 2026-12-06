@@ -67,12 +67,17 @@ impl ProjectRepository for InMemoryStore {
     /// Delete a project row and every row scoped to it, in one critical section.
     ///
     /// The order of the write locks taken below is this crate's lock-order baseline:
-    /// `projects` first, then, in the order a write path that already holds `projects` takes
-    /// them, `tasks`, `task_relations`, `issues`, `merge_requests`, the `git_*` review tables,
-    /// `quality`, `quality_history`, `triggers` and `trigger_runs`. Every other per-project
-    /// write takes its own lock after `projects` in that same relative order (see
-    /// `task::write`, `quality.rs` and `trigger.rs`), so a delete and a write of one project
-    /// serialize instead of deadlocking - and a deadlock here only shows under concurrency.
+    /// `projects` first, then `tasks`, `issue_task_relations`, `code_comment_task_relations`,
+    /// `issues`, `merge_requests`, the `git_*` review tables (`git_merge_requests`,
+    /// `git_review_threads`, `git_review_comments`, `git_merge_request_checks`,
+    /// `git_merge_request_diffs`), `code_comments`, `code_comment_replies`,
+    /// `file_quality_scores`, `quality`, `quality_history`, `triggers` and `trigger_runs` -
+    /// the order the write paths that already hold `projects` take them, except that
+    /// `code_comment_replies` follows `code_comments` because `insert_reply` takes only the
+    /// comment lock. Every other per-project write takes its own lock after `projects` in that
+    /// same relative order (see `task::write`, `quality.rs`, `trigger.rs`, `code_comment.rs`
+    /// and `file_quality.rs`), so a delete and a write of one project serialize instead of
+    /// deadlocking - and a deadlock here only shows under concurrency.
     ///
     /// A new store whose rows belong to a project is appended at the position its write path
     /// takes it: after `projects`, and before any lock the write path holds while it writes
