@@ -466,8 +466,13 @@ async fn prepare_worker(
     // container they are reached through.
     let needs_services = needs_shell || capsules.contains(&graph_lang::def::CapsuleKind::Service);
     let capsule_profile = CapsuleProfile::Cli;
+    // Both capsule kinds mount the same agent home, so it is created once here,
+    // 0700, before either capsule can see it: a graph that only declares
+    // `capsule service` must not get a world-readable workspace just because the
+    // shell path was the one that used to call `ensure_private_dir`.
+    let workspace = agent_workspace(agent_id, needs_services)?;
     let shell = if needs_shell {
-        let shell = create_shell(&config, agent_id, capsule_profile).await?;
+        let shell = create_shell(&config, agent_id, capsule_profile, &workspace).await?;
         install_arche_credential(&config, &definition, &token, &shell).await?;
         install_git_credential(&config, &definition, &token, &shell).await?;
         Some(shell)
@@ -480,7 +485,7 @@ async fn prepare_worker(
         Some(ServiceCapsules::new(
             agent_id.to_string(),
             config.shell_image.clone(),
-            foundry_shared::default_agent_workspace_dir(&agent_id.to_string()),
+            workspace,
         ))
     } else {
         None
@@ -526,18 +531,36 @@ fn spawn_heartbeat_for_workers(
     })
 }
 
-async fn create_shell(
-    config: &Config,
-    agent_id: Uuid,
-    capsule_profile: CapsuleProfile,
-) -> anyhow::Result<Arc<dyn Shell>> {
+/// The agent home both capsule kinds mount, created 0700 when a capsule needs it.
+///
+/// `create_dir_all` plus `set_permissions(0o700)` is `ensure_private_dir`; the
+/// capsule side only does `create_dir_all`, so doing it here is what keeps the
+/// workspace private on both paths. With no capsule the home is left alone, as
+/// before.
+fn agent_workspace(agent_id: Uuid, needed: bool) -> anyhow::Result<PathBuf> {
     let workspace = foundry_shared::default_agent_workspace_dir(&agent_id.to_string());
-    foundry_shared::ensure_private_dir(&workspace).map_err(|error| {
+    if needed {
+        private_workspace(&workspace)?;
+    }
+    Ok(workspace)
+}
+
+/// Create `workspace`, readable and writable only by the current user.
+fn private_workspace(workspace: &Path) -> anyhow::Result<()> {
+    foundry_shared::ensure_private_dir(workspace).map_err(|error| {
         anyhow::anyhow!(
             "cannot create agent workspace {}: {error}",
             workspace.display()
         )
-    })?;
+    })
+}
+
+async fn create_shell(
+    config: &Config,
+    agent_id: Uuid,
+    capsule_profile: CapsuleProfile,
+    workspace: &Path,
+) -> anyhow::Result<Arc<dyn Shell>> {
     let labels = vec![("foundry.agent_id".to_string(), agent_id.to_string())];
     let capsule = if capsule_profile == CapsuleProfile::Desktop {
         LinuxCapsule::desktop_with_image_workspace_and_labels(
@@ -2334,6 +2357,35 @@ mod tests {
                 "{name} must not appear without a `capsule shell` declaration"
             );
         }
+    }
+
+    /// Both capsule kinds mount the same agent home, and only this process
+    /// decides its mode. `capsule shell` always went through
+    /// `ensure_private_dir`; a graph that declares only `capsule service` used
+    /// to leave it to `LinuxCapsule::create`, which just runs `create_dir_all`
+    /// and so created it with the process umask (normally 0755). `agent_workspace`
+    /// now prepares it for either capsule, so this test pins the 0700 mode.
+    #[test]
+    fn a_workspace_a_capsule_mounts_is_private() {
+        let root = std::env::temp_dir().join(format!(
+            "foundry-agentd-the-workspace-a-capsule-mounts-is-private-{}",
+            Uuid::now_v7()
+        ));
+        let workspace = root.join("workspaces").join("agent-1");
+
+        private_workspace(&workspace).expect("the workspace is created");
+        assert!(workspace.is_dir(), "{}", workspace.display());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&workspace)
+                .expect("metadata")
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o700, "{mode:o}");
+        }
+
+        std::fs::remove_dir_all(&root).expect("cleanup");
     }
 
     /// The tools that need a capsule, with the declaration each one follows.

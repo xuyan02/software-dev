@@ -130,12 +130,13 @@ fn required<'a>(arguments: &'a Value, key: &str) -> Result<&'a str, ToolError> {
 /// The task a `create_for_task`/`get_for_task` call applies to.
 ///
 /// The tool's description calls it "the current task", and the skills that use
-/// these actions (`skills/design-consistency.md`) pass only the action and the
-/// branches, so `task_id` is optional in the schema: when the call omits it the
-/// id comes from the task the agent is running (`ToolContext::task_id`). An
-/// explicit `task_id` still wins, so a task that acts on another task can say
-/// so; only when neither is present is the call invalid, and the error says
-/// which one to pass rather than a bare "missing task_id".
+/// these actions (`skills/design-consistency.md`) pass the action, `title` and
+/// the two branches but no `task_id`, so `task_id` is optional in the schema:
+/// when the call omits it the id comes from the task the agent is running
+/// (`ToolContext::task_id`). An explicit `task_id` still wins, so a task that
+/// acts on another task can say so; only when neither is present is the call
+/// invalid, and the error says which one to pass rather than a bare "missing
+/// task_id".
 fn current_task_id(arguments: &Value, context: &ToolContext) -> Result<Uuid, ToolError> {
     let raw = match arguments.get("task_id") {
         Some(value) => value
@@ -166,7 +167,8 @@ fn pretty(value: Value) -> Result<ToolOutput, ToolError> {
 #[cfg(test)]
 mod tests {
     //! The `merge_request` tool is registered for every role, and the skills call
-    //! `get_for_task` / `create_for_task` with only the action and the branches.
+    //! `get_for_task` / `create_for_task` with the action, `title` and the
+    //! branches, and no `task_id`.
     //! These tests run the call path against a one-request HTTP stub, so a
     //! required-but-never-passed `task_id` (or a wrong route) fails here instead
     //! of at the model's first call.
