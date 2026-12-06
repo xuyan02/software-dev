@@ -30,23 +30,37 @@
 design-consistency/<根任务 id>
 ```
 
-   重试重入 `dispatch` 时这个分支通常已由上一次尝试创建并推送：先用 `arche fetch` 把远端分支清单
-   （`refs/remotes/origin/*`）读新，再用 `arche branch list --remote` 查它是否存在（每行 `<分支><TAB><提交>`）。
-   已存在就复用，不要 `arche branch create`（分支已存在会让它失败，第 8 步就会把重试送去 `dispatch_failed`，
-   重试再按同样顺序失败）：`arche checkout design-consistency/<根任务 id>`（本地没有这个分支时按远端 ref
-   重建它）+ `arche pull`（快进到远端最新）。清单里没有它时才是首次尝试，用
-   `arche branch create design-consistency/<根任务 id>` 创建。复用后在第 6 步按它的历史区分两种空扫描。
+   重试重入 `dispatch` 时这个分支往往已经存在，判据先看本地、再看远端：
+
+   - 本地已有它（`arche branch list` 把它列成 `* <分支>` 或 `  <分支>`）：`arche checkout
+     design-consistency/<根任务 id>`（已经在这个分支上时跳过）复用它，绝不再 `arche branch create`
+     ——`refs/heads/<分支>` 已存在时 `branch create` 只报 `branch <分支> already exists`，第 8 步就把重试
+     送去 `dispatch_failed`，下一次重试再按同样顺序失败。随后 `arche pull`：远端有它就快进到远端最新
+     （这个分支只由本流程推送，远端即使有也只会是本地历史的祖先）；远端还没有它是空操作（读不到
+     `refs/remotes/origin/<分支>` 时直接返回正常），上传留给第 5 步的 `arche push`。
+   - 本地没有它时，先用 `arche fetch` 把远端分支清单（`refs/remotes/origin/*`）读新，再用
+     `arche branch list --remote` 查它是否存在（每行 `<分支><TAB><提交>`）：远端有就
+     `arche checkout design-consistency/<根任务 id>`（本地没有这个分支时按远端 ref 重建它）+ `arche pull`
+     （快进到远端最新）；本地和远端都没有才是首次尝试，用 `arche branch create design-consistency/<根任务 id>`
+     创建。
+
+   远端清单只决定要不要 `pull`，不决定「是不是首次尝试」：上一次尝试在 `branch create` 之后、`push` 之前
+   失败（基础同步、`arche commit` 或 `arche push` 失败/被拒）时，本地有这个分支而远端没有，这时必须复用
+   本地分支，把上传交给第 5 步。复用后在第 6 步按它的历史区分两种空扫描。
 4. 在基础同步**之前**使用 `arche source changes` 找出变化文件。
 5. 在集成分支上执行基础同步：更新 File/Directory 和 `source_commit`，提交并推送集成分支，不写设计文字。
-   第 4 步扫描为空且第 3 步复用了一次尝试的分支时没有可同步的内容（`arche status` 为空），不要制造空提交。
-6. 没有变化：发送 `dispatch:no_changes`。重试重入 `dispatch` 是例外：第 3 步复用了上一次尝试建好的集成分支、
-   且 `arche log --limit 50` 里已经有本任务的这个提交（`Design consistency base sync <根任务 id>`）时，
-   一进入本阶段 `arche source changes` 为空只说明「上一次尝试的基础同步已经把变化吸收进集成分支」，不能当作
-   「没有变化」，应发送 `dispatch:groups_created`（把 `scanned` 置真）继续走结构盘点；否则这一轮会以
-   `result = 'no_changes'` 收尾，而上一轮的基础同步和设计工作都不会经过结构盘点和最终合入。分支是本次尝试
-   新建、或它的历史里没有本任务的这个提交时，空扫描仍是「确实没有变化」，照常发送 `dispatch:no_changes`。
-   提交消息带根任务 id 就是为了让这条判断可观察：设计空间主分支的历史里也有别的轮次的同名提交（最终 MR 是
-   快进合入主分支的），只按消息前缀匹配会把首次尝试的空扫描误判成「上一次尝试已同步」。
+   第 4 步扫描为空、且第 3 步复用的是既有分支时没有可同步的内容（`arche status` 为空），不要制造空提交；
+   仍要执行 `arche push`：上一次尝试在 push 之前失败时，本地已有的基础同步提交正是在这一次上传，远端才会
+   出现这个集成分支。
+6. 没有变化：发送 `dispatch:no_changes`。重试重入 `dispatch` 是例外：第 3 步复用了本地已有的集成分支
+   （不论远端有没有——上一次尝试可能还没 push 成功），且 `arche log --limit 50` 里已经有本任务的这个提交
+   （`Design consistency base sync <根任务 id>`）时，一进入本阶段 `arche source changes` 为空只说明
+   「上一次尝试的基础同步已经把变化吸收进集成分支」，不能当作「没有变化」，应发送
+   `dispatch:groups_created`（把 `scanned` 置真）继续走结构盘点；否则这一轮会以 `result = 'no_changes'`
+   收尾，而上一轮的基础同步和设计工作都不会经过结构盘点和最终合入。分支是本次尝试新建、或它的历史里没有
+   本任务的这个提交时，空扫描仍是「确实没有变化」，照常发送 `dispatch:no_changes`。提交消息带根任务 id
+   就是为了让这条判断可观察：设计空间主分支的历史里也有别的轮次的同名提交（最终 MR 是快进合入主分支的），
+   只按消息前缀匹配会把首次尝试的空扫描误判成「上一次尝试已同步」。
 7. 扫描和基础同步完成：发送 `dispatch:groups_created`，随后用 `task_get` 确认任务的 `stage` 已不是 `dispatch`。
    这是本版本 `dispatch` 推进到结构盘点的路径；`task_get` 的 `workflow_version` 同时给出本任务 pin 的版本号。
 8. 失败：发送 `dispatch:failed`。
@@ -80,14 +94,17 @@ CHANGED=$(arche source changes)
 保留 `CHANGED`，然后在集成分支上做基础同步：
 
 ```bash
-# 首次尝试：创建分支。重试重入时第 3 步已 checkout/pull 复用既有分支，跳过这一行
-arche branch create design-consistency/<task-id>
+# 分支按第 3 步的判据选：本地有就 checkout 复用、远端有就 checkout 重建、都没有才 create
+arche branch list                                  # 本地分支，当前分支以 * 标记
+arche branch create design-consistency/<task-id>   # 只有本地和远端都没有时才执行这一行
 arche checkout design-consistency/<task-id>
+arche pull                                         # 远端还没有这个分支时是空操作
 arche source sync
 arche add -A
+# 第 4 步扫描为空且复用分支时没有可同步的内容，跳过 add/commit
 # 消息带根任务 id：第 6 步靠它在集成分支的历史里认出本任务上一次尝试的基础同步
 arche commit -m "Design consistency base sync <task-id>" --author design-consistency
-arche push
+arche push                                         # 远端还没有这个分支时在这里创建它
 arche source changes   # 此时应为空
 ```
 
