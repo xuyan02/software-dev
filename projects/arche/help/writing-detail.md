@@ -252,7 +252,8 @@ Arche 设计对象撰写详细指南
     arguments      ObjectList<TechnicalArgument>
     return_value   TechnicalReturnValue
 
-  Method 的定位用动词性短语；原型决定方法的 name 与 qname，原型文本本身不保存。
+  Method 的定位用动词性短语；原型决定方法的 name 与 qname，没有独立的 prototype
+  字段（原型文本保存在 name 与 qname 里）。
   参数和返回值对象当前只有读取入口，没有 `arche create`（见 `arche help kinds`），
   参数的顺序、类型和含义写在父方法的 `position` / `design_points` 里。
 
@@ -280,7 +281,7 @@ Arche 设计对象撰写详细指南
     usage
     design_points
 
-  Mixin 没有 constraints 字段。方法用 `methods` 对象列表表示。
+  Mixin 没有 constraints、design_principles 字段。方法用 `methods` 对象列表表示。
 
   3.12 TechnicalPart
 
@@ -385,8 +386,9 @@ Arche 设计对象撰写详细指南
   规则：
 
   - 参数按声明顺序；
-  - 方法的身份是原型文本：qname 是 `<parent>/<prototype>`，没有 hash 段，参数名和
-    参数类型都通过原型文本进入身份（与 `arche help design`、`arche help writing` 一致）；
+  - 方法的身份是原型文本：qname 是 `<parent>/<prototype>`，没有 hash 段；原型文本
+    逐字进入 name 与 qname，参数名和参数类型都在其中（与 `arche help design`、
+    `arche help writing` 一致）；
   - 没有返回值时不要创建 ReturnValue 对象；
   - 参数说明写在 Argument 的 position 里。
 

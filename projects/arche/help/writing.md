@@ -67,8 +67,9 @@ parameters / returns / prototype 都不是对象字段，写不进 --json：
   return_value    TechnicalReturnValue，返回值一个对象
 
 prototype 只是 `arche create technical-method --prototype` 的输入：它决定方法的
-name 与 qname，文本本身不保存，`arche update --prototype` 会被拒绝。参数与返回值
-的含义写在对应 TechnicalArgument / TechnicalReturnValue 对象的文档字段里。
+name 与 qname，原型文本逐字保存在 name 与 qname 里，没有独立的 prototype 字段，
+`arche update --prototype` 会被拒绝。参数与返回值的含义写在对应
+TechnicalArgument / TechnicalReturnValue 对象的文档字段里。
 
 用法与设计
 
