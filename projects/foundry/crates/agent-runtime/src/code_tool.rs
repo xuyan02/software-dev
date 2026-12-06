@@ -128,6 +128,39 @@ impl Tool for CodeTool {
                         arguments.get("scope").and_then(Value::as_str),
                     )
                     .await
+                    .map(|value| {
+                        // The project endpoint has no page parameters, so a
+                        // model that asks for `limit=25` used to get every
+                        // comment on the branch: one full-review turn received
+                        // 3.3 MB of comments and then could not fit its next
+                        // prompt in the context window. Honour the advertised
+                        // limit/offset here; without `limit` keep the old
+                        // whole-list answer for callers that need all
+                        // candidates.
+                        match arguments.get("limit").and_then(Value::as_u64) {
+                            Some(limit) => {
+                                let offset = arguments
+                                    .get("offset")
+                                    .and_then(Value::as_u64)
+                                    .unwrap_or(1)
+                                    .max(1) as usize
+                                    - 1;
+                                let page = value
+                                    .as_array()
+                                    .map(|items| {
+                                        items
+                                            .iter()
+                                            .skip(offset)
+                                            .take(limit as usize)
+                                            .cloned()
+                                            .collect()
+                                    })
+                                    .unwrap_or_default();
+                                Value::Array(page)
+                            }
+                            None => value,
+                        }
+                    })
             }
             "comment" => {
                 self.client

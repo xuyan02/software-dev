@@ -213,6 +213,7 @@ pub trait GitDelivery: Send + Sync {
         &self,
         repository: &str,
         merge_request: &GitMergeRequestDAO,
+        actor_id: Uuid,
     ) -> Result<DeliveryOutcome, String>;
 }
 

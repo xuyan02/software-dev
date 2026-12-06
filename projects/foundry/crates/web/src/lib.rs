@@ -3467,6 +3467,7 @@ pub fn project_page(
   </div>
   {description}
   {git_branch}
+  {development_concurrency}
   {capsule_field}
   <div class="field">
     <label><input type="checkbox" name="skip_human_review" value="true"{skip_checked}> 跳过所有人工审批</label>
@@ -3499,6 +3500,12 @@ pub fn project_page(
                 None,
             ),
             git_branch = input_field("git_branch", "Git 分支", &project.git_branch, true),
+            development_concurrency = input_field(
+                "development_concurrency",
+                "开发任务并发数",
+                &project.development_concurrency.to_string(),
+                true,
+            ),
             capsule_field = capsule_field,
             skip_checked = if project.skip_human_review {
                 " checked"
@@ -3653,6 +3660,7 @@ pub fn project_page(
   <dt>设计空间</dt><dd>{arche_display}</dd>
   <dt>设计空间分支</dt><dd><code>{arche_branch}</code></dd>
   <dt>跳过所有人工审批</dt><dd>{skip_human_review}</dd>
+  <dt>开发任务并发数</dt><dd>{development_concurrency}</dd>
   <dt>最终产物测试胶囊</dt><dd><code>{test_capsule}</code></dd>
   <dt>成员</dt><dd class="plain">{member_count}</dd>
   <dt>版本</dt><dd class="plain">{version}</dd>
@@ -3680,6 +3688,7 @@ pub fn project_page(
         } else {
             "关闭"
         },
+        development_concurrency = project.development_concurrency,
         test_capsule = project.test_capsule.as_str(),
         short_id = short_id,
         member_count = members.len(),

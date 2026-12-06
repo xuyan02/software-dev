@@ -1,10 +1,13 @@
 # One code development task.
 #
-# create_mr -> develop -> L1 -> L2 -> L3 -> L4 -> human_review -> merge
-# -> resolve -> ended.
+# create_mr -> develop -> review -> human_review -> merge -> verify -> ended.
 #
-# L1-L4 review only the code and comments of this task's merge request. They do
-# not review the rest of the repository.
+# A merge failure goes to resolve: the resolver rebases the task branch onto
+# the target branch and resolves mechanical conflicts, then the new head goes
+# back through human_review (a new head invalidates the old MR approval).
+# Merge success goes straight to verify; there is no open-comment pass here.
+#
+# The reviewer inspects only this task's merge request.
 
 workflow code_develop {
   title "Code development"
@@ -12,10 +15,7 @@ workflow code_develop {
 
   role task_merge_request_creator agent code_develop
   role task_developer agent code_develop
-  role reviewer_l1 agent code_develop
-  role reviewer_l2 agent code_develop
-  role reviewer_l3 agent code_develop
-  role reviewer_l4 agent code_develop
+  role reviewer agent code_develop
   role acceptor human code_reviewer
   role task_merger agent code_develop
   role resolver agent code_develop
@@ -50,85 +50,25 @@ workflow code_develop {
       "实现已提交，测试已运行，MR 已刷新。"
       by task_developer
     {
-      enter("review_l1")
+      enter("review")
     }
   }
 
-  stage review_l1 {
-    active reviewer_l1
+  stage review {
+    active reviewer
 
     operation approved
       "通过"
-      "代码可以构建、启动，基础可用性成立。"
-      by reviewer_l1
-    {
-      enter("review_l2")
-    }
-
-    operation rejected
-      "打回"
-      "存在基础可用性缺陷，退回开发。"
-      by reviewer_l1
-    {
-      enter("develop")
-    }
-  }
-
-  stage review_l2 {
-    active reviewer_l2
-
-    operation approved
-      "通过"
-      "主路径完整，主用户旅程可以端到端完成。"
-      by reviewer_l2
-    {
-      enter("review_l3")
-    }
-
-    operation rejected
-      "打回"
-      "主路径缺失或未接通，退回开发。"
-      by reviewer_l2
-    {
-      enter("develop")
-    }
-  }
-
-  stage review_l3 {
-    active reviewer_l3
-
-    operation approved
-      "通过"
-      "承诺功能完整，实现质量满足要求。"
-      by reviewer_l3
-    {
-      enter("review_l4")
-    }
-
-    operation rejected
-      "打回"
-      "功能不完整或实现质量不合格，退回开发。"
-      by reviewer_l3
-    {
-      enter("develop")
-    }
-  }
-
-  stage review_l4 {
-    active reviewer_l4
-
-    operation approved
-      "通过"
-      "风格、命名、注释和项目一致性满足要求。"
-      by reviewer_l4
+      "本任务 MR 符合项目质量要求。"
+      by reviewer
     {
       enter("human_review")
     }
 
     operation rejected
       "打回"
-      "存在代码风格问题，退回开发。"
-      by reviewer_l4
+      "本任务 MR 仍有需要修改的问题，退回开发。"
+      by reviewer
     {
       enter("develop")
     }
@@ -162,15 +102,15 @@ workflow code_develop {
       "代码已合入目标分支。"
       by task_merger
     {
-      enter("resolve")
+      enter("verify")
     }
 
     operation failed
       "合入失败"
-      "合入失败，需要继续开发或解决冲突。"
+      "合入失败，交给 resolver 处理分支更新和冲突。"
       by task_merger
     {
-      enter("develop")
+      enter("resolve")
     }
   }
 
@@ -178,16 +118,16 @@ workflow code_develop {
     active resolver
 
     operation resolved
-      "评论已处理"
-      "本次任务相关代码评论已回复并 resolve。"
+      "冲突已解决"
+      "任务分支已更新到目标分支并推送；新 head 需要重新人工批准。"
       by resolver
     {
-      enter("verify")
+      enter("human_review")
     }
 
     operation failed
-      "评论未处理完"
-      "仍有未解决评论，退回开发处理。"
+      "无法解决"
+      "冲突需要业务代码改动，退回开发处理。"
       by resolver
     {
       enter("develop")

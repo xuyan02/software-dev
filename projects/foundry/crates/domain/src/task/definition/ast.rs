@@ -181,6 +181,10 @@ pub struct WorkflowStage {
     /// Absent means `0`: wait until every child has settled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wait_for_children_max_active: Option<u32>,
+    /// Project setting that supplies the active-child limit. The limit is the
+    /// setting value minus one (the wait stage resumes when a slot is free).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait_for_children_setting: Option<String>,
     /// Lua conditional actions. Used by [`LUA_SCHEMA_VERSION`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub actions: Vec<ActionSpec>,

@@ -84,6 +84,7 @@ pub struct UpdateProject {
     pub git_branch: Option<String>,
     pub status: Option<ProjectStatus>,
     pub skip_human_review: Option<bool>,
+    pub development_concurrency: Option<u32>,
     pub test_capsule: Option<CapsuleProfile>,
     /// Arche design-space address; empty values were unreachable after 0042/0043
     /// because no update path accepted them.

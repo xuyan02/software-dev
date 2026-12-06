@@ -1,8 +1,10 @@
 # development_iteration:planner
 #
-# The fixed guard counts the active code_develop children. At five it ends the
-# run (waiting will report the free slot). Otherwise it tells the LLM how many
-# slots are free; the fixed done node sends `plan:done`.
+# The fixed guard counts the active code_develop children and reads the
+# project's development_concurrency. When no slot is free it ends the run
+# (waiting reports the free slot). Otherwise it tells the LLM to create one
+# task; the fixed done node sends `plan:done` and the workflow loops back while
+# a slot remains free.
 
 import "../agent.lib"
 
@@ -10,20 +12,16 @@ def fn foundry.agent.development.planning.guard {
   input lang.string
   output lang.string
   script lang.string """
-  local children = tool("task", { action = "children" })
-  local active = 0
-  for _, child in ipairs(children or {}) do
-    if child.state == "pending" or child.state == "in_progress" then
-      active = active + 1
-    end
-  end
-  if active >= 5 then
+  local children = tool("task", { action = "children", unfinished = true })
+  local project = tool("project", { action = "get" })
+  local limit = (project and project.development_concurrency) or 1
+  if limit < 1 then limit = 1 end
+  local active = #(children or {})
+  if active >= limit then
     tool("task", { action = "operation", task_id = ctx.state.task_id, operation = "plan:done" })
     return "done"
   end
-  return "当前有 " .. active .. " 个 code_develop 任务在并发运行，最多同时运行 5 个，"
-    .. "所以还可以创建 " .. (5 - active) .. " 个。若创建多个任务，只调用一次 "
-    .. "spawn_children，把所有任务放进同一个 tasks 数组。\n\n" .. input
+  return "调度一个开发任务。\n\n" .. input
   """
 }
 

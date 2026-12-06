@@ -290,11 +290,14 @@ async fn main() -> anyhow::Result<()> {
         Arc::clone(&store) as Arc<dyn foundry_app::AccountRepository>,
         arche_gateway,
     ));
-    let git_delivery = Arc::new(git_delivery::GitDeliveryService::new(
-        git_gateway_root.clone(),
-        github.clone(),
-        std::env::var("FOUNDRY_GITLAB_TOKEN").ok(),
-    ));
+    let git_delivery = Arc::new(
+        git_delivery::GitDeliveryService::new(
+            git_gateway_root.clone(),
+            github.clone(),
+            std::env::var("FOUNDRY_GITLAB_TOKEN").ok(),
+        )
+        .with_git_ssh(Arc::clone(&git_ssh)),
+    );
     let git_merge_requests = Arc::new(GitMergeRequestService::with_delivery(
         Arc::clone(&store) as Arc<dyn GitMergeRequestRepository>,
         git_delivery,

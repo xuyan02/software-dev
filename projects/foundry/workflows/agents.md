@@ -26,34 +26,33 @@ Behavior:
 
 ## `development_iteration:planner`
 
-Plan development work for up to 5 concurrently running `code_develop`
-children.
+Plan development work one task at a time; the workflow keeps returning to
+planning while the project's `development_concurrency` has a free slot.
 
 Behavior:
 
-1. The fixed guard counts active `code_develop` children. At 5 it sends
-   `plan:done`; otherwise it tells the model how many slots are free.
+1. The fixed guard counts active `code_develop` children and reads the
+   project's `development_concurrency`. When no slot is free it sends
+   `plan:done`; otherwise it tells the model to create one task.
 2. Call `development_pool_batch` once and read open comments on the main branch
    with `code comments revision=<git_branch> state=open`.
-3. Call `task children` and, for each active child, `task get`; collect the
-   Issues and comments in `relations` and exclude them from the candidates.
-4. Select up to the free slots worth of work (about 1 person-day each).
-5. Call `task spawn_children` **once**, with every new task in one `tasks`
-   array (`workflow=code_develop`). The children run concurrently and each
-   owns one non-overlapping scope; use a short descriptive title, and a
+3. Call `task children` with `unfinished=true`; each child includes its
+   `relations`, so exclude the Issues and comments already bound there.
+4. Select one unit of work (about 1 person-day).
+5. Call `task spawn_children` **once**, with one task in the `tasks` array
+   (`workflow=code_develop`). Use a short descriptive title, and a
    description containing the goal, scope, related Issue/comments, acceptance
    criteria, verification steps and out-of-scope items. Do not create a
    replacement task to correct one that was just created.
-6. `spawn_children` returns the created tasks in `tasks` order. Bind each
-   task's selected Issues and comments with `task bind_issue` /
-   `task bind_comment`. Issues stay `pooled`; the binding is what makes them
-   "in process".
+6. `spawn_children` returns the created task. Bind its selected Issues and
+   comments with `task bind_issue` / `task bind_comment`. Issues stay
+   `pooled`; the binding is what makes them "in process".
 7. Do not modify code; do not call `task operation` (the fixed node sends
    `plan:done`).
 
 ## `code_develop` roles
 
-All review levels inspect only this task's MR and description. Out-of-scope
+The task reviewer inspects only this task's MR and description. Out-of-scope
 findings become Issues; they are not written as this MR's blocking comments.
 Comments are scoped by branch: use the MR `source_branch` for
 `code comments/comment`; use `head_commit` / `base_commit` for reads and diffs.
@@ -73,13 +72,12 @@ Comments are scoped by branch: use the MR `source_branch` for
 - May comment on related Issues, but does not close them or resolve main-branch
   comments.
 
-### `code_develop:reviewer_l1` … `l4`
+### `code_develop:reviewer`
 
 - Verify previously resolved comments on the MR branch, then review the diff
   `from=<base_commit> to=<head_commit>`.
 - Write only comments on the MR's `source_branch`; the fixed gate sends
-  `review_lN:approved` / `review_lN:rejected` based on the agent's own open
-  comments.
+  `review:approved` / `review:rejected` based on the agent's own open comments.
 
 ### `code_develop:task_merger`
 
@@ -87,8 +85,12 @@ Comments are scoped by branch: use the MR `source_branch` for
 
 ### `code_develop:resolver`
 
-- Read the MR branch's still-open comments, reply and resolve them; send
-  `resolve:resolved` or `resolve:failed`.
+- Runs only after `merge:failed`. Rebase the task branch onto the target
+  branch, resolve mechanical conflicts, run the necessary checks and push.
+  Send `resolve:resolved` (the new head returns to `human_review`) or
+  `resolve:failed` when the conflict needs real code changes.
+- It does not handle code comments or Issues; no open comments should remain
+  when a task reaches `merge`.
 
 ### `code_develop:verifier`
 

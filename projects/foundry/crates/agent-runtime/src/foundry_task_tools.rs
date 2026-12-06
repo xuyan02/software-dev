@@ -168,7 +168,8 @@ impl Tool for TaskGetTool {
     fn definition(&self) -> ToolSpec {
         ToolSpec {
             name: "task_get".to_string(),
-            description: "Read one task with actors, role specs, operations and comments."
+            description: "Read one task with actors, role specs, operations, comments and \
+                          relations (the Issues and code comments bound to it)."
                 .to_string(),
             input_schema: json!({
                 "type": "object",
@@ -742,12 +743,15 @@ impl Tool for TaskChildrenTool {
     fn definition(&self) -> ToolSpec {
         ToolSpec {
             name: "task_children".to_string(),
-            description: "List the direct child tasks of a task, including each child's comments. Defaults to the current task."
+            description: "List the direct child tasks of a task, including each child's comments \
+                          and relations (bound Issues and code comments). Set unfinished=true to \
+                          return only pending/in_progress children. Defaults to the current task."
                 .to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
-                    "task_id": { "type": "string", "format": "uuid" }
+                    "task_id": { "type": "string", "format": "uuid" },
+                    "unfinished": { "type": "boolean", "default": false }
                 }
             }),
         }
@@ -789,20 +793,40 @@ impl Tool for TaskChildrenTool {
                  one page; the list is oldest-first, so the newest ones may be missing"
             )));
         }
+        let unfinished = arguments
+            .get("unfinished")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         let mut children = Vec::new();
         for child in listed.as_array().cloned().unwrap_or_default() {
+            if unfinished
+                && !matches!(
+                    child.get("state").and_then(Value::as_str),
+                    Some("pending" | "in_progress")
+                )
+            {
+                continue;
+            }
             let Some(id) = child.get("id").and_then(Value::as_str) else {
                 continue;
             };
             let id = id
                 .parse::<Uuid>()
                 .map_err(|_| ToolError::Failed(format!("invalid child task id {id}")))?;
-            children.push(
-                self.client
-                    .get_task(id)
-                    .await
-                    .map_err(|error| ToolError::Failed(error.to_string()))?,
-            );
+            let mut task = self
+                .client
+                .get_task(id)
+                .await
+                .map_err(|error| ToolError::Failed(error.to_string()))?;
+            // The same association read `task_get` performs; a planner that
+            // lists unfinished children should not need one extra request per
+            // child just to learn what those children already handle.
+            if let Ok(relations) = self.client.task_relations(id).await
+                && let Value::Object(map) = &mut task
+            {
+                map.insert("relations".to_string(), relations);
+            }
+            children.push(task);
         }
         pretty(Value::Array(children))
     }

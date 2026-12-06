@@ -6,12 +6,12 @@
 #   - it sends `done` only when there is work.
 #
 # Plan:
-#   - creates development tasks up to the concurrency limit (5);
+#   - creates development tasks up to the project's development_concurrency;
 #   - sends `done`; the operation enters `waiting`.
 #
 # Waiting:
-#   - waits until fewer than 5 development children are active, i.e. until a
-#     slot is free; then returns to idle and schedules the next batch.
+#   - waits until a development slot is free (active children below the
+#     project setting); then returns to idle and schedules the next task.
 #
 # There is no verify stage: a code_develop child verifies and releases its own
 # Issue/comment relations after its merge.
@@ -39,8 +39,8 @@ workflow development_iteration {
     active planner
 
     operation done
-      "本轮规划完成"
-      "本轮本次补位已完成。"
+      "规划完成"
+      "已创建一个开发任务，进入等待。"
       by planner
     {
       enter("waiting")
@@ -48,7 +48,7 @@ workflow development_iteration {
   }
 
   stage waiting {
-    wait_for_children(max_active: 4) {
+    wait_for_children(setting: development_concurrency) {
       enter("idle")
     }
   }

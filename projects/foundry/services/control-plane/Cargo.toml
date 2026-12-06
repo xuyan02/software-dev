@@ -38,7 +38,7 @@ jsonwebtoken.workspace = true
 tracing.workspace = true
 time.workspace = true
 uuid.workspace = true
+tempfile = "3"
 
 [dev-dependencies]
 foundry-adapter-memory.workspace = true
-tempfile = "3"

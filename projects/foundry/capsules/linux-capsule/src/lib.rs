@@ -841,6 +841,12 @@ fn build_create_args(
         "ALL".to_string(),
         "--security-opt".to_string(),
         "no-new-privileges".to_string(),
+        // The entrypoint is `sleep infinity` after it hands off to the app;
+        // as PID 1 it does not reap the short-lived processes that `exec`
+        // leaves behind. A long agent run accumulated 510 zombies and then
+        // every new fork in the container failed with EAGAIN. `--init` adds a
+        // tiny reaper as PID 1, which adopts and reaps those children.
+        "--init".to_string(),
         "--pids-limit".to_string(),
         "512".to_string(),
         "--memory".to_string(),
@@ -1070,6 +1076,7 @@ mod tests {
         assert!(joined.contains("LINUX_CAPSULE_MODE=desktop"));
         assert!(joined.contains("--cap-drop ALL"));
         assert!(joined.contains("--security-opt no-new-privileges"));
+        assert!(joined.contains("--init"));
         assert!(joined.contains("--pids-limit 512"));
         assert!(joined.contains("--memory 8192m"));
         assert!(joined.contains("--cpus 2"));

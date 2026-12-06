@@ -1,14 +1,13 @@
-# code_develop:reviewer_l4
+# code_develop:reviewer
 
 import "../agent.lib"
 
-def llm foundry.agent.code.reviewerl4 {
+def llm foundry.agent.code.reviewer {
   input lang.string
   output foundry.agent.result
   llm foundry.agent.result
   system "../prompts/context.md"
-  system "../prompts/review_level_l4.md"
-  system "../prompts/review_scope_task.md"
+  system "../prompts/code_task_reviewer.md"
   user lang.string """
   {{input}}
   """
@@ -17,7 +16,7 @@ def llm foundry.agent.code.reviewerl4 {
   }
 }
 
-def fn foundry.agent.code.gate.l4 {
+def fn foundry.agent.code.gate.review {
   input foundry.agent.result
   output foundry.agent.result
   script foundry.agent.result """
@@ -25,13 +24,13 @@ def fn foundry.agent.code.gate.l4 {
   local branch = (mr or {}).source_branch
   local comments = tool("code", { action = "comments", revision = branch, state = "open", scope = "mine" })
   local operation = (#comments > 0) and "rejected" or "approved"
-  tool("task", { action = "operation", task_id = ctx.state.task_id, operation = "review_l4:" .. operation })
+  tool("task", { action = "operation", task_id = ctx.state.task_id, operation = "review:" .. operation })
   return input
   """
 }
 
-node foundry.agent.code.reviewerl4 agent
-node foundry.agent.code.gate.l4 gate
+node foundry.agent.code.reviewer agent
+node foundry.agent.code.gate.review gate
 entry agent
 exit foundry.agent.result
 edge agent -> gate

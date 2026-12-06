@@ -12,9 +12,20 @@ def fn foundry.agent.code.prepare {
   local mr = tool("git_merge_request", { action = "get_for_task" })
   local branch = mr.source_branch
   local ws = "/home/project"
+  -- A previous run (resolver or developer) can leave a merge/rebase in
+  -- progress with conflicted paths in the index. Plain `checkout` then says
+  -- "you need to resolve your current index first" and the `-b` fallback says
+  -- the branch already exists. Start from origin/<branch> instead.
+  local cleanup = string.format(
+    "git -C %s merge --abort >/dev/null 2>&1 || true; "
+    .. "git -C %s rebase --abort >/dev/null 2>&1 || true; "
+    .. "git -C %s cherry-pick --abort >/dev/null 2>&1 || true; "
+    .. "git -C %s reset --hard >/dev/null 2>&1 || true",
+    ws, ws, ws, ws
+  )
   local command = string.format(
-    "if [ -d %s/.git ]; then git -C %s remote set-url origin '%s'; else rm -rf %s; git clone '%s' %s; fi && git -C %s fetch origin --prune && (git -C %s checkout '%s' || git -C %s checkout -b '%s' origin/%s)",
-    ws, ws, url, ws, url, ws, ws, ws, branch, ws, branch, branch
+    "if [ -d %s/.git ]; then git -C %s remote set-url origin '%s'; else rm -rf %s; git clone '%s' %s; fi && %s && git -C %s fetch origin --prune && (git -C %s checkout -f '%s' || git -C %s checkout -b '%s' origin/%s)",
+    ws, ws, url, ws, url, ws, cleanup, ws, ws, branch, ws, branch, branch
   )
   local result = tool("shell", { command = command })
   if result.exit_code ~= 0 then

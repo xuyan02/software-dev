@@ -620,7 +620,33 @@ impl DefinitionWorkflow {
             .filter(|child| matches!(child.state, TaskState::Pending | TaskState::InProgress))
             .map(|child| child.task_id)
             .collect();
-        let max_active = stage.wait_for_children_max_active.unwrap_or(0) as i64;
+        let max_active = if let Some(setting) = &stage.wait_for_children_setting {
+            let limit = match conn.as_deref_mut() {
+                Some(conn) => match setting.as_str() {
+                    "development_concurrency" => {
+                        let value: Option<i32> = sqlx::query_scalar(
+                            "select development_concurrency from projects where id = $1",
+                        )
+                        .bind(ctx.task().project_id)
+                        .fetch_optional(&mut *conn)
+                        .await
+                        .map_err(|error| TaskError::Workflow(error.to_string()))?;
+                        value.unwrap_or(1)
+                    }
+                    other => {
+                        return Err(TaskError::Workflow(format!(
+                            "unknown wait_for_children setting `{other}`"
+                        )));
+                    }
+                },
+                // The in-memory interpreter has no project row; keep the
+                // conservative "wait for every child" behaviour.
+                None => 1,
+            };
+            (limit.max(1) - 1) as i64
+        } else {
+            stage.wait_for_children_max_active.unwrap_or(0) as i64
+        };
         let stored_active: i64 = match conn.as_deref_mut() {
             Some(conn) => sqlx::query_scalar::<_, i64>(
                 "select count(*) from tasks where parent_id = $1 \

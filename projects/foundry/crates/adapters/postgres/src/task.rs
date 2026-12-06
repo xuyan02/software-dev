@@ -992,6 +992,30 @@ impl PostgresTaskDispatcher {
             },
         )
         .await?;
+        // The task's human_review approval and the MR approval are two
+        // records. Without this row the merger reaches `merge`, the MR still
+        // has no human approver, and merging is refused as "must be approved
+        // before merging" - while the agent cannot record that approval itself
+        // (`forbidden: human review must be approved by a human account`).
+        // `skip_human_review` means the human decision is already made, so
+        // record it on the open MR with the same human actor.
+        let decision = operation
+            .as_str()
+            .rsplit_once(':')
+            .map(|(_, name)| name)
+            .unwrap_or(operation.as_str());
+        if matches!(decision, "approve" | "approved") || decision.ends_with("approved") {
+            sqlx::query(
+                "update git_merge_requests \
+                    set approved_by = $1, approved_at = now() \
+                  where task_id = $2 and status = 'open' and approved_by is null",
+            )
+            .bind(actor_id)
+            .bind(aggregate.task.id)
+            .execute(&mut **tx)
+            .await
+            .map_err(db_error)?;
+        }
         tracing::info!(
             task_id = %aggregate.task.id,
             stage = %stage_name,

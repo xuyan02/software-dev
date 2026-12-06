@@ -245,7 +245,7 @@ impl GitMergeRequestService {
             ServiceError::Validation("Git delivery is not configured".to_string())
         })?;
         let outcome = delivery
-            .deliver(repository, &merge_request)
+            .deliver(repository, &merge_request, merged_by)
             .await
             .map_err(ServiceError::Validation)?;
         // The delivery reference is written before the status moves. `save_merge_commit` is

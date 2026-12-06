@@ -141,6 +141,11 @@ impl Node for LlmNode {
         // local token estimate. The levels are structural: keep the newest N
         // tool results, compact every older one away.
         const COMPACT_KEEP_TOOL_RESULTS: [usize; 4] = [12, 6, 3, 1];
+        // A single tool answer can be larger than the remaining window on its
+        // own (a project-wide comment listing is several MB). Structural
+        // compaction cannot help when that answer is the newest one it keeps,
+        // so cap the retained tool outputs as well.
+        const MAX_TOOL_RESULT_CHARS: usize = 200_000;
         let mut compact_level = 0usize;
         let mut effective_window = model.context_window();
         let mut context_retries = 0u32;
@@ -173,6 +178,7 @@ impl Node for LlmNode {
                         .copied()
                         .unwrap_or(1);
                     compact_history(&mut messages, keep);
+                    truncate_tool_results(&mut messages, MAX_TOOL_RESULT_CHARS);
                     compact_level += 1;
                     tracing::warn!(
                         attempt = context_retries,
@@ -198,6 +204,7 @@ impl Node for LlmNode {
                 && compact_level < COMPACT_KEEP_TOOL_RESULTS.len()
             {
                 compact_history(&mut messages, COMPACT_KEEP_TOOL_RESULTS[compact_level]);
+                truncate_tool_results(&mut messages, MAX_TOOL_RESULT_CHARS);
                 compact_level += 1;
             }
 
@@ -461,6 +468,27 @@ fn compact_history(messages: &mut [LlmMessage], keep_recent: usize) {
     }
 }
 
+/// Bound every retained tool result by a character cap.
+///
+/// Compaction removes old results, but the newest one can itself be larger
+/// than the window. Truncating the content keeps the tool-call pairing intact
+/// and the model can ask for a narrower page if it needs the rest.
+fn truncate_tool_results(messages: &mut [LlmMessage], max_chars: usize) {
+    const NOTE: &str =
+        "\n[tool output truncated to fit the context window; request a narrower page]";
+    for message in messages.iter_mut() {
+        if message.tool_call_id.is_none() || message.content.len() <= max_chars {
+            continue;
+        }
+        let mut end = max_chars;
+        while end > 0 && !message.content.is_char_boundary(end) {
+            end -= 1;
+        }
+        message.content.truncate(end);
+        message.content.push_str(NOTE);
+    }
+}
+
 /// The real maximum context the provider named in a context-window error,
 /// e.g. "This model's maximum context length is 131072 tokens".
 fn parse_context_limit(body: &str) -> Option<usize> {
@@ -514,6 +542,31 @@ mod tests {
         assert_eq!(compacted, 17, "only the newest three tool results survive");
         assert_eq!(messages.len(), 42, "tool calls and results stay paired");
         assert_eq!(messages[41].content, "x".repeat(50_000));
+    }
+
+    #[test]
+    fn oversized_tool_results_are_truncated() {
+        let mut messages = vec![
+            LlmMessage::assistant(
+                "",
+                vec![LlmToolCall {
+                    id: "call".to_string(),
+                    name: "code".to_string(),
+                    arguments: json!({}),
+                    argument_error: None,
+                }],
+            ),
+            LlmMessage::tool("call".to_string(), "界".repeat(300_000)),
+        ];
+        truncate_tool_results(&mut messages, 100_000);
+        let content = &messages[1].content;
+        assert!(content.starts_with('界'));
+        assert!(content.contains("truncated to fit the context window"));
+        assert!(
+            content.len() <= 100_000 + 80,
+            "truncated output stays near the cap: {} bytes",
+            content.len()
+        );
     }
 
     #[test]

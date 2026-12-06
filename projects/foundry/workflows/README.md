@@ -8,8 +8,8 @@ They compile to `schema_version: 2` bodies and are checked by
 |---|---|---|
 | `software_development.workflow` | `software_development` | root: creates `triage` and `development_iteration` |
 | `triage.workflow` | `triage` | long-lived triage loop; currently moves work to the development pool |
-| `development_iteration.workflow` | `development_iteration` | plan, wait for development children, verify |
-| `code_develop.workflow` | `code_develop` | one development task: MR, develop, L1-L4, human review, merge, resolve |
+| `development_iteration.workflow` | `development_iteration` | plan one development child, wait for it |
+| `code_develop.workflow` | `code_develop` | one development task: MR, develop, review, human review, merge, conflict resolve, verify |
 | `code_optimization.workflow` | `code_optimization` | full-repository pass: creates four review children and waits |
 | `code_review_l1_full.workflow` | `code_review_l1_full` | full-repository functional completeness review |
 | `code_review_l2_full.workflow` | `code_review_l2_full` | full-repository main-path review |
@@ -25,10 +25,7 @@ They compile to `schema_version: 2` bodies and are checked by
 | `development_iteration` | `checker` | agent | `development_iteration` |
 | `code_develop` | `task_merge_request_creator` | agent | `code_develop` |
 | `code_develop` | `task_developer` | agent | `code_develop` |
-| `code_develop` | `reviewer_l1` | agent | `code_develop` |
-| `code_develop` | `reviewer_l2` | agent | `code_develop` |
-| `code_develop` | `reviewer_l3` | agent | `code_develop` |
-| `code_develop` | `reviewer_l4` | agent | `code_develop` |
+| `code_develop` | `reviewer` | agent | `code_develop` |
 | `code_develop` | `acceptor` | human | `code_reviewer` |
 | `code_develop` | `task_merger` | agent | `code_develop` |
 | `code_develop` | `resolver` | agent | `code_develop` |
