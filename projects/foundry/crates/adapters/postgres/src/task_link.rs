@@ -34,8 +34,12 @@ pub(crate) async fn insert_task_link_row(
     .await
     .map_err(|error| match error {
         // Keep the message the memory adapter gives the same write; every other SQLSTATE goes
-        // through the shared mapping, so the foreign keys this row carries (`task_id` and, when
-        // it names one, `target_id`) answer `NotFound` instead of `Backend`.
+        // through the shared mapping. `task_id` is the only foreign key on this row
+        // (`0013_task_links.sql`): `target_id` is a plain column, so a link to a deleted issue
+        // is refused by no constraint and only cleaned up by `deactivate_issue_links`. The
+        // memory adapter does not re-check `task_id` yet (Issue
+        // 01a247b4-5c1d-755e-987d-f5f91b8018d3), so this mapping keeps the write from being a
+        // 500 there while the two backends still differ on it until that check lands.
         sqlx::Error::Database(database) if database.is_unique_violation() => {
             RepoError::Duplicate(format!("task link on {}", link.task_id))
         }

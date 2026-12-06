@@ -1590,6 +1590,11 @@ async fn a_level_outside_one_to_four_is_refused() {
 /// A task link names its task through a foreign key (`0013_task_links.sql`), so
 /// `insert_task_link_row` no longer turns that 23503 into `Backend`: a link on a task that is
 /// not there is `NotFound`, like any other write that names a missing row.
+///
+/// Unlike the cases above, the memory adapter has no counterpart to pair with: it does not
+/// re-check `task_links.task_id` yet, so it still stores this link (Issue
+/// 01a247b4-5c1d-755e-987d-f5f91b8018d3). This case pins the Postgres answer only, and the
+/// mapping keeps the write out of `Backend` until the other adapter refuses it too.
 #[tokio::test]
 async fn a_task_link_on_a_task_that_is_not_there_is_not_found() {
     let Some(store) = test_store().await else {
