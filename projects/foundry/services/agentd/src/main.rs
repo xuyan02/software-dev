@@ -1055,7 +1055,7 @@ async fn execute_task(
         token,
         task.project_id.to_string(),
     ));
-    let tools = build_tools(&client, shell.clone());
+    let tools = build_tools(&client, shell.clone(), &definition.role);
     let runtime = build_runtime(definition, model, tools)?;
 
     let mut credential_refresh: Option<GitCredentialRefresher> = None;
@@ -1501,10 +1501,20 @@ fn build_runtime(
 
 /// Every agent gets the same tools. Whether the shell tool exists depends on
 /// the capsule the role's graph declares, not on the agent definition.
-fn build_tools(client: &Arc<FoundryClient>, shell: Option<Arc<dyn Shell>>) -> ToolRegistry {
+fn build_tools(
+    client: &Arc<FoundryClient>,
+    shell: Option<Arc<dyn Shell>>,
+    role: &str,
+) -> ToolRegistry {
     let mut tools = ToolRegistry::new();
     let _ = tools.register(Arc::new(ProjectTool::new(Arc::clone(client))));
-    let _ = tools.register(Arc::new(TaskTool::new(Arc::clone(client))));
+    let task = TaskTool::new(Arc::clone(client));
+    let task = if role == "development_iteration:planner" {
+        task.single_child_only()
+    } else {
+        task
+    };
+    let _ = tools.register(Arc::new(task));
     let _ = tools.register(Arc::new(IssueGetTool::new(Arc::clone(client))));
     let _ = tools.register(Arc::new(IssueCommentTool::new(Arc::clone(client))));
     let _ = tools.register(Arc::new(IssueCreateTool::new(Arc::clone(client))));

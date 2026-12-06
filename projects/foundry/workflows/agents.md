@@ -38,13 +38,16 @@ Behavior:
    with `code comments revision=<git_branch> state=open`.
 3. Call `task children` with `unfinished=true`; each child includes its
    `relations`, so exclude the Issues and comments already bound there.
-4. Select one unit of work (about 1 person-day).
-5. Call `task spawn_children` **once**, with one task in the `tasks` array
-   (`workflow=code_develop`). Use a short descriptive title, and a
-   description containing the goal, scope, related Issue/comments, acceptance
-   criteria, verification steps and out-of-scope items. Do not create a
-   replacement task to correct one that was just created.
-6. `spawn_children` returns the created task. Bind its selected Issues and
+4. Plan by workload (about 1 person-day). Prefer Issues and comments with high
+   relatedness/overlap in one task; when needed, mix different kinds or
+   locations to make a full workload. Do not split mechanically per Issue.
+5. Call `task create_child` **once** (`workflow=code_develop`). Use a short
+   descriptive title, e.g. "Fix the manifest parsing in check-deny-coverage",
+   "Align the memory adapter's duplicate-id semantics" or "Register the agentd
+   tools". The description contains the goal, scope, related Issue/comments,
+   acceptance criteria, verification steps and out-of-scope items. Do not
+   create a replacement task to correct one that was just created.
+6. `create_child` returns the created task. Bind its selected Issues and
    comments with `task bind_issue` / `task bind_comment`. Issues stay
    `pooled`; the binding is what makes them "in process".
 7. Do not modify code; do not call `task operation` (the fixed node sends

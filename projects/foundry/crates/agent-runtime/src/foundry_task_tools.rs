@@ -7,6 +7,7 @@
 use async_trait::async_trait;
 use serde_json::{Value, json};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use uuid::Uuid;
 
 use crate::{FoundryClient, Tool, ToolContext, ToolError, ToolOutput, ToolSpec};
@@ -208,11 +209,25 @@ impl Tool for TaskGetTool {
 /// it handles; the rest dispatch to the action-specific implementations below.
 pub struct TaskTool {
     client: Arc<FoundryClient>,
+    single_child_only: bool,
+    created_child: AtomicBool,
 }
 
 impl TaskTool {
     pub fn new(client: Arc<FoundryClient>) -> Self {
-        Self { client }
+        Self {
+            client,
+            single_child_only: false,
+            created_child: AtomicBool::new(false),
+        }
+    }
+
+    /// The planner creates exactly one child per run. Expose `create_child`
+    /// instead of the batch action so the tool schema itself cannot offer a
+    /// multi-task call.
+    pub fn single_child_only(mut self) -> Self {
+        self.single_child_only = true;
+        self
     }
 
     fn delegated(&self, action: &str) -> Option<Arc<dyn Tool>> {
@@ -259,24 +274,47 @@ impl TaskTool {
 #[async_trait]
 impl Tool for TaskTool {
     fn definition(&self) -> ToolSpec {
+        let mut actions = vec![
+            "ready_list",
+            "start",
+            "list",
+            "get",
+            "allowed_operations",
+            "operation",
+            "comment",
+            "history",
+            "assign_agent",
+            "children",
+            "create_follow_up",
+            "bind_actor",
+            "bind_issue",
+            "unbind_issue",
+            "bind_comment",
+            "unbind_comment",
+        ];
+        actions.push(if self.single_child_only {
+            "create_child"
+        } else {
+            "spawn_children"
+        });
         ToolSpec {
             name: "task".to_string(),
-            description: "Read and operate a task: get/children/history/operations/comments, \
-                          spawn children, and bind or unbind the Issues and code comments the \
-                          task is handling."
-                .to_string(),
+            description: if self.single_child_only {
+                "Read and operate a task: get/children/history/operations/comments, create \
+                 one child, and bind or unbind the Issues and code comments it is handling."
+                    .to_string()
+            } else {
+                "Read and operate a task: get/children/history/operations/comments, spawn \
+                 children, and bind or unbind the Issues and code comments the task is handling."
+                    .to_string()
+            },
             input_schema: json!({
                 "type": "object",
                 "required": ["action"],
                 "properties": {
                     "action": {
                         "type": "string",
-                        "enum": [
-                            "ready_list", "start", "list", "get", "allowed_operations",
-                            "operation", "comment", "history", "assign_agent",
-                            "spawn_children", "children", "create_follow_up", "bind_actor",
-                            "bind_issue", "unbind_issue", "bind_comment", "unbind_comment"
-                        ]
+                        "enum": actions
                     },
                     "task_id": { "type": "string", "format": "uuid" },
                     "issue_ids": { "type": "array", "items": { "type": "string", "format": "uuid" } },
@@ -319,11 +357,50 @@ impl Tool for TaskTool {
             .get("action")
             .and_then(Value::as_str)
             .ok_or_else(|| ToolError::InvalidArguments("missing action".to_string()))?;
+        if self.single_child_only && action == "spawn_children" {
+            return Err(ToolError::InvalidArguments(
+                "use create_child; this task creates one child per run".to_string(),
+            ));
+        }
+        if self.single_child_only
+            && action == "create_child"
+            && self.created_child.load(Ordering::SeqCst)
+        {
+            return Err(ToolError::InvalidArguments(
+                "create_child already created the one child for this planning run".to_string(),
+            ));
+        }
         if let Some(tool) = self.delegated(action) {
             return tool.call(arguments, context).await;
         }
-        let task_id = parse_uuid(&arguments, "task_id")?;
+        let task_id = match arguments.get("task_id").and_then(Value::as_str) {
+            Some(id) => id
+                .parse::<Uuid>()
+                .map_err(|_| ToolError::InvalidArguments("invalid task_id".to_string()))?,
+            None => context
+                .task_id
+                .as_deref()
+                .ok_or_else(|| ToolError::InvalidArguments("missing task_id".to_string()))?
+                .parse::<Uuid>()
+                .map_err(|_| ToolError::InvalidArguments("invalid current task_id".to_string()))?,
+        };
         match action {
+            "create_child" => {
+                let task = json!({
+                    "workflow": parse_string(&arguments, "workflow")?,
+                    "title": parse_string(&arguments, "title")?,
+                    "description": parse_string(&arguments, "description")?,
+                });
+                let created = self
+                    .client
+                    .spawn_task_children(task_id, json!([task]), false)
+                    .await
+                    .map_err(|error| ToolError::Failed(error.to_string()))?;
+                if self.single_child_only {
+                    self.created_child.store(true, Ordering::SeqCst);
+                }
+                pretty(created)
+            }
             "bind_issue" | "unbind_issue" => {
                 let issues = Self::ids(&arguments, "issue_ids", "issue_id");
                 let value = if action == "bind_issue" {
