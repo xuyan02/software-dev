@@ -2900,6 +2900,323 @@ mod tests {
         }
     }
 
+    /// The prompt files a role graph declares with `system "..."`, resolved the
+    /// way `graph-lang` resolves them: relative to the graph file. Inline
+    /// `system """..."""` text has no file to check and no shipped graph uses
+    /// it.
+    fn graph_prompt_files(graph: &Path) -> Vec<PathBuf> {
+        let Ok(source) = std::fs::read_to_string(graph) else {
+            return Vec::new();
+        };
+        let Some(dir) = graph.parent() else {
+            return Vec::new();
+        };
+        source
+            .lines()
+            .filter_map(|line| {
+                let rest = line.trim().strip_prefix("system \"")?;
+                Some(dir.join(rest.strip_suffix('"')?))
+            })
+            .collect()
+    }
+
+    /// The control-plane prompt shipped for a role, found by the directory
+    /// naming the platform already uses (`visual-l2-reviewer`,
+    /// `integration-test-l2`, ...). A role without a graph has no `system` lines
+    /// to read, and that is exactly the case this scan has to catch, so the
+    /// directory convention is the fallback.
+    fn shipped_role_prompt(foundry: &Path, workflow: &str, role: &str) -> Option<PathBuf> {
+        let prompts = foundry.join("services/control-plane/prompts");
+        if workflow == "integration_test" {
+            if let Some(level) = role.strip_prefix("test_l") {
+                return Some(prompts.join(format!("integration-test-l{level}/system.md")));
+            }
+            if role == "finalizer" {
+                return Some(foundry.join("agents/prompts/integration_test_finalizer.md"));
+            }
+            return None;
+        }
+        let stage = match workflow {
+            "requirement_design" => "requirement",
+            "interaction_design" => "interaction",
+            "visual_design" => "visual",
+            "architecture_design" => "architecture",
+            "detailed_design" => "detail",
+            "code_develop" => "code",
+            _ => return None,
+        };
+        let suffix = if role == "designer" {
+            "designer".to_string()
+        } else {
+            let level = role.strip_prefix('l')?.strip_suffix("_reviewer")?;
+            format!("l{level}-reviewer")
+        };
+        Some(prompts.join(format!("{stage}-{suffix}/system.md")))
+    }
+
+    /// The skills a role composes. The shipped docs pin `test-execution` to the
+    /// product verification roles; every other role's skill list lives in the
+    /// platform's agent definition, which this repository does not write.
+    fn role_skills(workflow: &str) -> &'static [&'static str] {
+        match workflow {
+            "integration_test" => &["test-execution"],
+            _ => &[],
+        }
+    }
+
+    /// The complement of `every_role_graph_gets_the_capsule_tools_its_capsules_declare`:
+    /// that test starts from a graph's capsule declarations, this one starts from
+    /// the shipped instructions. A role told to use `shell` or `read_image` must
+    /// have a graph and that graph must declare `capsule shell`; otherwise
+    /// `build_tools` registers neither tool and
+    /// `reconcile_platform_agent_definitions` disables the role, which is the
+    /// broken chain the product and visual review prompts ran into.
+    #[tokio::test]
+    async fn roles_whose_instructions_need_a_shell_declare_capsule_shell() {
+        use foundry_domain::{RoleKind, TaskWorkflow};
+
+        let foundry =
+            std::fs::canonicalize(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../.."))
+                .expect("resolve the foundry checkout");
+        let agents = foundry.join("agents");
+        let display = |path: &Path| {
+            let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+            path.strip_prefix(&foundry)
+                .unwrap_or(&path)
+                .display()
+                .to_string()
+        };
+
+        let mut checked = Vec::new();
+        let mut failures = Vec::new();
+        for workflow in foundry_domain::builtin_workflows() {
+            let id = workflow.id();
+            for role in &workflow.body_ref().roles {
+                if role.kind != RoleKind::Agent {
+                    continue;
+                }
+                let graph = agents.join(id).join(format!("{}.graph", role.name));
+                let mut sources: Vec<(String, String)> = Vec::new();
+                for path in graph_prompt_files(&graph) {
+                    if let Ok(text) = std::fs::read_to_string(&path) {
+                        sources.push((display(&path), text));
+                    }
+                }
+                if let Some(path) = shipped_role_prompt(&foundry, id, &role.name) {
+                    let text = std::fs::read_to_string(&path)
+                        .unwrap_or_else(|error| panic!("read {}: {error}", path.display()));
+                    sources.push((display(&path), text));
+                }
+                for skill_id in role_skills(id) {
+                    let skill = foundry_agent_runtime::skills::skill(skill_id)
+                        .unwrap_or_else(|| panic!("{id}: no shipped skill {skill_id}"));
+                    sources.push((format!("skills/{}", skill.id), skill.prompt.to_string()));
+                }
+                sources.sort();
+                sources.dedup();
+
+                let mut triggers = Vec::new();
+                for (label, text) in &sources {
+                    let names = tool_names_in_markdown(text);
+                    for name in ["shell", "read_image"] {
+                        if names.contains(name) {
+                            triggers.push(format!("{label} names `{name}`"));
+                        }
+                    }
+                }
+                triggers.sort();
+                triggers.dedup();
+                if triggers.is_empty() {
+                    continue;
+                }
+
+                let needed_by = triggers.join(", ");
+                if !graph.is_file() {
+                    failures.push(format!(
+                        "{id}:{}: missing {} (needed by {needed_by})",
+                        role.name,
+                        display(&graph)
+                    ));
+                    continue;
+                }
+                let capsules = foundry_agent_runtime::graph_runtime::graph_capsules(&graph)
+                    .await
+                    .unwrap_or_else(|error| panic!("read {}: {error}", graph.display()));
+                if !capsules.contains(&graph_lang::def::CapsuleKind::Shell) {
+                    failures.push(format!(
+                        "{id}:{}: {} does not declare `capsule shell` (needed by {needed_by})",
+                        role.name,
+                        display(&graph)
+                    ));
+                    continue;
+                }
+                checked.push(format!("{id}:{}", role.name));
+            }
+        }
+
+        assert!(
+            failures.is_empty(),
+            "roles whose instructions use `shell`/`read_image` but whose graph is missing or \
+             does not declare `capsule shell`:\n{}",
+            failures.join("\n")
+        );
+        for role in [
+            "integration_test:test_l2",
+            "integration_test:test_l3",
+            "integration_test:test_l4",
+            "integration_test:test_l5",
+            "integration_test:finalizer",
+            "visual_design:designer",
+            "visual_design:l2_reviewer",
+        ] {
+            assert!(
+                checked.iter().any(|name| name == role),
+                "the scan no longer finds {role} by its instructions: {checked:?}"
+            );
+        }
+    }
+
+    /// A stage whose only role is one agent still needs someone to send its
+    /// operations: `prepare_worker` runs the graph and nothing in the runtime
+    /// sends a role's stage operation for it. The review ladder
+    /// (`review_l2..l5`) and the `design` stage are exactly that shape, and the
+    /// visual/requirement designer and the visual/architecture/detailed
+    /// reviewers ship graphs for them, so each of those graphs has to name the
+    /// operation it sends:
+    ///
+    /// - a review graph carries the deterministic decision node
+    ///   (`docs/domain/quality-grading.md` §6: no comment approves, a comment
+    ///   inside the blocking budget rejects, one outside it approves with
+    ///   comments), and
+    /// - a design graph submits its work with `design:completed`.
+    ///
+    /// The operation may also come from the role's instructions, but only for a
+    /// stage whose prompt tells the model to send it: `integration_test`'s
+    /// `test_l2:passed` / `failed` and `finalize:done` are written in the role
+    /// prompts, not in the graphs. A role without a graph is out of scope here
+    /// (it cannot run at all, so its stage has no sender either way); Issue
+    /// `01a2499d` tracks those.
+    #[test]
+    fn the_graphs_of_a_single_role_stage_name_the_operation_they_send() {
+        use foundry_domain::{RoleKind, TaskWorkflow};
+
+        let foundry =
+            std::fs::canonicalize(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../.."))
+                .expect("resolve the foundry checkout");
+        let agents = foundry.join("agents");
+        let display = |path: &Path| {
+            let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+            path.strip_prefix(&foundry)
+                .unwrap_or(&path)
+                .display()
+                .to_string()
+        };
+
+        let mut checked = Vec::new();
+        let mut failures = Vec::new();
+        for workflow in foundry_domain::builtin_workflows() {
+            let id = workflow.id();
+            for stage in &workflow.body_ref().stages {
+                if stage.name != "design" && !stage.name.starts_with("review_l") {
+                    continue;
+                }
+                let [role_name] = stage.active_roles.as_slice() else {
+                    continue;
+                };
+                let Some(role) = workflow
+                    .body_ref()
+                    .roles
+                    .iter()
+                    .find(|role| &role.name == role_name)
+                else {
+                    continue;
+                };
+                if role.kind != RoleKind::Agent {
+                    continue;
+                }
+                let graph = agents.join(id).join(format!("{}.graph", role.name));
+                if !graph.is_file() {
+                    continue;
+                }
+                let graph_source = std::fs::read_to_string(&graph)
+                    .unwrap_or_else(|error| panic!("read {}: {error}", graph.display()));
+                // A `#` line is the graph's own documentation, not a call: a
+                // header that mentions `review_l2:rejected` sends nothing.
+                let graph_source = graph_source
+                    .lines()
+                    .filter(|line| !line.trim_start().starts_with('#'))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let mut sources = vec![(display(&graph), graph_source)];
+                for path in graph_prompt_files(&graph) {
+                    if let Ok(text) = std::fs::read_to_string(&path) {
+                        sources.push((display(&path), text));
+                    }
+                }
+                if let Some(path) = shipped_role_prompt(&foundry, id, &role.name) {
+                    let text = std::fs::read_to_string(&path)
+                        .unwrap_or_else(|error| panic!("read {}: {error}", path.display()));
+                    sources.push((display(&path), text));
+                }
+
+                let mut missing = Vec::new();
+                for operation in &stage.operations {
+                    // `started` claims the stage; it is not the exit, and the
+                    // shipped graphs leave it to the model like
+                    // `code_develop:task_developer` does with `develop:started`.
+                    if operation.name == "started" {
+                        continue;
+                    }
+                    let name = format!("{}:{}", stage.name, operation.name);
+                    if !sources.iter().any(|(_, text)| text.contains(&name)) {
+                        missing.push(name);
+                    }
+                }
+                if !missing.is_empty() {
+                    let mut read: Vec<&str> =
+                        sources.iter().map(|(label, _)| label.as_str()).collect();
+                    read.sort();
+                    read.dedup();
+                    failures.push(format!(
+                        "{id}:{role}: nothing sends {missing:?} (read {read}), so the \
+                         stage cannot leave `{stage}`",
+                        role = role.name,
+                        read = read.join(", "),
+                        stage = stage.name
+                    ));
+                    continue;
+                }
+                checked.push(format!("{id}:{}", role.name));
+            }
+        }
+
+        assert!(
+            failures.is_empty(),
+            "graphs for a stage whose only role they run do not send its operations:\n{}",
+            failures.join("\n")
+        );
+        for role in [
+            "requirement_design:designer",
+            "visual_design:designer",
+            "visual_design:l2_reviewer",
+            "visual_design:l3_reviewer",
+            "visual_design:l4_reviewer",
+            "visual_design:l5_reviewer",
+            "architecture_design:l3_reviewer",
+            "architecture_design:l4_reviewer",
+            "architecture_design:l5_reviewer",
+            "detailed_design:l2_reviewer",
+            "detailed_design:l3_reviewer",
+            "detailed_design:l4_reviewer",
+            "detailed_design:l5_reviewer",
+        ] {
+            assert!(
+                checked.iter().any(|name| name == role),
+                "the scan no longer finds {role} as a stage's only agent role: {checked:?}"
+            );
+        }
+    }
+
     fn graph_files(dir: &Path, files: &mut Vec<PathBuf>) {
         for entry in
             std::fs::read_dir(dir).unwrap_or_else(|error| panic!("read {}: {error}", dir.display()))

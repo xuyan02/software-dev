@@ -1,0 +1,30 @@
+# integration_test:test_l2
+#
+# Integration test level 2: install/start the product and finish one main task
+# with the real artifact. The role prompt runs the client in the agent's own
+# capsule through `shell` and reads screenshots with `read_image`, so the graph
+# declares `capsule shell`: without it `build_tools` registers neither tool and
+# the level can only report a blocker.
+
+capsule shell
+
+import "../agent.lib"
+
+def llm foundry.agent.integrationtest.testl2 {
+  input lang.string
+  output foundry.agent.result
+  llm foundry.agent.result
+  system "../prompts/context.md"
+  system "../../services/control-plane/prompts/integration-test-l2/system.md"
+  user lang.string """
+  {{input}}
+  """
+  transform {
+    message: llm.message
+  }
+}
+
+node foundry.agent.integrationtest.testl2 agent
+entry agent
+exit foundry.agent.result
+edge agent -> exit

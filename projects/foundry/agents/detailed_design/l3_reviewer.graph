@@ -1,0 +1,100 @@
+# detailed_design:l3_reviewer
+#
+# Detailed design review level 3: main-path coverage. The reviewer reads the full
+# design and the branch comments with `shell` (one call returns only the first
+# 64 KiB), so the graph declares `capsule shell`.
+#
+# The reviewer writes comments and does not decide the round
+# (`docs/domain/quality-grading.md` §6): the `gate` node reads the project's
+# `detail` level for the blocking budget (`min(4, level + 1)`) and counts the open
+# comments this round added, then sends `review_l3:rejected`,
+# `review_l3:approved_with_comments` or `review_l3:approved`. Nothing else sends them
+# for the role, so without the gate the stage stays in `review_l3`.
+
+capsule shell
+
+import "../agent.lib"
+
+def fn foundry.agent.detail.l3reviewer.baseline {
+  input lang.string
+  output lang.string
+  script lang.string """
+  -- The ids of the comments that are already open when the round starts. The
+  -- gate subtracts them, so a comment an earlier level left open does not read
+  -- as this level's finding.
+  local baseline = "/tmp/foundry-review-review_l3-" .. ctx.state.task_id .. ".ids"
+  local snapshot = tool("shell", {
+    command = string.format(
+      "cd /home/project && arche comment list --subtree --open > %s.raw && cut -f1 %s.raw | sort > %s",
+      baseline, baseline, baseline
+    )
+  })
+  if snapshot.exit_code ~= 0 then
+    error("cannot snapshot the open review comments: " .. (snapshot.stderr or snapshot.stdout or ""))
+  end
+  return input
+  """
+}
+
+def llm foundry.agent.detail.l3reviewer {
+  input lang.string
+  output foundry.agent.result
+  llm foundry.agent.result
+  system "../prompts/context.md"
+  system "../../services/control-plane/prompts/detail-l3-reviewer/system.md"
+  user lang.string """
+  {{input}}
+  """
+  transform {
+    message: llm.message
+  }
+}
+
+def fn foundry.agent.detail.l3reviewer.gate {
+  input foundry.agent.result
+  output foundry.agent.result
+  script foundry.agent.result """
+  local baseline = "/tmp/foundry-review-review_l3-" .. ctx.state.task_id .. ".ids"
+  local after = baseline .. ".after"
+  local listing = tool("shell", {
+    command = string.format(
+      "cd /home/project && arche comment list --subtree --open > %s.raw && cut -f1 %s.raw | sort > %s && comm -13 %s %s | wc -l",
+      after, after, after, baseline, after
+    )
+  })
+  if listing.exit_code ~= 0 then
+    error("cannot count this round's open review comments: " .. (listing.stderr or listing.stdout or ""))
+  end
+  local added = tonumber((listing.stdout or "0"):gsub("%s+", "")) or 0
+  local quality = tool("project", { action = "quality_get" })
+  local text = type(quality) == "string" and quality or (quality.content or "")
+  local level = tonumber(string.match(text, '"detail"%s*:%s*(%d+)'))
+  if level == nil then
+    error("cannot read the detail level from project quality_get: " .. text)
+  end
+  -- The number in the role name is the grade the reviewer checks (L2..L5);
+  -- the reviewer index the budget counts from is one lower (L2 is the first
+  -- reviewer), so the level number is compared as index + 1.
+  local budget = math.min(4, level + 1)
+  local operation
+  if added == 0 then
+    operation = "review_l3:approved"
+  elseif 2 <= budget then
+    operation = "review_l3:rejected"
+  else
+    operation = "review_l3:approved_with_comments"
+  end
+  tool("task", { action = "operation", task_id = ctx.state.task_id, operation = operation })
+  tool("shell", { command = string.format("rm -f %s %s.raw %s.raw", baseline, baseline, after) })
+  return input
+  """
+}
+
+node foundry.agent.detail.l3reviewer.baseline baseline
+node foundry.agent.detail.l3reviewer agent
+node foundry.agent.detail.l3reviewer.gate gate
+entry baseline
+exit foundry.agent.result
+edge baseline -> agent
+edge agent -> gate
+edge gate -> exit
