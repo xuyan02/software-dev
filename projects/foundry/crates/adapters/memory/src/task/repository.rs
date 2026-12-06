@@ -358,13 +358,17 @@ impl TaskRepository for InMemoryStore {
         // Postgres refuses the row; here it is `NotFound`, the crate's answer for a write that
         // names a missing row (see `lib.rs`).
         //
-        // `accounts` is the first lock of the crate's order and is never taken for writing by a
-        // caller that holds another lock (`AccountRepository` writes it alone), so reading it
-        // before `tasks` keeps that order and cannot deadlock against the `tasks` -> `accounts`
-        // reads of `comments()`/`actors()`: those want a read lock as well, which does not
-        // conflict with this one.
-        let accounts = self.accounts.read().expect("lock poisoned");
-        if !accounts.contains_key(&comment.author_account_id) {
+        // The check goes through `account_by_id`, so the read guard is dropped before it returns:
+        // binding an `RwLockReadGuard` here and taking `tasks` below while it is still alive would
+        // make this write path `accounts -> tasks`, the reverse of the `tasks -> accounts` order of
+        // `actors()`, `actors_many()`, `comments()` and `comments_many()`. With an account write
+        // queued on `accounts` (`AccountRepository` writes it alone), a path that holds `tasks`
+        // while it waits for `accounts` closes the cycle. Nothing is lost by re-reading: the
+        // account rows have no delete path (`insert`, `insert_first_admin` and
+        // `save_keeping_an_active_admin` only add or replace), so a row that was there when it was
+        // checked cannot be gone by the time the comment is stored - unlike the task row checked
+        // below, which `DELETE /projects/{id}` can remove in between.
+        if self.account_by_id(comment.author_account_id).is_none() {
             return Err(RepoError::NotFound);
         }
         let mut state = self.tasks.write().expect("lock poisoned");
