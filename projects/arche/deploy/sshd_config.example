@@ -7,6 +7,13 @@
 # and the main configuration still needs its 'Include .../sshd_config.d/*.conf'
 # line for sshd to read what is put there.
 #
+# The Match block below is closed with `Match all` at the end of the file
+# because this file is installed as a drop-in: sshd expands its Include in
+# place, so without that line the Match context would run on into the rest of
+# the main configuration (Subsystem sftp, PrintMotd, ...) - directives sshd -t
+# rejects inside a Match block, leaving a host whose sshd no longer starts - or
+# would silently narrow the ones it accepts to this account.
+#
 # Only the service account is exposed. Each authorized key is limited to one
 # repository by foundry-arche-authorized-keys and foundry-arche-stdio.
 
@@ -23,3 +30,4 @@ Match User foundry-arche
     # The per-key command in authorized_keys is the forced command.
     # Do not set ForceCommand here: it would override the per-repository
     # command emitted by foundry-arche-authorized-keys.
+Match all

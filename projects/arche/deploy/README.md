@@ -14,15 +14,18 @@ install-sshd.sh                 安装 sshd drop-in 并 reload
 
 ## 安装
 
-先装服务文件（两种部署都要）：
+先装服务文件（两种部署都要）。下面的命令都以**仓库根**为当前目录：工作区只有一个 `target/`
+（在仓库根），脚本却在 `projects/arche/deploy/` 下，所以脚本用相对仓库根的完整路径：
 
 ```bash
 cargo build --release -p arche
-sudo ./install.sh target/release/arche /home/xuyan/.foundry/arche
+sudo projects/arche/deploy/install.sh target/release/arche "$HOME/.foundry/arche"
 ```
 
-（仓库根按部署选：Foundry 用它的 `arche_root`，通常是 `~/.foundry/arche`；standalone 通常是
-`/srv/arche`。）
+最后一个参数是仓库根，按部署选：Foundry 用它的 `arche_root`，通常是 `~/.foundry/arche`（上面
+就是）；standalone 通常是 `/srv/arche`。它必须是**绝对路径**（`"$HOME/..."` 由当前 shell 展开成
+绝对路径）：`install.sh` 会把这个值写进授权行并由另一个进程在另一个工作目录里读，相对路径会被
+它以退出码 64 拒绝。
 
 然后按 key 从哪里来选**一种**，只装一份 sshd 配置。
 
@@ -49,8 +52,14 @@ sudo ./install.sh target/release/arche /home/xuyan/.foundry/arche
 - **Foundry 部署**（控制平面写 key；`arche_root` 默认就是 `~/.foundry/arche`）：
 
   ```bash
-  sudo ./install-sshd.sh /home/xuyan/.foundry/arche-sshd/authorized_keys "$USER"
+  sudo projects/arche/deploy/install-sshd.sh "$HOME/.foundry/arche-sshd/authorized_keys" "$USER"
   ```
+
+  两个参数都指运行这条命令的操作员：`$HOME` 是控制平面写那份文件的目录，`$USER` 是 drop-in 里
+  `AuthorizedKeysCommandUser` 的取值（不给这个参数时脚本用 `SUDO_USER`）。两者必须配对——
+  `AuthorizedKeysCommandUser` 要能读到这份 `authorized_keys`，所以它应当是文件的所有者，也就是
+  控制平面运行的那个操作员账户；本文其它示例里的 `<operator>` 就是同一个账户，只需按本机换一次。
+  脚本会以该账户的身份 `test -r` 这个文件，读不到时以退出码 77 结束。
 
   **这个文件是控制平面写的**：它在每次启动时都会写一遍
   `~/.foundry/arche-sshd/authorized_keys`（`refresh_authorized_keys` →
@@ -86,7 +95,7 @@ sudo ./install.sh target/release/arche /home/xuyan/.foundry/arche
   就是上面那个可能不存在的目录：
 
   ```bash
-  sudo install -D -m 0644 deploy/sshd_config.example /etc/ssh/sshd_config.d/arche.conf
+  sudo install -D -m 0644 projects/arche/deploy/sshd_config.example /etc/ssh/sshd_config.d/arche.conf
   sudo systemctl reload ssh   # 或 sshd
   ```
 
@@ -198,8 +207,8 @@ command="/usr/local/bin/foundry-arche-stdio '/srv/arche' 'project-a' admin",no-p
 `foundry-arche-authorized-keys` 时会拒绝（退出码 65），因为 `sshd` 只用它为 `Match` 块读到的
 第一条 `AuthorizedKeysCommand`，再装一份只会让其中一份空转。standalone 部署不跑它，而是把
 `sshd_config.example`（不带第四个参数）装成 `/etc/ssh/sshd_config.d/arche.conf`，写入时用
-`sudo install -D -m 0644 deploy/sshd_config.example /etc/ssh/sshd_config.d/arche.conf`（`-D` 建出
-宿主上可能还没有的 `sshd_config.d`）。
+`sudo install -D -m 0644 projects/arche/deploy/sshd_config.example /etc/ssh/sshd_config.d/arche.conf`
+（在仓库根执行；`-D` 建出宿主上可能还没有的 `sshd_config.d`）。
 
 `sshd -t` 只解析主配置和主配置 `Include` 的内容，所以它通过并不说明刚写的 drop-in 会被读到。
 `install-sshd.sh` 因此在 `sshd -t` 之后读回 sshd 的有效配置（`sshd -T -C user=foundry-arche,...`），
