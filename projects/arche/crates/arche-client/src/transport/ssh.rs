@@ -3,6 +3,8 @@
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -12,13 +14,16 @@ use arche_core::protocol::BRANCH_NOT_FOUND;
 use arche_core::{CommitHash, Repository};
 
 pub(crate) fn ssh_push(repo: &Repository, url: &str, force: bool) -> Result<()> {
-    let (mut child, mut stdin, mut stdout) = ssh_connect(url)?;
+    let mut session = SshSession::connect(url)?;
     let bundle = build_push_bundle(repo, force)?;
     let bytes = encode_bundle(&bundle);
-    writeln!(stdin, "BUNDLE {}", bytes.len())?;
-    stdin.write_all(&bytes)?;
-    stdin.flush()?;
-    let Some(line) = read_ssh_line(&mut stdout, MAX_LISTED_NAME, "ssh push")? else {
+    {
+        let stdin = session.stdin.as_mut().context("ssh session closed")?;
+        writeln!(stdin, "BUNDLE {}", bytes.len())?;
+        stdin.write_all(&bytes)?;
+        stdin.flush()?;
+    }
+    let Some(line) = read_ssh_line(&mut session.stdout, MAX_LISTED_NAME, "ssh push")? else {
         bail!("ssh push failed: connection closed before response");
     };
     if line != "OK" {
@@ -30,23 +35,28 @@ pub(crate) fn ssh_push(repo: &Repository, url: &str, force: bool) -> Result<()> 
     // ([`record_pushed_refs`]).
     record_pushed_refs(repo, &bundle)?;
     let comments = repo.export_comments()?;
-    writeln!(stdin, "COMMENTS {}", comments.len())?;
-    stdin.write_all(&comments)?;
-    stdin.flush()?;
-    let Some(header) = read_ssh_line(&mut stdout, MAX_LISTED_NAME, "ssh push comments")? else {
+    {
+        let stdin = session.stdin.as_mut().context("ssh session closed")?;
+        writeln!(stdin, "COMMENTS {}", comments.len())?;
+        stdin.write_all(&comments)?;
+        stdin.flush()?;
+    }
+    let Some(header) = read_ssh_line(&mut session.stdout, MAX_LISTED_NAME, "ssh push comments")?
+    else {
         bail!("ssh push comments: connection closed before response");
     };
     let len = header
         .strip_prefix("OK ")
         .with_context(|| format!("ssh push comments: {header}"))?;
-    let bytes = read_ssh_declared(&mut stdout, len, "ssh push comments")?;
+    let bytes = read_ssh_declared(&mut session.stdout, len, "ssh push comments")?;
     // As over HTTP: the answer assigns the ids, and a comment added while the push
     // was in flight is not in it, so it is merged into the local store rather than
     // replacing it.
     repo.import_comments(&bytes, true)?;
-    drop(stdin);
-    ssh_wait(&mut child, "ssh push")?;
-    Ok(())
+    // Closing the session's stdin is what lets the remote command finish; the wait
+    // itself is bounded ([`ssh_wait`]).
+    session.close_stdin();
+    session.wait("ssh push")
 }
 
 /// The record listing of `branch` after `after`, or of every record when it is
@@ -61,8 +71,8 @@ pub(crate) fn ssh_push(repo: &Repository, url: &str, force: bool) -> Result<()> 
 /// listing failed, and following it as a fallback would carry the whole repository
 /// past it.
 fn ssh_record_listing(
-    stdin: &mut ChildStdin,
-    stdout: &mut BufReader<ChildStdout>,
+    stdin: &mut SessionStdin,
+    stdout: &mut BufReader<SessionStdout>,
     branch: Option<&str>,
     after: Option<&str>,
 ) -> Result<RecordListing> {
@@ -101,8 +111,8 @@ fn ssh_record_listing(
 
 /// The whole record listing, for a server that does not page.
 fn ssh_record_listing_whole(
-    stdin: &mut ChildStdin,
-    stdout: &mut BufReader<ChildStdout>,
+    stdin: &mut SessionStdin,
+    stdout: &mut BufReader<SessionStdout>,
     branch: Option<&str>,
 ) -> Result<RecordListing> {
     let Some(branch) = branch else {
@@ -273,26 +283,22 @@ pub(crate) fn read_ssh_listing(
 /// `COMMENTS`; the transfer above asks the same questions over it as over HTTP, and
 /// what differs is only how one answer is encoded.
 struct SshTransport {
-    child: Child,
-    stdin: Option<ChildStdin>,
-    stdout: BufReader<ChildStdout>,
+    session: SshSession,
 }
 
 impl SshTransport {
     fn connect(url: &str) -> Result<Self> {
-        let (child, stdin, stdout) = ssh_connect(url)?;
         Ok(Self {
-            child,
-            stdin: Some(stdin),
-            stdout,
+            session: SshSession::connect(url)?,
         })
     }
 }
 
 impl Transport for SshTransport {
     fn refs(&mut self, _failure: Failure) -> Result<Vec<(String, CommitHash)>> {
+        let SshSession { stdin, stdout, .. } = &mut self.session;
         {
-            let stdin = self.stdin.as_mut().context("ssh session closed")?;
+            let stdin = stdin.as_mut().context("ssh session closed")?;
             writeln!(stdin, "REFS")?;
             stdin.flush()?;
         }
@@ -302,18 +308,18 @@ impl Transport for SshTransport {
         // line and no `END`, and the sentence it wrote is the whole answer
         // ([`listing_refusal`]). That is why `failure` changes nothing here: the
         // explanation of a failed answer is the line this session already read.
-        let listing = read_ssh_listing(&mut self.stdout, None, MAX_LISTING_BODY, "ssh fetch refs")?;
+        let listing = read_ssh_listing(stdout, None, MAX_LISTING_BODY, "ssh fetch refs")?;
         listed_refs(listing.lines())
     }
 
     fn listing(&mut self, branch: Option<&str>, after: Option<&str>) -> Result<RecordListing> {
-        let Self { stdin, stdout, .. } = self;
+        let SshSession { stdin, stdout, .. } = &mut self.session;
         let stdin = stdin.as_mut().context("ssh session closed")?;
         ssh_record_listing(stdin, stdout, branch, after)
     }
 
     fn record(&mut self, relative: &str) -> Result<Option<Vec<u8>>> {
-        let Self { stdin, stdout, .. } = self;
+        let SshSession { stdin, stdout, .. } = &mut self.session;
         let stdin = stdin.as_mut().context("ssh session closed")?;
         let what = format!("ssh fetch {relative}");
         writeln!(stdin, "GET {relative}")?;
@@ -331,7 +337,7 @@ impl Transport for SshTransport {
     }
 
     fn source(&mut self) -> Result<Option<String>> {
-        let Self { stdin, stdout, .. } = self;
+        let SshSession { stdin, stdout, .. } = &mut self.session;
         let stdin = stdin.as_mut().context("ssh session closed")?;
         writeln!(stdin, "SOURCE")?;
         stdin.flush()?;
@@ -351,7 +357,7 @@ impl Transport for SshTransport {
     }
 
     fn comments(&mut self) -> Result<Option<Vec<u8>>> {
-        let Self { stdin, stdout, .. } = self;
+        let SshSession { stdin, stdout, .. } = &mut self.session;
         let stdin = stdin.as_mut().context("ssh session closed")?;
         writeln!(stdin, "COMMENTS")?;
         stdin.flush()?;
@@ -368,8 +374,8 @@ impl Transport for SshTransport {
         // Closing the session is what lets the child finish; the transfer does not
         // wait on the other end while it holds the maintenance guard, and the wait
         // itself is bounded ([`ssh_wait`]).
-        drop(self.stdin.take());
-        ssh_wait(&mut self.child, "ssh fetch")
+        self.session.close_stdin();
+        self.session.wait("ssh fetch")
     }
 }
 
@@ -383,18 +389,261 @@ pub(crate) fn ssh_fetch(
     fetch_over(repo, branch, &mut transport)
 }
 
-fn ssh_connect(url: &str) -> Result<(Child, ChildStdin, BufReader<ChildStdout>)> {
-    let (authority, port, path) = parse_ssh_url(url)?;
-    let args = ssh_command_args(port.as_deref(), &authority, &path)?;
-    let mut child = Command::new("ssh")
-        .args(&args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .with_context(|| format!("spawn ssh to {authority}"))?;
-    let stdin = child.stdin.take().context("ssh stdin")?;
-    let stdout = child.stdout.take().context("ssh stdout")?;
-    Ok((child, stdin, BufReader::new(stdout)))
+/// One `ssh` child speaking the stdio protocol, with the record of whether it is still
+/// moving bytes that decides when it has to be ended ([`SessionProgress`]).
+struct SshSession {
+    child: Arc<Mutex<Child>>,
+    stdin: Option<SessionStdin>,
+    stdout: BufReader<SessionStdout>,
+    /// Ends the watchdog when the session goes away; held for its `Drop` alone.
+    _stall: StallGuard,
+}
+
+impl SshSession {
+    fn connect(url: &str) -> Result<Self> {
+        let (authority, port, path) = parse_ssh_url(url)?;
+        let args = ssh_command_args(port.as_deref(), &authority, &path)?;
+        let mut child = Command::new("ssh")
+            .args(&args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .with_context(|| format!("spawn ssh to {authority}"))?;
+        let stdin = child.stdin.take().context("ssh stdin")?;
+        let stdout = child.stdout.take().context("ssh stdout")?;
+        Ok(Self::from_parts(
+            child,
+            stdin,
+            stdout,
+            SSH_SESSION_STALL_TIMEOUT,
+        ))
+    }
+
+    /// The session around a child that was already started: what
+    /// [`SshSession::connect`] builds around `ssh`, and what a test builds around a
+    /// child of its own.
+    fn from_parts(child: Child, stdin: ChildStdin, stdout: ChildStdout, stall: Duration) -> Self {
+        let progress = Arc::new(SessionProgress::new(stall));
+        let child = Arc::new(Mutex::new(child));
+        let stall_guard = StallGuard::start(Arc::clone(&child), Arc::clone(&progress));
+        Self {
+            child,
+            stdin: Some(SessionStdin {
+                inner: stdin,
+                progress: Arc::clone(&progress),
+            }),
+            stdout: BufReader::new(SessionStdout {
+                inner: stdout,
+                progress,
+            }),
+            _stall: stall_guard,
+        }
+    }
+
+    /// Close the session's stdin, which is what tells the remote command that its
+    /// input is over.
+    fn close_stdin(&mut self) {
+        self.stdin = None;
+    }
+
+    /// Wait for the session to end, within the bound of [`ssh_wait`].
+    fn wait(&mut self, what: &str) -> Result<()> {
+        ssh_wait(&self.child, what)
+    }
+}
+
+/// The session's stdout, counting what it delivers so the watchdog can tell a slow
+/// answer from a silent session.
+struct SessionStdout {
+    inner: ChildStdout,
+    progress: Arc<SessionProgress>,
+}
+
+impl Read for SessionStdout {
+    fn read(&mut self, bytes: &mut [u8]) -> std::io::Result<usize> {
+        self.progress.begin_wait();
+        let result = self.inner.read(bytes);
+        self.progress.end_wait();
+        match result {
+            Ok(read) => {
+                self.progress.moved(read);
+                // A pipe the watchdog closed reads as the end of the stream, but what
+                // happened is a session that had to be ended.
+                if read == 0 && self.progress.ended() {
+                    Err(self.progress.ended_error())
+                } else {
+                    Ok(read)
+                }
+            }
+            Err(_) if self.progress.ended() => Err(self.progress.ended_error()),
+            Err(error) => Err(error),
+        }
+    }
+}
+
+/// The session's stdin, with the same count: a write the remote does not take is as
+/// good a sign of a stuck session as a read nothing answers.
+struct SessionStdin {
+    inner: ChildStdin,
+    progress: Arc<SessionProgress>,
+}
+
+impl Write for SessionStdin {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.progress.begin_wait();
+        let result = self.inner.write(bytes);
+        self.progress.end_wait();
+        match result {
+            Ok(written) => {
+                self.progress.moved(written);
+                if written == 0 && self.progress.ended() {
+                    Err(self.progress.ended_error())
+                } else {
+                    Ok(written)
+                }
+            }
+            Err(_) if self.progress.ended() => Err(self.progress.ended_error()),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+/// How a session says that it is still moving bytes, and the transfer's side of the
+/// watchdog that ends it when it stops ([`SSH_SESSION_STALL_TIMEOUT`]).
+///
+/// Only time spent waiting on the child counts. A transfer that is reading or writing
+/// is by definition waiting for the other end; a process doing its own work between two
+/// commands - checking out a record it just read, hashing a bundle - is not something to
+/// end a healthy session for. So a wait announces itself, and the watchdog only looks
+/// at a session that is waiting now.
+struct SessionProgress {
+    /// How long a wait may last with nothing moving before the session is ended.
+    stall: Duration,
+    /// The moment the session started: the origin of `last_moved_ms`.
+    started: Instant,
+    /// When the session last moved a byte or began waiting on the other end, in
+    /// milliseconds since `started`.
+    last_moved_ms: AtomicU64,
+    /// Whether the transfer is inside a read or a write that has not returned yet.
+    waiting: AtomicBool,
+    /// Whether the watchdog ended the session, so that the closed pipe a read then sees
+    /// can be reported as the timeout it is.
+    ended: AtomicBool,
+}
+
+impl SessionProgress {
+    fn new(stall: Duration) -> Self {
+        Self {
+            stall,
+            started: Instant::now(),
+            last_moved_ms: AtomicU64::new(0),
+            waiting: AtomicBool::new(false),
+            ended: AtomicBool::new(false),
+        }
+    }
+
+    /// The milliseconds since this session started.
+    fn now_ms(&self) -> u64 {
+        u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+
+    /// Say that a wait on the other end begins now.
+    fn begin_wait(&self) {
+        self.last_moved_ms.store(self.now_ms(), Ordering::Relaxed);
+        self.waiting.store(true, Ordering::Release);
+    }
+
+    /// Say that the wait returned.
+    fn end_wait(&self) {
+        self.waiting.store(false, Ordering::Release);
+    }
+
+    /// Say that the session moved `bytes` bytes.
+    fn moved(&self, bytes: usize) {
+        if bytes > 0 {
+            self.last_moved_ms.store(self.now_ms(), Ordering::Relaxed);
+        }
+    }
+
+    /// How long a transfer that is waiting now has waited without a byte moving.
+    fn waiting_for(&self) -> Option<Duration> {
+        if !self.waiting.load(Ordering::Acquire) {
+            return None;
+        }
+        let idle = self
+            .now_ms()
+            .saturating_sub(self.last_moved_ms.load(Ordering::Relaxed));
+        Some(Duration::from_millis(idle))
+    }
+
+    /// Whether the watchdog ended this session.
+    fn ended(&self) -> bool {
+        self.ended.load(Ordering::Acquire)
+    }
+
+    /// The error a read or a write returns once the watchdog has ended the session: it
+    /// names what happened and says the command can be run again.
+    fn ended_error(&self) -> std::io::Error {
+        std::io::Error::other(format!(
+            "ssh: the session was silent for {:?} - run the command again",
+            self.stall
+        ))
+    }
+}
+
+/// The thread that ends a session which stops moving bytes while the transfer waits on
+/// it ([`SessionProgress`]).
+struct StallGuard {
+    stop: Arc<AtomicBool>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl StallGuard {
+    fn start(child: Arc<Mutex<Child>>, progress: Arc<SessionProgress>) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let handle = {
+            let stop = Arc::clone(&stop);
+            thread::spawn(move || {
+                loop {
+                    if stop.load(Ordering::Acquire) {
+                        return;
+                    }
+                    thread::sleep(SSH_STALL_POLL);
+                    if progress
+                        .waiting_for()
+                        .is_some_and(|waited| waited >= progress.stall)
+                    {
+                        // The read (or write) the transfer is in returns once the child
+                        // is gone, and `ended` makes it the timeout it is rather than a
+                        // bare end of stream.
+                        progress.ended.store(true, Ordering::Release);
+                        let mut child = child.lock().unwrap_or_else(|error| error.into_inner());
+                        let _ = child.kill();
+                        return;
+                    }
+                }
+            })
+        };
+        Self {
+            stop,
+            handle: Some(handle),
+        }
+    }
+}
+
+impl Drop for StallGuard {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(handle) = self.handle.take() {
+            // The thread only looks at the progress every [`SSH_STALL_POLL`] and does
+            // nothing else, so joining it here cannot wait on the other end.
+            let _ = handle.join();
+        }
+    }
 }
 
 /// How long `ssh` may take to connect and authenticate before it gives up.
@@ -407,17 +656,39 @@ const SSH_CONNECT_TIMEOUT_SECS: u32 = 30;
 /// How often `ssh` asks the other end whether the connection is still alive, and how
 /// many of those may go unanswered before it gives up.
 ///
-/// Together they bound a peer that stops answering after the session is up - a
-/// forced command that hangs, an `sshd` that is killed - at about two minutes: the
-/// commands below read the session's answers with no bound of their own, so this is
-/// what turns "the remote stopped talking" into the end of the child process and a
-/// read that returns. The numbers are the ones that fit under `agentd`'s fallback of
-/// five minutes without output, which `progress.rs`'s 30-second heartbeat otherwise
-/// keeps away, so a stuck session ends here first and with an error.
+/// These bound the *connection*, and only the connection: `sshd` answers them from its
+/// own main loop whether or not the command it runs makes progress, so a peer whose
+/// network went away after the session was up - a blackholed route, an `sshd` that was
+/// killed, a connection a middlebox no longer forwards - is ended by them and the read
+/// this process is in returns instead of waiting on a socket nothing will answer on.
+/// They do not bound the remote command: a forced command (or the `arche serve
+/// --stdio` under it) that is stuck on the repository lock, a hung mount or a full disk
+/// leaves the connection healthy and this client blocked in a read. That is what the
+/// session's own watchdog bounds ([`SSH_SESSION_STALL_TIMEOUT`]).
 const SSH_SERVER_ALIVE_INTERVAL_SECS: u32 = 30;
 
 /// See [`SSH_SERVER_ALIVE_INTERVAL_SECS`].
 const SSH_SERVER_ALIVE_COUNT_MAX: u32 = 4;
+
+/// How long a session may stay silent while the transfer waits on it before the child
+/// is killed ([`SessionProgress`], [`StallGuard`]).
+///
+/// This is the bound for the one case `ssh`'s own options do not cover: a remote
+/// command that stopped making progress while its connection is fine
+/// ([`SSH_SERVER_ALIVE_INTERVAL_SECS`]). The commands below read the session's answers
+/// with no bound of their own, so without this a forced command stuck on a lock or a
+/// mount keeps `arche fetch` / `arche push` waiting for as long as the other end likes,
+/// and nothing says what it is waiting for.
+///
+/// The value has to fit under `agentd`'s fallback of five minutes without output, which
+/// `progress.rs`'s 30-second heartbeat otherwise keeps away - a session stuck in a read
+/// writes no progress at all, so the fallback would be the only thing left to end it,
+/// and a command run by hand has not even that. Four minutes ends it here first, and
+/// the error the read gets says the command can be run again.
+const SSH_SESSION_STALL_TIMEOUT: Duration = Duration::from_secs(240);
+
+/// How often the watchdog looks at the session's progress.
+const SSH_STALL_POLL: Duration = Duration::from_millis(50);
 
 /// How long a finished session may take to exit.
 ///
@@ -431,12 +702,15 @@ const SSH_WAIT_POLL: Duration = Duration::from_millis(50);
 
 /// The arguments `ssh` is started with, for a remote at `authority` serving `root`.
 ///
-/// The options are the bound on the three ways a session can otherwise hang: without
+/// The options are the bound on the ways a session can otherwise hang: without
 /// `BatchMode` a host key that is not in `known_hosts` or a key that needs a
 /// passphrase makes `ssh` ask on the terminal, while this process waits on the
 /// session's pipes for an answer that cannot come; `ConnectTimeout` bounds the
-/// connection itself; the two `ServerAlive` options end a session whose peer stopped
-/// answering. `ssh_wait` bounds the exit.
+/// connection itself; the two `ServerAlive` options end a *connection* whose peer
+/// stopped answering on the network ([`SSH_SERVER_ALIVE_INTERVAL_SECS`]). What no
+/// `ssh` option bounds is a remote command that stops making progress on a healthy
+/// connection, which the session's own watchdog does ([`SSH_SESSION_STALL_TIMEOUT`]),
+/// and `ssh_wait` bounds the exit.
 fn ssh_command_args(port: Option<&str>, authority: &str, root: &str) -> Result<Vec<String>> {
     // Never ask anything: the pipes this process holds are the protocol's, and a
     // question written to the terminal is a command that never returns.
@@ -494,27 +768,32 @@ fn shell_word(root: &str) -> Result<String> {
 
 /// Wait for the child to exit, but not for as long as the other end likes.
 ///
-/// Every answer has been read by the time this is called, so the remaining wait is
-/// the remote's command ending. `ServerAlive` normally ends a peer that stopped
-/// answering; this is the bound for an `ssh` that does not, and the error says the
-/// command can be run again rather than leaving it hanging.
-fn ssh_wait(child: &mut Child, what: &str) -> Result<()> {
+/// Every answer the transfer needed has been read by the time this is called, so what
+/// is left is `ssh` closing the channel and the remote's command exiting: a wait whose
+/// length the remote would otherwise decide. A session whose connection goes away on
+/// the network is ended by `ssh` itself ([`SSH_SERVER_ALIVE_INTERVAL_SECS`]); this is
+/// the bound for one that does not, and the error says the command can be run again
+/// rather than leaving it hanging.
+fn ssh_wait(child: &Mutex<Child>, what: &str) -> Result<()> {
     let deadline = Instant::now() + SSH_EXIT_TIMEOUT;
     loop {
-        if child
-            .try_wait()
-            .with_context(|| format!("{what}: wait for ssh"))?
-            .is_some()
         {
-            return Ok(());
-        }
-        if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            bail!(
-                "{what}: the ssh session did not exit within {} s - run the command again",
-                SSH_EXIT_TIMEOUT.as_secs()
-            );
+            let mut child = child.lock().unwrap_or_else(|error| error.into_inner());
+            if child
+                .try_wait()
+                .with_context(|| format!("{what}: wait for ssh"))?
+                .is_some()
+            {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                bail!(
+                    "{what}: the ssh session did not exit within {} s - run the command again",
+                    SSH_EXIT_TIMEOUT.as_secs()
+                );
+            }
         }
         thread::sleep(SSH_WAIT_POLL);
     }
@@ -920,15 +1199,104 @@ mod tests {
             ]
         );
         // The bounds are worth something next to the fallback they have to fit under
-        // (`agentd` ends a command after five minutes without output).
-        let bounded = Duration::from_secs(
+        // (`agentd` ends a command after five minutes without output): the connection
+        // bound, the session watchdog, and the exit wait each end before it.
+        let connection = Duration::from_secs(
             u64::from(SSH_CONNECT_TIMEOUT_SECS)
                 + u64::from(SSH_SERVER_ALIVE_INTERVAL_SECS) * u64::from(SSH_SERVER_ALIVE_COUNT_MAX),
         );
         assert!(
-            bounded < Duration::from_secs(300),
-            "the ssh bounds outlast agentd's fallback"
+            connection < Duration::from_secs(300),
+            "the ssh connection bound outlasts agentd's fallback"
+        );
+        assert!(
+            SSH_SESSION_STALL_TIMEOUT < Duration::from_secs(300),
+            "the session watchdog outlasts agentd's fallback"
         );
         assert!(SSH_EXIT_TIMEOUT < Duration::from_secs(300));
+    }
+
+    /// A session around a child this test starts: `sh -c` is enough to be a remote that
+    /// answers nothing, which is the case the watchdog is for.
+    #[cfg(unix)]
+    fn child_session(script: &str, stall: Duration) -> SshSession {
+        let mut child = Command::new("sh")
+            .args(["-c", script])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("spawn the test's child");
+        let stdin = child.stdin.take().expect("the child's stdin");
+        let stdout = child.stdout.take().expect("the child's stdout");
+        SshSession::from_parts(child, stdin, stdout, stall)
+    }
+
+    /// Whether the session's child has exited within `within`.
+    #[cfg(unix)]
+    fn has_exited(child: &Mutex<Child>, within: Duration) -> bool {
+        let deadline = Instant::now() + within;
+        loop {
+            if child
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .try_wait()
+                .expect("ask whether the child exited")
+                .is_some()
+            {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// The bound `ssh`'s options do not give: a remote command that stopped answering on
+    /// a healthy connection. The read the transfer is in has to return - with an error
+    /// that says the command can be run again - instead of waiting for as long as the
+    /// other end likes.
+    #[cfg(unix)]
+    #[test]
+    fn a_session_that_stops_answering_is_ended_rather_than_waited_on() {
+        let mut session = child_session("exec sleep 60", Duration::from_millis(100));
+        let started = Instant::now();
+        let error = read_ssh_line(&mut session.stdout, MAX_LISTED_NAME, "ssh fetch refs")
+            .expect_err("a session that never answered was waited on");
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "the read was not bounded"
+        );
+        let message = format!("{error:#}");
+        assert!(message.contains("run the command again"), "{message}");
+        assert!(
+            has_exited(&session.child, Duration::from_secs(5)),
+            "the silent session was not ended"
+        );
+    }
+
+    /// Only a transfer waiting on the other end is a stalled session: the work between
+    /// two commands is this process's own, and a healthy session must not be ended for
+    /// it.
+    #[cfg(unix)]
+    #[test]
+    fn a_session_is_not_ended_between_commands() {
+        let mut session = child_session("exec sleep 60", Duration::from_millis(100));
+        thread::sleep(Duration::from_millis(400));
+        assert!(
+            !has_exited(&session.child, Duration::ZERO),
+            "a session was ended while the transfer was not waiting on it"
+        );
+        // A read is a wait, and then it is ended like any other.
+        let error = read_ssh_line(&mut session.stdout, MAX_LISTED_NAME, "ssh fetch refs")
+            .expect_err("a session that never answered was waited on");
+        assert!(
+            format!("{error:#}").contains("run the command again"),
+            "{error:#}"
+        );
+        assert!(
+            has_exited(&session.child, Duration::from_secs(5)),
+            "the silent session was not ended"
+        );
     }
 }
