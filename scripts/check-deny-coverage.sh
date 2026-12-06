@@ -3,16 +3,13 @@
 # Check that `deny.toml` names, in every layer, exactly the workspace members that layer
 # may not see.
 #
-# usage: no argument checks this repository, one argument is the workspace directory to check
-# instead, and `-h` / `--help` prints that contract on stdout and exits 0; the `usage()` function
-# below is the one copy of the text, and it writes to stderr when an error is what prints it.
+# usage: check-deny-coverage.sh [workspace-dir]
 #
-# The workspace to check is the repository root, or the directory named on the command line, and it
-# has to hold both `Cargo.toml` (the members, and the renames the root applies under
-# `[workspace.dependencies]`) and `deny.toml` (the layer lists), which are read from that directory
-# and never from the repository this script lives in. A directory missing one of the two exits 1
-# like every other `error:` line below; 2 only ever means the command line was wrong. Only
-# `scripts/check-deny-coverage-selftest.sh` passes a directory - a fixture workspace.
+# The workspace to check is this repository, or the directory named on the command line; its
+# `Cargo.toml` (the members, and the renames the root applies under
+# `[workspace.dependencies]`) and its `deny.toml` (the layer lists) are read from there and never
+# from the repository this script lives in. Only `scripts/check-deny-coverage-selftest.sh` passes
+# a directory - a fixture workspace.
 #
 # `deny.toml` is the only place the dependency direction of each layer is checked, and
 # `cargo deny check` can only report an edge whose package it is told about: a member that
@@ -36,87 +33,18 @@
 # `[dependencies.<name>]` table, quoted keys, spaces inside the header, a `package = "..."`
 # rename, ...). Which of those shapes the reader below reads, and what a shape outside that list
 # costs, is stated once in the reader's own note; `scripts/check-deny-coverage-selftest.sh` (run
-# by `scripts/check-all.sh` too) pins each shape on it.
+# by `scripts/check-all.sh`) pins a case per shape it covers.
 #
 # `scripts/new-project.sh` writes each new package name into every layer's list, so a
 # generated project starts out denied where the others are.
 set -euo pipefail
 
-# The one place the contract is spelled out: the workspace directory is the only argument, and an
-# argument that is not understood is a different error from a directory that does not exist, so the
-# two are not merged. The text goes to stderr for an error and to stdout when the argument is
-# `stdout`, the only word this function reads - every other value, including none, writes stderr;
-# help is the one path whose output is the point, because a caller that pipes it (`| grep`,
-# `| less`) gets nothing otherwise. `scripts/check-migrations.sh` deliberately differs, writing
-# both its `usage()` and its `-h` output to stderr; aligning the two scripts belongs to a change
-# of its own. The name is spelled out below instead of taken from `$(basename "$0")` as that script
-# does, so the line a caller reads is the same however the check was reached.
-usage() {
-  local fd=2
-  [[ "${1:-}" == stdout ]] && fd=1
-  {
-    echo "usage: check-deny-coverage.sh [workspace-dir]"
-    echo "  workspace-dir  the workspace to check, holding Cargo.toml and deny.toml"
-    echo "                 (default: this repository)"
-  } >&"$fd"
-}
-
-if (( $# > 1 )); then
-  usage
-  exit 2
-fi
-
-case "${1:-}" in
-  -h | --help)
-    usage stdout
-    exit 0
-    ;;
-  -*)
-    usage
-    exit 2
-    ;;
-  "")
-    WORKSPACE="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-    ;;
-  *)
-    WORKSPACE="$1"
-    ;;
-esac
-
-if [[ ! -d "$WORKSPACE" ]]; then
-  echo "error: $WORKSPACE is not a directory" >&2
-  exit 1
-fi
-# A directory that is not a workspace is the same kind of input as one that does not exist: both
-# files are needed, and both are read inside `$(...)` below, where a file that is missing or cannot
-# be opened would terminate the script with awk's own exit code (2) and an awk message - the code
-# the contract above keeps for a wrong command line, so a caller could not tell the two apart. The
-# two failures are separate inputs, so they are named separately: `has no ...` for a file that is
-# not there, `cannot be read` for one that is (no read permission, or a directory on the path is
-# not searchable). Both exit 1 like every other `error:` line, and naming them here is what makes
-# the `cannot read ...` messages below mean what they say: present, but with content the reader
-# could not use.
-if [[ ! -f "$WORKSPACE/Cargo.toml" ]]; then
-  echo "error: $WORKSPACE has no Cargo.toml" >&2
-  exit 1
-fi
-if [[ ! -r "$WORKSPACE/Cargo.toml" ]]; then
-  echo "error: $WORKSPACE/Cargo.toml cannot be read" >&2
-  exit 1
-fi
-if [[ ! -f "$WORKSPACE/deny.toml" ]]; then
-  echo "error: $WORKSPACE has no deny.toml" >&2
-  exit 1
-fi
-if [[ ! -r "$WORKSPACE/deny.toml" ]]; then
-  echo "error: $WORKSPACE/deny.toml cannot be read" >&2
-  exit 1
-fi
-# Absolute before the `cd`: the root `Cargo.toml` is read again below (for the renames the root
-# applies), and `$WORKSPACE/Cargo.toml` after the `cd` would resolve a relative `$WORKSPACE`
-# against itself - `check-deny-coverage.sh repo` would read `repo/repo/Cargo.toml`. The missing
-# file only reaches stderr from inside a process substitution, so the renames would be empty and
-# every edge written as an inherited alias silently dropped.
+# The one argument, or this repository. Made absolute before the `cd`: the root `Cargo.toml` is
+# read again below (for the renames the root applies), and `$WORKSPACE/Cargo.toml` after the `cd`
+# would resolve a relative `$WORKSPACE` against itself - `check-deny-coverage.sh app` would read
+# `app/app/Cargo.toml`, and the renames would be empty, so every edge written as an inherited
+# alias would be dropped without a word.
+WORKSPACE="${1:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
 WORKSPACE="$(cd "$WORKSPACE" && pwd)"
 cd "$WORKSPACE"
 
@@ -141,12 +69,6 @@ for member in $members; do
   manifest="$member/Cargo.toml"
   if [[ ! -f "$manifest" ]]; then
     echo "error: member $member has no Cargo.toml" >&2
-    exit 1
-  fi
-  # Same input error as the two workspace files above, for the same reason: this manifest is read
-  # inside `$(...)` too, so an unreadable one would end the run with awk's 2 instead of this 1.
-  if [[ ! -r "$manifest" ]]; then
-    echo "error: $manifest cannot be read" >&2
     exit 1
   fi
   name="$(awk -F'"' '/^name *=/{print $2; exit}' "$manifest")"
@@ -176,13 +98,10 @@ is_member() {
 #
 # Why a reader at all, rather than `cargo metadata --format-version 1` and its
 # `packages[].dependencies[]`? That is the shorter route, and the one a metadata reader would
-# take; two reasons keep this file on the manifests. First, the gate guarantees `cargo` and a
-# shell, not `jq` or `python` to read that JSON, so the metadata route replaces a TOML reader
-# with a JSON one - the same kind of hand-written parser, over a format whose escaping rules are
-# harder. Second, this check reads manifests only: it never loads the workspace, and the
-# self-test's fixture members deliberately have no targets (no `src/lib.rs`, no `[lib]`), so a
-# metadata reader would need those invented before the fixture could be read at all. If `jq`
-# ever becomes a gate dependency, the trade can be revisited.
+# take, but the gate guarantees `cargo` and a shell, not `jq` or `python` to read that JSON. The
+# metadata route would replace this TOML reader with a JSON one - the same kind of hand-written
+# parser, over a format whose escaping rules are harder. If `jq` ever becomes a gate dependency,
+# the trade can be revisited.
 #
 # The shapes it reads are the list below. Two mechanisms carry most of them: a header whose scope
 # is a quoted key (the `target.*` tables) and a dependency written as a table of its own. The rest
@@ -222,13 +141,11 @@ is_member() {
 # same spelling is a different dependency, and Cargo resolves the member's own line.
 #
 # The list is also the boundary: a legal shape that is not on it is still lost silently, so
-# `scripts/check-all.sh`'s "a parse hole fails here instead of leaving the lists green" holds for
-# the enumerated shapes only, and `scripts/check-deny-coverage-selftest.sh` pins each of them. So
-# adding a shape to a manifest is a three-part change, not a reader tweak: a link for it in the
-# fixture chain and its own `deny` case in that self-test (the chain link alone fails as
-# `has no entry`, which does not prove the edge was compared), the reader change, and, when the
-# shape renames a package, a `[workspace.dependencies]` entry in the fixture's root manifest for
-# the inherited form.
+# `scripts/check-all.sh`'s "a hole in a shape it reads fails here instead of leaving the lists
+# green" holds for the enumerated shapes only. `scripts/check-deny-coverage-selftest.sh` covers
+# the first shapes of the list, one fixture per shape; adding a shape here is a reader change plus
+# a fixture and its `deny` case in that self-test, and, when the shape renames a package, a
+# `[workspace.dependencies]` entry in the fixture's root manifest for the inherited form.
 #
 # So the header is split on `.` outside quotes (the target scopes are quoted keys that may
 # themselves contain dots), each segment is stripped of spaces and quotes, and a segment named
