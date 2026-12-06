@@ -76,7 +76,6 @@ if [[ "$(id -u)" -eq 0 ]]; then
 fi
 
 USER_NAME="$(id -un)"
-SUDO="sudo"
 
 echo "==> browser-capsule host setup"
 echo "    user:    $USER_NAME"
@@ -275,9 +274,12 @@ cat <<EOF
 Next steps:
   cargo run --bin browsercapsule -- demo --url https://example.com
 
-The demo creates a browser container, navigates to the page, saves
-/tmp/browser-capsule-before.png and /tmp/browser-capsule-after.png, sends input,
-and removes the container. The library entry point is browser_capsule::BrowserCapsule::create.
+The demo creates a browser container, navigates to the page, sends input, and
+removes the container. It saves two screenshots named
+browser-capsule-before-<pid>-<nanos>.png and browser-capsule-after-<pid>-<nanos>.png
+in the OS temp directory unless --out-dir names another one, and neither
+overwrites an existing file. The library entry point is
+browser_capsule::BrowserCapsule::create.
 
 EOF
 if [[ "$IMAGE" != "localhost/browser-capsule:1" ]]; then

@@ -47,6 +47,21 @@ const PORT_CONFLICT: &[&str] = &[
     "cannot listen on the tcp port",
 ];
 
+/// The podman phrasings that mean "there is nothing left to clean up", matched
+/// case-insensitively.
+///
+/// The phrasings are the ones podman uses across versions and backends. `browser-capsule`
+/// has the same table (`ALREADY_GONE`); the two capsules have no shared crate, so the lists
+/// must be kept in step by hand: a message one of them accepts and the other does not makes
+/// the same podman answer read as cleanup success in one capsule and as a failure in the
+/// other.
+const ALREADY_GONE: &[&str] = &[
+    "no such container",
+    "no such object",
+    "no container with name or id",
+    "does not exist",
+];
+
 fn is_port_conflict(stderr: &str) -> bool {
     let stderr = stderr.to_lowercase();
     PORT_CONFLICT.iter().any(|phrase| stderr.contains(phrase))
@@ -153,20 +168,6 @@ impl Podman {
         Self::check_cleanup(&["rm", "-f", name], &output)
     }
 
-    /// Whether podman's complaint amounts to "there is nothing left to clean up".
-    ///
-    /// The phrasings are the ones podman uses across versions and backends, and they are
-    /// matched case-insensitively. `browser-capsule` has the same table (`gone_or_ok`);
-    /// the two capsules have no shared crate, so the lists must be kept in step by hand:
-    /// a message one of them accepts and the other does not makes the same podman answer
-    /// read as cleanup success in one capsule and as a failure in the other.
-    const ALREADY_GONE: &[&str] = &[
-        "no such container",
-        "no such object",
-        "no container with name or id",
-        "does not exist",
-    ];
-
     fn check_cleanup(args: &[&str], output: &std::process::Output) -> Result<()> {
         Self::check_cleanup_stderr(
             args,
@@ -180,9 +181,7 @@ impl Podman {
             return Ok(());
         }
         let lowered = stderr.to_lowercase();
-        let missing = Self::ALREADY_GONE
-            .iter()
-            .any(|phrase| lowered.contains(phrase));
+        let missing = ALREADY_GONE.iter().any(|phrase| lowered.contains(phrase));
         if missing {
             return Ok(());
         }
@@ -260,26 +259,25 @@ impl Podman {
         Ok(tail_log(text))
     }
 
-    /// Names of the containers this crate created and that are still on this
-    /// host, found by the label `build_create_args` puts on every one of them.
-    ///
-    /// The label is what makes a container left behind recognisable: a capsule
-    /// that dies by a signal, or a process that exits before its `Drop` thread
-    /// finished, leaves a running container on a fixed host port, and nothing
-    /// else on the host records that it belongs to this capsule.
     /// Name and owner label of every container this crate created and that is still on this
     /// host.
     ///
+    /// `build_create_args` is the one place both labels are written - the managed one this
+    /// filters on and the owner one it reads back - so what the filter matches is exactly
+    /// what `create` labelled, and a container left behind by a capsule that died by a
+    /// signal (or by a process that exited before its removal ran) is the only thing it can
+    /// find.
+    ///
     /// The owner (`{pid}:{token}`) is what lets the caller keep a capsule another `create()`
-    /// of the same process is using: the label alone says "this crate made it", not "nobody
-    /// needs it".
+    /// of the same process is using: the managed label alone says "this crate made it", not
+    /// "nobody needs it".
     pub async fn managed_containers(&self) -> Result<Vec<(String, Option<String>)>> {
         let output = self
             .output_allow_failure(&[
                 "ps".into(),
                 "-a".into(),
                 "--filter".into(),
-                format!("label={MANAGED_LABEL}"),
+                format!("label={MANAGED_LABEL}=true"),
                 "--format".into(),
                 format!("{{{{.Names}}}}\t{{{{.Label \"{OWNER_LABEL}\"}}}}"),
             ])

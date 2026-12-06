@@ -244,6 +244,20 @@ impl HeldBytesCount {
         self.bytes += bytes;
         true
     }
+
+    /// Give back `bytes` of what was counted - an upper bound that turned out to be larger
+    /// than what the answer holds.
+    ///
+    /// A count that is taken before the bytes exist (a comment store merged from the two
+    /// tables it may hold) is an estimate, and the room the process sees has to be the bytes
+    /// that travel and not the estimate they were counted at. Giving back more than is held
+    /// gives back what is held: a count never becomes negative, and no caller can hand the
+    /// budget room it never took.
+    pub(crate) fn give_back(&mut self, bytes: usize) {
+        let given = bytes.min(self.bytes);
+        self.held.charged.fetch_sub(given, Ordering::AcqRel);
+        self.bytes -= given;
+    }
 }
 
 impl Drop for HeldBytesCount {
@@ -314,6 +328,35 @@ mod tests {
             "the count was not returned"
         );
         assert!(!second.count(1), "the budget handed out more than it holds");
+    }
+
+    /// An upper bound that was counted before the bytes existed is narrowed to what the
+    /// answer actually holds: the room the process sees is what it holds, and giving back
+    /// more than was counted gives back only what was taken.
+    #[test]
+    fn a_count_can_be_narrowed_to_the_bytes_that_travel() {
+        let budget = Arc::new(HeldBytes::new(MAX_IN_FLIGHT_BODIES));
+        {
+            let mut held = budget.watch();
+            assert!(held.count(1024));
+            held.give_back(1024 - 100);
+            // Only 100 bytes are held: the rest of the budget is the room everything else
+            // has, in this request and every other.
+            let mut rest = budget.watch();
+            assert!(rest.count(MAX_IN_FLIGHT_BODIES - 100));
+        }
+        // Nothing of either count is left when the counts are dropped.
+        {
+            let mut whole_again = budget.watch();
+            assert!(whole_again.count(MAX_IN_FLIGHT_BODIES));
+        }
+
+        // Giving back more than is held gives back what is held.
+        let mut held = budget.watch();
+        assert!(held.count(64));
+        held.give_back(usize::MAX);
+        let mut rest = budget.watch();
+        assert!(rest.count(MAX_IN_FLIGHT_BODIES));
     }
 
     /// A write of a pack and a bundle carry the same thing - one record set - so they declare

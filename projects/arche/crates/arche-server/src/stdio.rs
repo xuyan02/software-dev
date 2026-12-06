@@ -11,10 +11,10 @@ use arche_core::protocol::{BRANCH_NOT_FOUND, valid_record_path};
 
 use crate::answers::{
     CommentsAnswer, INVALID_RECORD_NAME, ListingAnswer, ListingRequest, RecordAnswer, RefListing,
-    answer_room_message, comments_answer, listing_answer, listing_too_large_message, record_answer,
-    ref_listing_answer, too_large_message,
+    answer_room_message, comments_answer, comments_import_with, listing_answer,
+    listing_too_large_message, record_answer, ref_listing_answer, too_large_message,
 };
-use crate::body::{Body, HeldBytes, MAX_IN_FLIGHT_ANSWERS};
+use crate::body::{Body, HeldBytes, MAX_ANSWER_BODY, MAX_IN_FLIGHT_ANSWERS};
 use crate::options::ServerOptions;
 use crate::push::{
     MAX_REF_LINE, Push, PushPolicy, RefUpdate, RefUpdates, push_updates, stage_bundle,
@@ -238,6 +238,27 @@ pub(crate) fn run_stdio(
     input: &mut impl BufRead,
     output: &mut dyn Write,
 ) -> Result<()> {
+    // The room this session has for the answers it writes: a stdio session answers one command
+    // at a time, so what it holds of the process is one answer - counted here the way an HTTP
+    // server counts the answers of every connection against one room, because a record it
+    // answers with can be a pack, which is a record set
+    // ([`crate::answers::record_answer`]).
+    let answers = Arc::new(HeldBytes::new(MAX_IN_FLIGHT_ANSWERS));
+    run_stdio_with(options, identity, input, output, &answers, MAX_ANSWER_BODY)
+}
+
+/// [`run_stdio`] over the room this session has for its answers and the bound one comment-store
+/// answer carries, so a test can fill either: a store over the bound, or one under a room that is
+/// already full, is a `COMMENTS` command that writes nothing
+/// ([`crate::answers::comments_import_with`]).
+fn run_stdio_with(
+    options: &ServerOptions,
+    identity: StdioIdentity,
+    input: &mut impl BufRead,
+    output: &mut dyn Write,
+    answers: &Arc<HeldBytes>,
+    comment_answer: usize,
+) -> Result<()> {
     options.validate()?;
     // A stdio session has no listening line to carry the policy, and its identity is the
     // half of the rule an HTTP client states per request: both are said once, on stderr
@@ -250,12 +271,6 @@ pub(crate) fn run_stdio(
         options.protected_line()
     );
     let repo = Repository::open(&options.root)?;
-    // The room this session has for the answers it writes: a stdio session answers one command
-    // at a time, so what it holds of the process is one answer - counted here the way an HTTP
-    // server counts the answers of every connection against one room, because a record it
-    // answers with can be a pack, which is a record set
-    // ([`crate::answers::record_answer`]).
-    let answers = Arc::new(HeldBytes::new(MAX_IN_FLIGHT_ANSWERS));
     // One branch rule for every push this session commits: the protected branches are the
     // server's, and the identity is the process's ([`StdioIdentity`]), never a command's.
     let policy = PushPolicy::new(options.protected.clone(), identity == StdioIdentity::Admin);
@@ -348,7 +363,7 @@ pub(crate) fn run_stdio(
                     continue;
                 }
             };
-            write_comment_store(output, comments_answer(table, &answers))?;
+            write_comment_store(output, comments_answer(table, answers))?;
             output.flush()?;
         } else if let Some(declared) = line.strip_prefix("COMMENTS ") {
             // The declared length frames the rest of the stream, so the store is read in full
@@ -362,24 +377,28 @@ pub(crate) fn run_stdio(
                     return Ok(());
                 }
             };
-            // Merging can fail on what the client sent (a table this version cannot read) or
-            // on this repository's store (a lock or a publish that cannot be written). HTTP's
-            // `PUT comments` answers both with `500` and the reason in the body; here the
-            // answer is one `ERR` line with the same reason, and the session goes on.
-            let merged = match repo.import_comments(&bytes, false) {
-                Ok(merged) => merged,
-                Err(error) => {
-                    write_error(output, &error)?;
-                    output.flush()?;
-                    continue;
-                }
-            };
-            write_comment_store(output, comments_answer(merged, &answers))?;
+            // The merge and its answer are one step, and it is HTTP's `PUT comments` step
+            // ([`crate::answers::comments_import_with`]): the merged table is what is answered, so
+            // a store that is already past the bound and a command the process has no room for are
+            // refused before the store is written - that `413` line, and the `503`, is a command
+            // that wrote nothing and may be sent again, instead of one whose bytes landed and whose
+            // answer could never be given. The one `413` that follows a write is a merge that
+            // carried the store past the bound: those bytes did land, and the table they made is
+            // the one every later answer refuses.
+            match comments_import_with(&repo, &bytes, answers, comment_answer) {
+                Ok(answer) => write_comment_store(output, answer)?,
+                // A merge can fail on what the client sent (a table this version cannot read)
+                // or on this repository's store (a lock or a publish that cannot be written).
+                // HTTP's `PUT comments` answers both with `500` and the reason in the body;
+                // here the answer is one `ERR` line with the same reason, and the session goes
+                // on either way.
+                Err(error) => write_error(output, &error)?,
+            }
             output.flush()?;
         } else if line == "REFS" {
             // The same listing HTTP answers as its body; only the `END` line, the
             // frame every stdio command ends with, belongs to this transport.
-            let body = match ref_listing_answer(&repo, &answers) {
+            let body = match ref_listing_answer(&repo, answers) {
                 Ok(RefListing::Body(body)) => body,
                 Ok(RefListing::TooLarge) => {
                     write_error(output, &anyhow!(too_large_message()))?;
@@ -450,7 +469,7 @@ pub(crate) fn run_stdio(
         } else if let Some(relative) = line.strip_prefix("GET ") {
             // `record_answer` is the read HTTP's `GET files/<record>` makes as well:
             // the name is checked once, for both transports.
-            let body = match record_answer(&repo, relative, &answers) {
+            let body = match record_answer(&repo, relative, answers) {
                 Ok(RecordAnswer::Body(body)) => body,
                 Ok(RecordAnswer::Missing) => {
                     writeln!(output, "ERR record not found")?;
@@ -680,6 +699,131 @@ mod tests {
             "the two transports answered one comment store differently"
         );
     }
+    /// Drive one stdio session over the room it has for its answers and the bound one
+    /// comment-store answer carries ([`run_stdio_with`]), so a test can fill either. The answers
+    /// are bytes: a comment store is a table, not text.
+    fn stdio_session_bound_to(
+        root: &std::path::Path,
+        commands: &[u8],
+        answers: &Arc<HeldBytes>,
+        comment_answer: usize,
+    ) -> Vec<u8> {
+        let options = ServerOptions::new(root);
+        let mut input = BufReader::new(commands);
+        let mut output = Vec::new();
+        run_stdio_with(
+            &options,
+            StdioIdentity::Admin,
+            &mut input,
+            &mut output,
+            answers,
+            comment_answer,
+        )
+        .unwrap();
+        output
+    }
+
+    /// A comment store travels whole, so the answer to `COMMENTS <len>` is the merged table and
+    /// is bounded like one - and a store that cannot be answered is not written for the command,
+    /// the way HTTP's `PUT comments` decides it ([`crate::answers::comments_import_with`]).
+    /// Writing first meant a table past the bound (and a store only ever grows) was merged on
+    /// every attempt and then refused, so every later sync of that repository failed after its
+    /// bytes had landed, with no command that could ever succeed.
+    #[test]
+    fn a_comment_import_that_cannot_be_answered_writes_nothing() {
+        let root = TempDir::new().unwrap();
+        let repo = Repository::init(root.path().join("app")).unwrap();
+        repo.create_technical_system("app").unwrap();
+        repo.add_all().unwrap();
+        repo.commit_index("init", true).unwrap();
+        repo.comment_add("technical/app", "a comment this store carries")
+            .unwrap();
+        let before = repo.export_comments().unwrap();
+
+        // A second store with a comment this end does not have: merging it would write.
+        let elsewhere = TempDir::new().unwrap();
+        let other = Repository::init(elsewhere.path().join("app")).unwrap();
+        other.create_technical_system("app").unwrap();
+        other.add_all().unwrap();
+        other.commit_index("init", true).unwrap();
+        other
+            .comment_add("technical/app", "a comment only the other store carries")
+            .unwrap();
+        let incoming = other.export_comments().unwrap();
+        let mut script = format!("COMMENTS {}\n", incoming.len()).into_bytes();
+        script.extend_from_slice(&incoming);
+        script.extend_from_slice(b"SOURCE\n");
+
+        // The session has no room for the answer: one `ERR` line, and nothing written - a
+        // `503` is a request a client sends again unchanged.
+        let app = root.path().join("app");
+        let full = Arc::new(HeldBytes::new(1));
+        let answered = String::from_utf8(stdio_session_bound_to(
+            &app,
+            &script,
+            &full,
+            MAX_ANSWER_BODY,
+        ))
+        .unwrap();
+        let lines: Vec<&str> = answered.lines().collect();
+        assert_eq!(lines.len(), 2, "{answered:?}");
+        assert!(
+            lines[0].starts_with("ERR ") && lines[0].contains("in flight"),
+            "a comment import with no room for its answer was not answered as busy: {answered:?}"
+        );
+        assert_eq!(
+            lines[1], "OK 0",
+            "the session did not go on after a refused comment import: {answered:?}"
+        );
+        assert_eq!(
+            repo.export_comments().unwrap(),
+            before,
+            "a comment import answered 503 was written anyway"
+        );
+
+        // The same judgement under a bound a test can fill: this store is already larger than one
+        // answer of that size may carry, so it is `413` whatever the command holds - and the store
+        // is the one that was here before the command.
+        let room = Arc::new(HeldBytes::new(MAX_IN_FLIGHT_ANSWERS));
+        let answered = String::from_utf8(stdio_session_bound_to(
+            &app,
+            &script,
+            &room,
+            before.len() - 1,
+        ))
+        .unwrap();
+        let lines: Vec<&str> = answered.lines().collect();
+        assert_eq!(lines.len(), 2, "{answered:?}");
+        assert!(
+            lines[0].starts_with("ERR ") && lines[0].contains("larger than"),
+            "a comment store past the answer bound was not refused: {answered:?}"
+        );
+        assert_eq!(
+            repo.export_comments().unwrap(),
+            before,
+            "a comment import that was refused for its size was written anyway"
+        );
+
+        // What fits is written and answered, and the room it took is given back when the answer
+        // has been written - not kept at the upper bound it was counted at. The command is the
+        // last one here, so the answer is the table and its length line and nothing else.
+        let mut import_script = format!("COMMENTS {}\n", incoming.len()).into_bytes();
+        import_script.extend_from_slice(&incoming);
+        let answered = stdio_session_bound_to(&app, &import_script, &room, MAX_ANSWER_BODY);
+        let (answered_table, declared) = a_comment_store_answer(&answered);
+        assert_eq!(declared, answered_table.len(), "{answered:?}");
+        assert_eq!(
+            answered_table,
+            repo.export_comments().unwrap().as_slice(),
+            "the answer to a comment import is not the table that was written"
+        );
+        let mut whole_room_again = room.watch();
+        assert!(
+            whole_room_again.count(MAX_IN_FLIGHT_ANSWERS),
+            "the room the answer took was not given back"
+        );
+    }
+
     /// The comment store is read and merged in the command that asks for it, so a store this server
     /// cannot read is that command's answer - one `ERR` line naming the reason, the way HTTP's `500`
     /// carries it - and not the end of the session with no frame at all.

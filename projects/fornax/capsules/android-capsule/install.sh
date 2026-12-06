@@ -56,7 +56,6 @@ if [[ "$(id -u)" -eq 0 ]]; then
 fi
 
 USER_NAME="$(id -un)"
-SUDO="sudo"
 
 echo "==> android-capsule host setup"
 echo "    user:    $USER_NAME"
@@ -216,7 +215,7 @@ if [[ "$SKIP_SMOKE" -eq 0 ]]; then
     else
         # The smoke test is the library's own demo, not a second copy of the container
         # specification. `AndroidCapsule::create()` is what a caller runs: the create arguments
-        # (`src/lib.rs`, `build_create_args_owned`), the port publishing and the readiness probe
+        # (`src/lib.rs`, `build_create_args`), the port publishing and the readiness probe
         # (`src/adb.rs`, `wait_for_device`/`wait_for_boot`) are the ones the crate ships. The block
         # that used to live here repeated all of them - `--device /dev/kvm`, `--shm-size`,
         # `--memory`, `--cpus`, `--pids-limit`, `--cap-drop`, `--security-opt`, `-p 127.0.0.1::5555`
@@ -244,9 +243,12 @@ cat <<EOF
 Next steps:
   cargo run --bin androidcapsule -- demo
 
-The demo creates the emulator, saves /tmp/android-capsule-before.png, launches
-the Settings app, saves /tmp/android-capsule-after.png, and removes the
-container. The library entry point is android_capsule::AndroidCapsule::create.
+The demo creates the emulator, saves a screenshot named
+android-capsule-before-<pid>-<nanos>.png, launches the Settings app, saves one
+named android-capsule-after-<pid>-<nanos>.png, and removes the container. Both
+land in the OS temp directory unless --out-dir names another one, and neither
+overwrites an existing file. The library entry point is
+android_capsule::AndroidCapsule::create.
 
 EOF
 if [[ "$IMAGE" != "localhost/android-capsule:1" ]]; then
