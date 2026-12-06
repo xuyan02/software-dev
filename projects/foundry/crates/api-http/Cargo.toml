@@ -25,7 +25,7 @@ tracing.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]
-tempfile = "3"
+tempfile.workspace = true
 foundry-adapter-memory.workspace = true
 foundry-adapter-policy.workspace = true
 async-trait.workspace = true

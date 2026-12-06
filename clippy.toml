@@ -1,1 +1,6 @@
+# MSRV for clippy's version-aware lints. This is one of three copies that must
+# change together: root `Cargo.toml`'s `rust-version` (what dependency resolution
+# targets) and `rust-toolchain.toml`'s `channel` (what actually compiles) are the
+# others. Updating only the toolchain or only `rust-version` would leave clippy
+# judging against a version the build no longer targets, and no gate would notice.
 msrv = "1.93"

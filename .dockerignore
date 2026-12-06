@@ -11,6 +11,14 @@ projects/foundry/web/workflow-editor/dist
 # `.gitignore`: `.env` carries the database and provider credentials, `data/` and
 # `*.sqlite*` are a developer's Arche workspaces and local databases, `*.log` and `**/dist`
 # are run output. `.env.example` stays in the context (it documents the keys).
+#
+# `.cargo` mirrors `.gitignore` too: only the versioned `config.toml` (the `xtask` alias
+# the Dockerfile copies with `COPY .cargo ./.cargo`) belongs in the context. A developer
+# who points `CARGO_HOME` at the repository's `.cargo` leaves `registry/`/`git/` caches
+# there, and `cargo login` writes credentials; neither should reach the builder or be
+# kept in its cache.
+.cargo/*
+!.cargo/config.toml
 .env
 .env.local
 .env.*

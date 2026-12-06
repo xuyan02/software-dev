@@ -7,7 +7,8 @@
   `Cargo.lock` 和一个根 `target/`。
 - Cargo 不支持嵌套 workspace：不要在 `projects/<name>/` 下再放 `[workspace]`。唯一的例外是
   `docs/projects.md` 里登记为「独立 workspace」的工程（当前是
-  `capsules/{android,browser}-capsule`）；它们必须列在 `scripts/check-all.sh` 的 `STANDALONE`
+  `projects/foundry/capsules/android-capsule` 与 `projects/foundry/capsules/browser-capsule`）；
+  它们必须列在 `scripts/check-all.sh` 的 `STANDALONE`
   里（CI 的 `check` 作业执行的就是这个脚本，没有第二份清单），否则它们的测试、lint 与
   `cargo deny check` 不会在任何门禁里执行。其它工程（含 `data-core`、`template-core`）一律是
   根 workspace 成员。
@@ -29,7 +30,12 @@
 
 - 共享依赖版本写在根 `[workspace.dependencies]`，成员 crate 用 `.workspace = true`。
 - 根 `rust-toolchain.toml` 固定工具链；`rustfmt.toml`、`clippy.toml`、`deny.toml`（cargo-deny 的 `licenses` / `advisories` / `multiple-versions` 策略）、`deny-layers.toml`（各层依赖方向）也在根目录。
-- 采用六边形架构：`domain` 是最内层，只依赖 `domain` 自己（按规则需要可以使用 I/O、async 运行时或 Web 框架，见 ADR 0001 的 2026-11-29 修订）；`app` 定义用例和端口，只依赖 `domain`；`adapters` 实现端口；`api-*` 是入站适配器。依赖方向以 `deny-layers.toml` 为权威声明：`scripts/check-deny-coverage.sh` 只保证该声明与它从各成员 manifest 读出的 workspace 内依赖图一致（缺项、多余的条目、层点名自己都失败），因此改依赖方向必须显式改这份声明，diff 里会带上策略改动；方向本身是否合规由评审判定，不是门禁的一步（`cargo-deny` 的 `[bans]` 只能全 workspace 禁用某个 crate，表达不了「某层不得依赖某包」）。
+- 采用六边形架构，各层依赖规则如下：
+  - `domain` 是最内层，不依赖 workspace 内其它任何成员（别的层或共享库）；按 ADR 0001 的 2026-11-29 修订，它可以按需使用 I/O、async 运行时或 Web 框架。
+  - `app` 定义用例和端口，只依赖 `domain`。
+  - `adapters` 实现端口。
+  - `api-*` 是入站适配器。
+- 依赖方向的强制来源按层而论：`deny-layers.toml` 目前只逐层声明 `foundry-domain`、`foundry-app`、`arche-core` 三层，`scripts/check-deny-coverage.sh` 只把这三层的声明与它从各成员 manifest 读出的 workspace 内依赖图作比对（缺项、多余的条目、层点名自己都失败），因此改这三层的可见集合必须显式改这份声明，否则门禁变红、diff 里会带上策略改动。`adapters` / `api-*` / `web` / `cli` / `services` 没有声明条目，改它们的依赖方向不会让门禁变红，只由评审把关。无论哪一层，方向本身是否合规都由评审判定，不是门禁的一步（`cargo-deny` 的 `[bans]` 只能全 workspace 禁用某个 crate，表达不了「某层不得依赖某包」）。
 - 所有公开 API 的 DTO 与领域类型分离，避免把持久化或传输格式泄漏进 domain。
 - 错误用 `thiserror` 定义，边界层再转成用户可见的错误。
 

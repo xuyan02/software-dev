@@ -5,14 +5,17 @@
 #   * the environment — what a container gets (every file key has a variable,
 #     listed next to it below), and the environment wins.
 # Missing keys fall back to built-in defaults. Unknown file keys are rejected at
-# startup so typos fail loudly. An environment variable that is not listed here
-# is not read by anything.
+# startup so typos fail loudly. This file is the contract for the control plane's
+# `Config` (`projects/foundry/crates/shared/src/lib.rs`): every key it reads has
+# its environment variable listed next to it below, and an environment variable
+# outside that set does not change `Config`. Other processes read their own
+# variables; the ones an operator may need to set are listed at the bottom.
 #
 # The file can contain the database password and the initialization passphrase;
 # keep it readable only by its owner (chmod 600).
 
 addr = "127.0.0.1:8080"                  # FOUNDRY_ADDR
-database_url = "postgres://foundry:foundry@localhost:5432/foundry"  # DATABASE_URL
+database_url = "postgres://foundry:foundry@localhost:5432/foundry"  # DATABASE_URL (upstream name, intentionally no FOUNDRY_ prefix)
 
 # The three `bootstrap_*` values are read verbatim from both sources: the file
 # value is used as written and the environment variable is not trimmed, so the
@@ -40,7 +43,7 @@ session_ttl_hours = 168                 # FOUNDRY_SESSION_TTL_HOURS
 
 # Platform model used by managed agents. The key is never written to the
 # database. Keep this file chmod 600.
-openai_api_key = "sk-..."               # OPENAI_API_KEY
+openai_api_key = "sk-..."               # OPENAI_API_KEY (upstream name, intentionally no FOUNDRY_ prefix)
 openai_base_url = "https://api.deepseek.com/v1"  # FOUNDRY_OPENAI_BASE_URL
 openai_model = "deepseek-chat"          # FOUNDRY_OPENAI_MODEL
 
@@ -81,5 +84,23 @@ openai_model = "deepseek-chat"          # FOUNDRY_OPENAI_MODEL
 # Read straight from the environment by the control plane (no file key):
 #   FOUNDRY_GIT_GATEWAY_ROOT  bare repositories served by the git gateway
 #                             (default `<arche_root>/git`)
+#   FOUNDRY_WORKFLOW_DIR      file-system workflow-definition directory; when
+#                             unset, `<cwd>/workflows` if it exists, otherwise
+#                             `projects/foundry/workflows`. The chosen path is
+#                             logged at startup.
+#   FOUNDRY_AGENT_DIR         agent-graph directory, read by the control plane
+#                             and by agentd; when unset, `<cwd>/agents` if it
+#                             exists, otherwise `projects/foundry/agents`
 #   FOUNDRY_GITLAB_TOKEN      token used to open merge requests on GitLab
 #   RUST_LOG                  tracing filter
+#
+# Set by the supervisor when it starts `foundry-agentd`, not by an operator and
+# not read by `Config`:
+#   FOUNDRY_AGENTD_DATABASE_URL  Postgres connection string (it carries the
+#                                password; `--database-url` is for manual runs)
+#   FOUNDRY_AGENTD_API_KEY       platform model key
+#
+# Read by agentd only in one-agent mode (`--agent-id`), which is normally a
+# manual run (the supervisor's control-socket mode passes each agent's token in
+# its `AddAgent` command instead); `--foundry-token` is the flag equivalent:
+#   FOUNDRY_AGENTD_FOUNDRY_TOKEN the agent account's session token
