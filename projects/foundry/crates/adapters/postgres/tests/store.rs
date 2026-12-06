@@ -16,15 +16,17 @@ use foundry_adapter_postgres::{
     PostgresEventSink, PostgresStore, PostgresTaskDispatcher, PostgresWorkflowCatalog,
 };
 use foundry_app::{
-    AccountRepository, EventSink, IssueFilter, IssueRepository, ProjectRepository, RepoError,
-    TaskDispatcher, TaskFilter, TaskLinkRepository, TaskRepository, TaskService, TaskViewer,
-    WorkflowCatalog,
+    AccountRepository, CodeCommentRepository, EventSink, GitMergeRequestRepository, IssueFilter,
+    IssueRepository, MergeRequestRepository, ProjectRepository, RepoError, TaskDispatcher,
+    TaskFilter, TaskLinkRepository, TaskRepository, TaskService, TaskViewer, WorkflowCatalog,
 };
 use foundry_domain::{
-    Account, AccountKind, AccountRole, Actor, CreateAgentDefinition, DomainEvent, DomainEventKind,
-    Issue, IssueComment, IssueKind, IssueSource, IssueSourceKind, OperationName, Project,
-    ProjectRole, RoleKey, StageKey, TaskDAO, TaskLink, TaskLinkKind, TaskLinkRelation, TaskState,
-    WorkflowId,
+    Account, AccountKind, AccountRole, Actor, ArcheMergeRequestDAO, CodeCommentDAO,
+    CodeCommentState, CreateAgentDefinition, DomainEvent, DomainEventKind, GitMergeRequestCheckDAO,
+    GitMergeRequestDAO, GitMergeRequestDiffDAO, GitMergeRequestStatus, GitReviewAnchor,
+    GitReviewCommentDAO, GitReviewThreadDAO, GitReviewThreadStatus, Issue, IssueComment, IssueKind,
+    IssueSource, IssueSourceKind, OperationName, Project, ProjectRole, RoleKey, StageKey, TaskDAO,
+    TaskLink, TaskLinkKind, TaskLinkRelation, TaskState, WorkflowId,
 };
 use serde_json::json;
 use std::sync::Arc;
@@ -723,4 +725,698 @@ async fn ready_tasks_include_pending_role_less_workflows() {
         .expect("role-less task is ready");
     assert!(view.roles.is_empty());
     assert_eq!(view.workflow, "software_development");
+}
+
+/// `code_comments.task_id references tasks (id) on delete cascade` and its `project_id` is a
+/// second, independent key to `projects` (`0088_code_comments.sql`), so a comment may name one
+/// project while the task it hangs off belongs to another. Deleting the task's project takes
+/// the task with it and, through `task_id`, the comment - the visible state the memory
+/// adapter's same-named test pins. Leaving the comment behind would keep a row that
+/// `list_threads` (project + task scoped) can never return and `delete` never runs for again.
+#[tokio::test]
+async fn a_comment_on_a_task_of_another_project_is_stored_and_cascades_with_that_task() {
+    let Some(store) = test_store().await else {
+        eprintln!("TEST_DATABASE_URL is unset; skipping Postgres integration test");
+        return;
+    };
+
+    let owner = account("cascade-owner");
+    AccountRepository::insert(&store, &owner, &[])
+        .await
+        .unwrap();
+    let kept = Project::new(
+        format!("Kept project {}", suffix()),
+        None,
+        "git@example.com:test/kept.git",
+        owner.id,
+    )
+    .unwrap();
+    ProjectRepository::insert(&store, &kept).await.unwrap();
+    let removed = Project::new(
+        format!("Removed project {}", suffix()),
+        None,
+        "git@example.com:test/removed.git",
+        owner.id,
+    )
+    .unwrap();
+    ProjectRepository::insert(&store, &removed).await.unwrap();
+    let task = TaskDAO::new(
+        removed.id,
+        None,
+        WorkflowId::new("project"),
+        1,
+        "Removed project goal",
+        OffsetDateTime::now_utc(),
+    );
+    TaskRepository::insert(&store, &task, &[], &[])
+        .await
+        .unwrap();
+
+    let now = OffsetDateTime::now_utc();
+    let comment = CodeCommentDAO {
+        id: Uuid::now_v7(),
+        project_id: kept.id,
+        task_id: task.id,
+        branch: kept.git_branch.clone(),
+        path: "src/lib.rs".to_string(),
+        line: 1,
+        commit: "head".to_string(),
+        body: "follows the task".to_string(),
+        author_id: owner.id,
+        author_kind: owner.kind.as_str().to_string(),
+        state: CodeCommentState::Open,
+        outdated: false,
+        created_at: now,
+        updated_at: now,
+        resolved_by: None,
+        resolved_at: None,
+        closed_by: None,
+        closed_at: None,
+    };
+    CodeCommentRepository::insert_comment(&store, &comment)
+        .await
+        .unwrap();
+
+    ProjectRepository::delete(&store, removed.id, removed.version)
+        .await
+        .unwrap();
+
+    assert!(
+        ProjectRepository::get(&store, kept.id)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        CodeCommentRepository::get_comment(&store, comment.id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+/// The memory adapter's `deleting_a_project_takes_the_review_rows_that_name_its_merge_requests`
+/// and `deleting_the_project_of_a_task_clears_the_task_of_another_projects_request`:
+/// `arche_merge_requests` keys `project_id` and `task_id` to the two rows independently (both
+/// `on delete cascade`), `git_merge_requests.task_id` is `on delete set null` and its threads,
+/// comments, checks and diffs cascade from the request (`0048`, `0072`). A request may name one
+/// project while its task belongs to another; deleting the task's project takes the arche
+/// request with the task, keeps the git request without the task, and takes the threads,
+/// comments, checks and diff of a request of the deleted project even when they name the kept
+/// one. Both adapters have to end at the same visible state.
+#[tokio::test]
+async fn deleting_a_project_takes_the_review_rows_that_name_its_merge_requests() {
+    let Some(store) = test_store().await else {
+        eprintln!("TEST_DATABASE_URL is unset; skipping Postgres integration test");
+        return;
+    };
+
+    let owner = account("request-cascade-owner");
+    AccountRepository::insert(&store, &owner, &[])
+        .await
+        .unwrap();
+    let kept = Project::new(
+        format!("Kept project {}", suffix()),
+        None,
+        "git@example.com:test/kept.git",
+        owner.id,
+    )
+    .unwrap();
+    ProjectRepository::insert(&store, &kept).await.unwrap();
+    let removed = Project::new(
+        format!("Removed project {}", suffix()),
+        None,
+        "git@example.com:test/removed.git",
+        owner.id,
+    )
+    .unwrap();
+    ProjectRepository::insert(&store, &removed).await.unwrap();
+    let task = TaskDAO::new(
+        removed.id,
+        None,
+        WorkflowId::new("project"),
+        1,
+        "Removed project goal",
+        OffsetDateTime::now_utc(),
+    );
+    TaskRepository::insert(&store, &task, &[], &[])
+        .await
+        .unwrap();
+
+    let now = OffsetDateTime::now_utc();
+    // `(kept, removed's task)`: the arche request cascades from the task.
+    let arche_request = ArcheMergeRequestDAO {
+        id: Uuid::now_v7(),
+        project_id: kept.id,
+        title: "Merge the removal".to_string(),
+        description: String::new(),
+        source_branch: "code/task".to_string(),
+        target_branch: "master".to_string(),
+        source_commit: "a".repeat(64),
+        target_commit: "b".repeat(64),
+        task_id: task.id,
+        merge_commit: None,
+        approved_content_digest: None,
+        approved_source_commit: None,
+        approved_by: None,
+        approved_at: None,
+        created_by: owner.id,
+        created_at: now,
+        updated_at: now,
+    };
+    MergeRequestRepository::insert(&store, &arche_request)
+        .await
+        .unwrap();
+    let git_request = |project_id: Uuid, task_id: Option<Uuid>| GitMergeRequestDAO {
+        id: Uuid::now_v7(),
+        project_id,
+        task_id,
+        title: "Review the removal".to_string(),
+        description: String::new(),
+        source_branch: "code/task".to_string(),
+        target_branch: "master".to_string(),
+        base_commit: "base".to_string(),
+        head_commit: "head".to_string(),
+        status: GitMergeRequestStatus::Open,
+        created_by: owner.id,
+        created_at: now,
+        updated_at: now,
+        approved_by: None,
+        approved_at: None,
+        merge_commit: None,
+        merged_by: None,
+        merged_at: None,
+        delivery_url: None,
+    };
+    // `(kept, removed's task)` again, on the git side: this task column is
+    // `on delete set null`, so the request stays.
+    let kept_request = git_request(kept.id, Some(task.id));
+    GitMergeRequestRepository::insert(&store, &kept_request)
+        .await
+        .unwrap();
+    // A request of `removed` whose thread, comment, check and diff all name `kept`.
+    let removed_request = git_request(removed.id, None);
+    GitMergeRequestRepository::insert(&store, &removed_request)
+        .await
+        .unwrap();
+    let thread = GitReviewThreadDAO {
+        id: Uuid::now_v7(),
+        project_id: kept.id,
+        merge_request_id: removed_request.id,
+        anchor_commit: removed_request.head_commit.clone(),
+        anchor: GitReviewAnchor::General,
+        status: GitReviewThreadStatus::Open,
+        author_kind: owner.kind.as_str().to_string(),
+        author_id: owner.id,
+        blocking: false,
+        created_at: now,
+        resolved_by: None,
+        resolved_at: None,
+        resolution: None,
+    };
+    let comment = GitReviewCommentDAO {
+        id: Uuid::now_v7(),
+        project_id: kept.id,
+        merge_request_id: removed_request.id,
+        thread_id: thread.id,
+        author_kind: owner.kind.as_str().to_string(),
+        author_id: owner.id,
+        body: "follows the request".to_string(),
+        created_at: now,
+    };
+    GitMergeRequestRepository::insert_thread(&store, &thread, &comment)
+        .await
+        .unwrap();
+    let check = GitMergeRequestCheckDAO {
+        id: Uuid::now_v7(),
+        project_id: kept.id,
+        merge_request_id: removed_request.id,
+        kind: "test".to_string(),
+        command: "cargo test".to_string(),
+        exit_code: Some(0),
+        summary: String::new(),
+        log: String::new(),
+        commit: removed_request.head_commit.clone(),
+        created_at: now,
+    };
+    GitMergeRequestRepository::insert_check(&store, &check)
+        .await
+        .unwrap();
+    let diff = GitMergeRequestDiffDAO {
+        id: Uuid::now_v7(),
+        project_id: kept.id,
+        merge_request_id: removed_request.id,
+        base_commit: "base".to_string(),
+        head_commit: "head".to_string(),
+        patch: String::new(),
+        created_at: now,
+    };
+    GitMergeRequestRepository::save_diff(&store, &diff)
+        .await
+        .unwrap();
+
+    ProjectRepository::delete(&store, removed.id, removed.version)
+        .await
+        .unwrap();
+
+    assert!(
+        ProjectRepository::get(&store, kept.id)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        MergeRequestRepository::get(&store, kept.id, arche_request.id)
+            .await
+            .unwrap()
+            .is_none(),
+        "the arche request of a deleted task was left behind"
+    );
+    let stored_request = GitMergeRequestRepository::get(&store, kept.id, kept_request.id)
+        .await
+        .unwrap();
+    assert!(
+        stored_request.is_some(),
+        "the git request naming the kept project was deleted with the task"
+    );
+    assert_eq!(
+        stored_request.and_then(|request| request.task_id),
+        None,
+        "the git request of a deleted task kept its task id"
+    );
+    assert!(
+        GitMergeRequestRepository::get(&store, kept.id, removed_request.id)
+            .await
+            .unwrap()
+            .is_none(),
+        "the git request of the deleted project was left behind"
+    );
+    assert!(
+        GitMergeRequestRepository::thread(&store, kept.id, removed_request.id, thread.id)
+            .await
+            .unwrap()
+            .is_none(),
+        "the thread of the deleted project's request was left behind"
+    );
+    assert!(
+        GitMergeRequestRepository::comments(&store, kept.id, removed_request.id)
+            .await
+            .unwrap()
+            .is_empty(),
+        "the comment of the deleted project's request was left behind"
+    );
+    assert!(
+        GitMergeRequestRepository::checks_at_commit(
+            &store,
+            kept.id,
+            removed_request.id,
+            &removed_request.head_commit
+        )
+        .await
+        .unwrap()
+        .is_empty(),
+        "the check of the deleted project's request was left behind"
+    );
+    assert!(
+        GitMergeRequestRepository::latest_diff(&store, kept.id, removed_request.id)
+            .await
+            .unwrap()
+            .is_none(),
+        "the diff of the deleted project's request was left behind"
+    );
+}
+
+/// A project, its owner and an open merge request with no task, for the review-write tests
+/// below.
+async fn project_with_request(
+    store: &PostgresStore,
+    prefix: &str,
+) -> (Account, Project, GitMergeRequestDAO) {
+    let owner = account(prefix);
+    AccountRepository::insert(store, &owner, &[]).await.unwrap();
+    let project = Project::new(
+        format!("{prefix} {}", suffix()),
+        None,
+        "git@example.com:test/repo.git",
+        owner.id,
+    )
+    .unwrap();
+    ProjectRepository::insert(store, &project).await.unwrap();
+    let now = OffsetDateTime::now_utc();
+    let request = GitMergeRequestDAO {
+        id: Uuid::now_v7(),
+        project_id: project.id,
+        task_id: None,
+        title: "Review the change".to_string(),
+        description: String::new(),
+        source_branch: "code/task".to_string(),
+        target_branch: "master".to_string(),
+        base_commit: "base".to_string(),
+        head_commit: "head".to_string(),
+        status: GitMergeRequestStatus::Open,
+        created_by: owner.id,
+        created_at: now,
+        updated_at: now,
+        approved_by: None,
+        approved_at: None,
+        merge_commit: None,
+        merged_by: None,
+        merged_at: None,
+        delivery_url: None,
+    };
+    GitMergeRequestRepository::insert(store, &request)
+        .await
+        .unwrap();
+    (owner, project, request)
+}
+
+/// The memory adapter's `a_duplicate_issue_id_is_a_conflict`: `issues.id` is the primary key, so
+/// the second insert is a unique violation that `map_write_error` answers with `Duplicate` - the
+/// same error class on either backend, not a 500 from the database alone.
+#[tokio::test]
+async fn a_duplicate_issue_id_is_a_conflict() {
+    let Some(store) = test_store().await else {
+        eprintln!("TEST_DATABASE_URL is unset; skipping Postgres integration test");
+        return;
+    };
+
+    let owner = account("duplicate-issue-owner");
+    AccountRepository::insert(&store, &owner, &[])
+        .await
+        .unwrap();
+    let project = Project::new(
+        format!("Duplicate issue project {}", suffix()),
+        None,
+        "git@example.com:test/repo.git",
+        owner.id,
+    )
+    .unwrap();
+    ProjectRepository::insert(&store, &project).await.unwrap();
+
+    let entry = issue(project.id, "duplicate id");
+    IssueRepository::insert(&store, &entry).await.unwrap();
+    assert!(matches!(
+        IssueRepository::insert(&store, &entry).await,
+        Err(RepoError::Duplicate(_))
+    ));
+    assert!(
+        IssueRepository::list(&store, project.id, IssueFilter::default())
+            .await
+            .unwrap()
+            .iter()
+            .filter(|stored| stored.id == entry.id)
+            .count()
+            == 1,
+        "the refused insert must not add a second row"
+    );
+}
+
+/// The memory adapter's `a_duplicate_task_id_is_a_conflict`: `tasks.id` is the primary key as
+/// well, and `TaskRepository::insert` of an id that is already stored is `Duplicate` in both
+/// backends.
+#[tokio::test]
+async fn a_duplicate_task_id_is_a_conflict() {
+    let Some(store) = test_store().await else {
+        eprintln!("TEST_DATABASE_URL is unset; skipping Postgres integration test");
+        return;
+    };
+
+    let owner = account("duplicate-task-owner");
+    AccountRepository::insert(&store, &owner, &[])
+        .await
+        .unwrap();
+    let project = Project::new(
+        format!("Duplicate task project {}", suffix()),
+        None,
+        "git@example.com:test/repo.git",
+        owner.id,
+    )
+    .unwrap();
+    ProjectRepository::insert(&store, &project).await.unwrap();
+
+    let task = TaskDAO::new(
+        project.id,
+        None,
+        WorkflowId::new("project"),
+        1,
+        "duplicate id",
+        OffsetDateTime::now_utc(),
+    );
+    TaskRepository::insert(&store, &task, &[], &[])
+        .await
+        .unwrap();
+    assert!(matches!(
+        TaskRepository::insert(&store, &task, &[], &[]).await,
+        Err(RepoError::Duplicate(_))
+    ));
+    let stored: i64 = sqlx::query_scalar("select count(*) from tasks where id = $1")
+        .bind(task.id)
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+    assert_eq!(stored, 1, "the refused insert must not add a second row");
+}
+
+/// The memory adapter's `a_replayed_review_comment_id_is_refused`, first half: `git_review_comments.id`
+/// is the primary key (`0072_git_merge_requests.sql`), so reusing an id is a unique violation
+/// that has to reach the caller as `Duplicate` and leave the first comment untouched - a silent
+/// replacement would rewrite the body, author and audit columns of a comment already reviewed.
+#[tokio::test]
+async fn a_replayed_review_comment_id_is_refused() {
+    let Some(store) = test_store().await else {
+        eprintln!("TEST_DATABASE_URL is unset; skipping Postgres integration test");
+        return;
+    };
+
+    let owner = account("review-comment-owner");
+    AccountRepository::insert(&store, &owner, &[])
+        .await
+        .unwrap();
+    let project = Project::new(
+        format!("Review comments project {}", suffix()),
+        None,
+        "git@example.com:test/repo.git",
+        owner.id,
+    )
+    .unwrap();
+    ProjectRepository::insert(&store, &project).await.unwrap();
+
+    let now = OffsetDateTime::now_utc();
+    let request = GitMergeRequestDAO {
+        id: Uuid::now_v7(),
+        project_id: project.id,
+        task_id: None,
+        title: "Review the change".to_string(),
+        description: String::new(),
+        source_branch: "code/task".to_string(),
+        target_branch: "master".to_string(),
+        base_commit: "base".to_string(),
+        head_commit: "head".to_string(),
+        status: GitMergeRequestStatus::Open,
+        created_by: owner.id,
+        created_at: now,
+        updated_at: now,
+        approved_by: None,
+        approved_at: None,
+        merge_commit: None,
+        merged_by: None,
+        merged_at: None,
+        delivery_url: None,
+    };
+    GitMergeRequestRepository::insert(&store, &request)
+        .await
+        .unwrap();
+
+    let thread = GitReviewThreadDAO {
+        id: Uuid::now_v7(),
+        project_id: project.id,
+        merge_request_id: request.id,
+        anchor_commit: request.head_commit.clone(),
+        anchor: GitReviewAnchor::General,
+        status: GitReviewThreadStatus::Open,
+        author_kind: owner.kind.as_str().to_string(),
+        author_id: owner.id,
+        blocking: false,
+        created_at: now,
+        resolved_by: None,
+        resolved_at: None,
+        resolution: None,
+    };
+    let comment = GitReviewCommentDAO {
+        id: Uuid::now_v7(),
+        project_id: project.id,
+        merge_request_id: request.id,
+        thread_id: thread.id,
+        author_kind: owner.kind.as_str().to_string(),
+        author_id: owner.id,
+        body: "first comment".to_string(),
+        created_at: now,
+    };
+    GitMergeRequestRepository::insert_thread(&store, &thread, &comment)
+        .await
+        .unwrap();
+
+    let mut duplicate = comment.clone();
+    duplicate.body = "overwrite the first comment".to_string();
+    assert!(matches!(
+        GitMergeRequestRepository::add_comment(&store, &duplicate).await,
+        Err(RepoError::Duplicate(_))
+    ));
+
+    let stored = GitMergeRequestRepository::comments(&store, project.id, request.id)
+        .await
+        .unwrap();
+    assert_eq!(stored.len(), 1, "the refused write must not add a row");
+    assert_eq!(stored[0].body, "first comment");
+}
+
+/// The memory adapter's `a_replayed_review_comment_id_is_refused`, second half: the same primary
+/// key reached through `insert_thread`, which writes a thread and its first comment in one
+/// transaction. The second call stores its thread and then hits the unique violation on the
+/// comment, and the uncommitted thread rolls back with it, so the refused call leaves the first
+/// thread and its comment exactly as they were stored - the state the memory adapter reaches by
+/// checking the id before it writes either row.
+#[tokio::test]
+async fn insert_thread_also_refuses_a_replayed_comment_id() {
+    let Some(store) = test_store().await else {
+        eprintln!("TEST_DATABASE_URL is unset; skipping Postgres integration test");
+        return;
+    };
+
+    let (owner, project, request) = project_with_request(&store, "thread-dup").await;
+    let now = OffsetDateTime::now_utc();
+    let first_thread = GitReviewThreadDAO {
+        id: Uuid::now_v7(),
+        project_id: project.id,
+        merge_request_id: request.id,
+        anchor_commit: request.head_commit.clone(),
+        anchor: GitReviewAnchor::General,
+        status: GitReviewThreadStatus::Open,
+        author_kind: owner.kind.as_str().to_string(),
+        author_id: owner.id,
+        blocking: false,
+        created_at: now,
+        resolved_by: None,
+        resolved_at: None,
+        resolution: None,
+    };
+    let first_comment = GitReviewCommentDAO {
+        id: Uuid::now_v7(),
+        project_id: project.id,
+        merge_request_id: request.id,
+        thread_id: first_thread.id,
+        author_kind: owner.kind.as_str().to_string(),
+        author_id: owner.id,
+        body: "first comment".to_string(),
+        created_at: now,
+    };
+    GitMergeRequestRepository::insert_thread(&store, &first_thread, &first_comment)
+        .await
+        .unwrap();
+
+    let second_thread = GitReviewThreadDAO {
+        id: Uuid::now_v7(),
+        ..first_thread.clone()
+    };
+    let second_comment = GitReviewCommentDAO {
+        id: first_comment.id,
+        thread_id: second_thread.id,
+        body: "overwrite the first comment".to_string(),
+        ..first_comment.clone()
+    };
+
+    assert!(matches!(
+        GitMergeRequestRepository::insert_thread(&store, &second_thread, &second_comment).await,
+        Err(RepoError::Duplicate(_))
+    ));
+
+    let threads = GitMergeRequestRepository::threads(&store, project.id, request.id)
+        .await
+        .unwrap();
+    assert_eq!(threads.len(), 1, "the refused thread must not be stored");
+    assert_eq!(threads[0].id, first_thread.id);
+    let comments = GitMergeRequestRepository::comments(&store, project.id, request.id)
+        .await
+        .unwrap();
+    assert_eq!(comments.len(), 1, "the refused comment must not add a row");
+    assert_eq!(comments[0].id, first_comment.id);
+    assert_eq!(
+        comments[0].body, "first comment",
+        "the stored comment must keep its body"
+    );
+}
+
+/// The memory adapter's `reusing_another_requests_diff_id_is_refused`:
+/// `git_merge_request_diffs.id` is the primary key (`0072_git_merge_requests.sql`), so an id
+/// another request already holds is refused with `Duplicate` and the transaction rolls back -
+/// that request keeps its diff, the request being written keeps none, and no request is left
+/// with the wrong review object.
+#[tokio::test]
+async fn reusing_another_requests_diff_id_is_refused() {
+    let Some(store) = test_store().await else {
+        eprintln!("TEST_DATABASE_URL is unset; skipping Postgres integration test");
+        return;
+    };
+
+    let (_owner, project, request) = project_with_request(&store, "duplicate-diff").await;
+    let now = OffsetDateTime::now_utc();
+    let diff = GitMergeRequestDiffDAO {
+        id: Uuid::now_v7(),
+        project_id: project.id,
+        merge_request_id: request.id,
+        base_commit: "base".to_string(),
+        head_commit: request.head_commit.clone(),
+        patch: "the first patch".to_string(),
+        created_at: now,
+    };
+    GitMergeRequestRepository::save_diff(&store, &diff)
+        .await
+        .unwrap();
+
+    let other = GitMergeRequestDAO {
+        id: Uuid::now_v7(),
+        project_id: project.id,
+        task_id: None,
+        title: "Another review".to_string(),
+        description: String::new(),
+        source_branch: "code/other".to_string(),
+        target_branch: "master".to_string(),
+        base_commit: "base".to_string(),
+        head_commit: "other-head".to_string(),
+        status: GitMergeRequestStatus::Open,
+        created_by: request.created_by,
+        created_at: now,
+        updated_at: now,
+        approved_by: None,
+        approved_at: None,
+        merge_commit: None,
+        merged_by: None,
+        merged_at: None,
+        delivery_url: None,
+    };
+    GitMergeRequestRepository::insert(&store, &other)
+        .await
+        .unwrap();
+    let mut duplicate = diff.clone();
+    duplicate.merge_request_id = other.id;
+    duplicate.patch = "the other patch".to_string();
+
+    assert!(matches!(
+        GitMergeRequestRepository::save_diff(&store, &duplicate).await,
+        Err(RepoError::Duplicate(_))
+    ));
+
+    let first = GitMergeRequestRepository::latest_diff(&store, project.id, request.id)
+        .await
+        .unwrap()
+        .expect("the refused write must not take the first request's diff away");
+    assert_eq!(first.id, diff.id);
+    assert_eq!(first.patch, "the first patch");
+    assert!(
+        GitMergeRequestRepository::latest_diff(&store, project.id, other.id)
+            .await
+            .unwrap()
+            .is_none(),
+        "the refused write must not become the other request's diff"
+    );
 }

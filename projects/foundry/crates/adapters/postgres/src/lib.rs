@@ -282,9 +282,25 @@ fn backend(error: sqlx::Error) -> RepoError {
     }
 }
 
+/// Turns a failed write into the error class the callers above the ports reason with.
+///
+/// A write that names an id that is already stored is one answer on both adapters: the database
+/// refuses it as SQLSTATE 23505, and `DatabaseError::is_unique_violation` is the same test
+/// `insert_task_link_row` already uses. Every write path that maps its errors through this
+/// function - accounts, agents, issues, tasks, projects, code comments, review rows and file
+/// quality scores - therefore classifies a repeated key the same way, instead of each one
+/// reading the code itself. The memory adapter answers the same write `Duplicate`, so the two
+/// backends agree; a `Backend` here would have been a 500 for a request the other adapter
+/// rejects as a conflict.
+///
+/// A foreign-key violation (23503) is deliberately *not* mapped here yet: the memory adapter
+/// answers a write that names a row that is not there `NotFound` (or `Invalid`, for a parent or
+/// dependency of another project), while this adapter still answers `Backend`. Issue
+/// 01a247c8-589d-75f5-aa88-10d6c829d5b4 tracks the mapping that aligns them, and
+/// `memory/src/lib.rs`'s contract states the gap for the same reason.
 fn map_write_error(error: sqlx::Error) -> RepoError {
     if let sqlx::Error::Database(database) = &error
-        && database.code().as_deref() == Some("23505")
+        && database.is_unique_violation()
     {
         let detail = database
             .constraint()
