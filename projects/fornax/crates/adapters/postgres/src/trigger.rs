@@ -291,11 +291,13 @@ fn run_from_row(row: RunRow) -> Result<TriggerRun, RepoError> {
     })
 }
 
-/// Map a non-`sqlx` failure (a `serde_json` conversion or a missing enum value) to `Backend`.
+/// Map any failure this module does not classify itself (a sqlx error, a `serde_json`
+/// conversion or a missing enum value) to `Backend`.
 ///
 /// This is not the crate's `backend(error: sqlx::Error)`: it never maps `RowNotFound` to
-/// `NotFound`, because this module reads its rows with `fetch_optional` and answers a missing
-/// row itself, and it takes any `Display` so the serde/parse failures above can go through it.
+/// `NotFound` - the module's only `fetch_one` is a `select exists(...)` that always returns one
+/// row, and every other read uses `fetch_optional` and answers a missing row itself - and it
+/// takes any `Display` so the serde/parse failures above can go through it.
 fn display_backend(error: impl std::fmt::Display) -> RepoError {
     RepoError::Backend(error.to_string())
 }
