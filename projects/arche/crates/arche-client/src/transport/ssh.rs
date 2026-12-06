@@ -3,6 +3,10 @@
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use arche_core::pack::encode_bundle;
@@ -10,13 +14,16 @@ use arche_core::protocol::BRANCH_NOT_FOUND;
 use arche_core::{CommitHash, Repository};
 
 pub(crate) fn ssh_push(repo: &Repository, url: &str, force: bool) -> Result<()> {
-    let (mut child, mut stdin, mut stdout) = ssh_connect(url)?;
+    let mut session = SshSession::connect(url)?;
     let bundle = build_push_bundle(repo, force)?;
     let bytes = encode_bundle(&bundle);
-    writeln!(stdin, "BUNDLE {}", bytes.len())?;
-    stdin.write_all(&bytes)?;
-    stdin.flush()?;
-    let Some(line) = read_ssh_line(&mut stdout, MAX_LISTED_NAME, "ssh push")? else {
+    {
+        let stdin = session.stdin.as_mut().context("ssh session closed")?;
+        writeln!(stdin, "BUNDLE {}", bytes.len())?;
+        stdin.write_all(&bytes)?;
+        stdin.flush()?;
+    }
+    let Some(line) = read_ssh_line(&mut session.stdout, MAX_LISTED_NAME, "ssh push")? else {
         bail!("ssh push failed: connection closed before response");
     };
     if line != "OK" {
@@ -28,23 +35,28 @@ pub(crate) fn ssh_push(repo: &Repository, url: &str, force: bool) -> Result<()> 
     // ([`record_pushed_refs`]).
     record_pushed_refs(repo, &bundle)?;
     let comments = repo.export_comments()?;
-    writeln!(stdin, "COMMENTS {}", comments.len())?;
-    stdin.write_all(&comments)?;
-    stdin.flush()?;
-    let Some(header) = read_ssh_line(&mut stdout, MAX_LISTED_NAME, "ssh push comments")? else {
+    {
+        let stdin = session.stdin.as_mut().context("ssh session closed")?;
+        writeln!(stdin, "COMMENTS {}", comments.len())?;
+        stdin.write_all(&comments)?;
+        stdin.flush()?;
+    }
+    let Some(header) = read_ssh_line(&mut session.stdout, MAX_LISTED_NAME, "ssh push comments")?
+    else {
         bail!("ssh push comments: connection closed before response");
     };
     let len = header
         .strip_prefix("OK ")
         .with_context(|| format!("ssh push comments: {header}"))?;
-    let bytes = read_ssh_declared(&mut stdout, len, "ssh push comments")?;
+    let bytes = read_ssh_declared(&mut session.stdout, len, "ssh push comments")?;
     // As over HTTP: the answer assigns the ids, and a comment added while the push
     // was in flight is not in it, so it is merged into the local store rather than
     // replacing it.
     repo.import_comments(&bytes, true)?;
-    drop(stdin);
-    let _ = child.wait();
-    Ok(())
+    // Closing the session's stdin is what lets the remote command finish; the wait
+    // itself is bounded ([`ssh_wait`]).
+    session.close_stdin();
+    session.wait("ssh push")
 }
 
 /// The record listing of `branch` after `after`, or of every record when it is
@@ -59,8 +71,8 @@ pub(crate) fn ssh_push(repo: &Repository, url: &str, force: bool) -> Result<()> 
 /// listing failed, and following it as a fallback would carry the whole repository
 /// past it.
 fn ssh_record_listing(
-    stdin: &mut ChildStdin,
-    stdout: &mut BufReader<ChildStdout>,
+    stdin: &mut SessionStdin,
+    stdout: &mut BufReader<SessionStdout>,
     branch: Option<&str>,
     after: Option<&str>,
 ) -> Result<RecordListing> {
@@ -99,8 +111,8 @@ fn ssh_record_listing(
 
 /// The whole record listing, for a server that does not page.
 fn ssh_record_listing_whole(
-    stdin: &mut ChildStdin,
-    stdout: &mut BufReader<ChildStdout>,
+    stdin: &mut SessionStdin,
+    stdout: &mut BufReader<SessionStdout>,
     branch: Option<&str>,
 ) -> Result<RecordListing> {
     let Some(branch) = branch else {
@@ -271,26 +283,22 @@ pub(crate) fn read_ssh_listing(
 /// `COMMENTS`; the transfer above asks the same questions over it as over HTTP, and
 /// what differs is only how one answer is encoded.
 struct SshTransport {
-    child: Child,
-    stdin: Option<ChildStdin>,
-    stdout: BufReader<ChildStdout>,
+    session: SshSession,
 }
 
 impl SshTransport {
     fn connect(url: &str) -> Result<Self> {
-        let (child, stdin, stdout) = ssh_connect(url)?;
         Ok(Self {
-            child,
-            stdin: Some(stdin),
-            stdout,
+            session: SshSession::connect(url)?,
         })
     }
 }
 
 impl Transport for SshTransport {
     fn refs(&mut self, _failure: Failure) -> Result<Vec<(String, CommitHash)>> {
+        let SshSession { stdin, stdout, .. } = &mut self.session;
         {
-            let stdin = self.stdin.as_mut().context("ssh session closed")?;
+            let stdin = stdin.as_mut().context("ssh session closed")?;
             writeln!(stdin, "REFS")?;
             stdin.flush()?;
         }
@@ -300,18 +308,18 @@ impl Transport for SshTransport {
         // line and no `END`, and the sentence it wrote is the whole answer
         // ([`listing_refusal`]). That is why `failure` changes nothing here: the
         // explanation of a failed answer is the line this session already read.
-        let listing = read_ssh_listing(&mut self.stdout, None, MAX_LISTING_BODY, "ssh fetch refs")?;
+        let listing = read_ssh_listing(stdout, None, MAX_LISTING_BODY, "ssh fetch refs")?;
         listed_refs(listing.lines())
     }
 
     fn listing(&mut self, branch: Option<&str>, after: Option<&str>) -> Result<RecordListing> {
-        let Self { stdin, stdout, .. } = self;
+        let SshSession { stdin, stdout, .. } = &mut self.session;
         let stdin = stdin.as_mut().context("ssh session closed")?;
         ssh_record_listing(stdin, stdout, branch, after)
     }
 
     fn record(&mut self, relative: &str) -> Result<Option<Vec<u8>>> {
-        let Self { stdin, stdout, .. } = self;
+        let SshSession { stdin, stdout, .. } = &mut self.session;
         let stdin = stdin.as_mut().context("ssh session closed")?;
         let what = format!("ssh fetch {relative}");
         writeln!(stdin, "GET {relative}")?;
@@ -329,7 +337,7 @@ impl Transport for SshTransport {
     }
 
     fn source(&mut self) -> Result<Option<String>> {
-        let Self { stdin, stdout, .. } = self;
+        let SshSession { stdin, stdout, .. } = &mut self.session;
         let stdin = stdin.as_mut().context("ssh session closed")?;
         writeln!(stdin, "SOURCE")?;
         stdin.flush()?;
@@ -349,7 +357,7 @@ impl Transport for SshTransport {
     }
 
     fn comments(&mut self) -> Result<Option<Vec<u8>>> {
-        let Self { stdin, stdout, .. } = self;
+        let SshSession { stdin, stdout, .. } = &mut self.session;
         let stdin = stdin.as_mut().context("ssh session closed")?;
         writeln!(stdin, "COMMENTS")?;
         stdin.flush()?;
@@ -364,10 +372,10 @@ impl Transport for SshTransport {
 
     fn finish(&mut self) -> Result<()> {
         // Closing the session is what lets the child finish; the transfer does not
-        // wait on the other end while it holds the maintenance guard.
-        drop(self.stdin.take());
-        let _ = self.child.wait();
-        Ok(())
+        // wait on the other end while it holds the maintenance guard, and the wait
+        // itself is bounded ([`ssh_wait`]).
+        self.session.close_stdin();
+        self.session.wait("ssh fetch")
     }
 }
 
@@ -381,25 +389,443 @@ pub(crate) fn ssh_fetch(
     fetch_over(repo, branch, &mut transport)
 }
 
-fn ssh_connect(url: &str) -> Result<(Child, ChildStdin, BufReader<ChildStdout>)> {
-    let (authority, port, path) = parse_ssh_url(url)?;
-    let mut command = Command::new("ssh");
-    if let Some(port) = port {
-        command.args(["-p", &port]);
+/// One `ssh` child speaking the stdio protocol, with the record of whether it is still
+/// moving bytes that decides when it has to be ended ([`SessionProgress`]).
+struct SshSession {
+    child: Arc<Mutex<Child>>,
+    stdin: Option<SessionStdin>,
+    stdout: BufReader<SessionStdout>,
+    /// Ends the watchdog when the session goes away; held for its `Drop` alone.
+    _stall: StallGuard,
+}
+
+impl SshSession {
+    fn connect(url: &str) -> Result<Self> {
+        let (authority, port, path) = parse_ssh_url(url)?;
+        let args = ssh_command_args(port.as_deref(), &authority, &path)?;
+        let mut child = Command::new("ssh")
+            .args(&args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .with_context(|| format!("spawn ssh to {authority}"))?;
+        let stdin = child.stdin.take().context("ssh stdin")?;
+        let stdout = child.stdout.take().context("ssh stdout")?;
+        Ok(Self::from_parts(
+            child,
+            stdin,
+            stdout,
+            SSH_SESSION_STALL_TIMEOUT,
+        ))
     }
-    command
-        .arg(authority)
-        .arg("arche")
-        .arg("serve")
-        .arg("--stdio")
-        .arg("--root")
-        .arg(path)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped());
-    let mut child = command.spawn().context("spawn ssh")?;
-    let stdin = child.stdin.take().context("ssh stdin")?;
-    let stdout = child.stdout.take().context("ssh stdout")?;
-    Ok((child, stdin, BufReader::new(stdout)))
+
+    /// The session around a child that was already started: what
+    /// [`SshSession::connect`] builds around `ssh`, and what a test builds around a
+    /// child of its own.
+    fn from_parts(child: Child, stdin: ChildStdin, stdout: ChildStdout, stall: Duration) -> Self {
+        let progress = Arc::new(SessionProgress::new(stall));
+        let child = Arc::new(Mutex::new(child));
+        let stall_guard = StallGuard::start(Arc::clone(&child), Arc::clone(&progress));
+        Self {
+            child,
+            stdin: Some(SessionStdin {
+                inner: stdin,
+                progress: Arc::clone(&progress),
+            }),
+            stdout: BufReader::new(SessionStdout {
+                inner: stdout,
+                progress,
+            }),
+            _stall: stall_guard,
+        }
+    }
+
+    /// Close the session's stdin, which is what tells the remote command that its
+    /// input is over.
+    fn close_stdin(&mut self) {
+        self.stdin = None;
+    }
+
+    /// Wait for the session to end, within the bound of [`ssh_wait`].
+    fn wait(&mut self, what: &str) -> Result<()> {
+        ssh_wait(&self.child, what)
+    }
+}
+
+/// The session's stdout, counting what it delivers so the watchdog can tell a slow
+/// answer from a silent session.
+struct SessionStdout {
+    inner: ChildStdout,
+    progress: Arc<SessionProgress>,
+}
+
+impl Read for SessionStdout {
+    fn read(&mut self, bytes: &mut [u8]) -> std::io::Result<usize> {
+        self.progress.begin_wait();
+        let result = self.inner.read(bytes);
+        self.progress.end_wait();
+        match result {
+            Ok(read) => {
+                self.progress.moved(read);
+                // A pipe the watchdog closed reads as the end of the stream, but what
+                // happened is a session that had to be ended.
+                if read == 0 && self.progress.ended() {
+                    Err(self.progress.ended_error())
+                } else {
+                    Ok(read)
+                }
+            }
+            Err(_) if self.progress.ended() => Err(self.progress.ended_error()),
+            Err(error) => Err(error),
+        }
+    }
+}
+
+/// The session's stdin, with the same count: a write the remote does not take is as
+/// good a sign of a stuck session as a read nothing answers.
+struct SessionStdin {
+    inner: ChildStdin,
+    progress: Arc<SessionProgress>,
+}
+
+impl Write for SessionStdin {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.progress.begin_wait();
+        let result = self.inner.write(bytes);
+        self.progress.end_wait();
+        match result {
+            Ok(written) => {
+                self.progress.moved(written);
+                if written == 0 && self.progress.ended() {
+                    Err(self.progress.ended_error())
+                } else {
+                    Ok(written)
+                }
+            }
+            Err(_) if self.progress.ended() => Err(self.progress.ended_error()),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+/// How a session says that it is still moving bytes, and the transfer's side of the
+/// watchdog that ends it when it stops ([`SSH_SESSION_STALL_TIMEOUT`]).
+///
+/// Only time spent waiting on the child counts. A transfer that is reading or writing
+/// is by definition waiting for the other end; a process doing its own work between two
+/// commands - checking out a record it just read, hashing a bundle - is not something to
+/// end a healthy session for. So a wait announces itself, and the watchdog only looks
+/// at a session that is waiting now.
+struct SessionProgress {
+    /// How long a wait may last with nothing moving before the session is ended.
+    stall: Duration,
+    /// The moment the session started: the origin of `last_moved_ms`.
+    started: Instant,
+    /// When the session last moved a byte or began waiting on the other end, in
+    /// milliseconds since `started`.
+    last_moved_ms: AtomicU64,
+    /// Whether the transfer is inside a read or a write that has not returned yet.
+    waiting: AtomicBool,
+    /// Whether the watchdog ended the session, so that the closed pipe a read then sees
+    /// can be reported as the timeout it is.
+    ended: AtomicBool,
+}
+
+impl SessionProgress {
+    fn new(stall: Duration) -> Self {
+        Self {
+            stall,
+            started: Instant::now(),
+            last_moved_ms: AtomicU64::new(0),
+            waiting: AtomicBool::new(false),
+            ended: AtomicBool::new(false),
+        }
+    }
+
+    /// The milliseconds since this session started.
+    fn now_ms(&self) -> u64 {
+        u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+
+    /// Say that a wait on the other end begins now.
+    fn begin_wait(&self) {
+        self.last_moved_ms.store(self.now_ms(), Ordering::Relaxed);
+        self.waiting.store(true, Ordering::Release);
+    }
+
+    /// Say that the wait returned.
+    fn end_wait(&self) {
+        self.waiting.store(false, Ordering::Release);
+    }
+
+    /// Say that the session moved `bytes` bytes.
+    fn moved(&self, bytes: usize) {
+        if bytes > 0 {
+            self.last_moved_ms.store(self.now_ms(), Ordering::Relaxed);
+        }
+    }
+
+    /// How long a transfer that is waiting now has waited without a byte moving.
+    fn waiting_for(&self) -> Option<Duration> {
+        if !self.waiting.load(Ordering::Acquire) {
+            return None;
+        }
+        let idle = self
+            .now_ms()
+            .saturating_sub(self.last_moved_ms.load(Ordering::Relaxed));
+        Some(Duration::from_millis(idle))
+    }
+
+    /// Whether the watchdog ended this session.
+    fn ended(&self) -> bool {
+        self.ended.load(Ordering::Acquire)
+    }
+
+    /// The error a read or a write returns once the watchdog has ended the session: it
+    /// names what happened and says the command can be run again.
+    fn ended_error(&self) -> std::io::Error {
+        std::io::Error::other(format!(
+            "ssh: the session was silent for {:?} - run the command again",
+            self.stall
+        ))
+    }
+}
+
+/// The thread that ends a session which stops moving bytes while the transfer waits on
+/// it ([`SessionProgress`]).
+struct StallGuard {
+    stop: Arc<AtomicBool>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl StallGuard {
+    fn start(child: Arc<Mutex<Child>>, progress: Arc<SessionProgress>) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let handle = {
+            let stop = Arc::clone(&stop);
+            thread::spawn(move || {
+                loop {
+                    if stop.load(Ordering::Acquire) {
+                        return;
+                    }
+                    thread::sleep(SSH_STALL_POLL);
+                    if progress
+                        .waiting_for()
+                        .is_some_and(|waited| waited >= progress.stall)
+                    {
+                        // The read (or write) the transfer is in returns once the child
+                        // is gone, and `ended` makes it the timeout it is rather than a
+                        // bare end of stream.
+                        progress.ended.store(true, Ordering::Release);
+                        let mut child = child.lock().unwrap_or_else(|error| error.into_inner());
+                        let _ = child.kill();
+                        return;
+                    }
+                }
+            })
+        };
+        Self {
+            stop,
+            handle: Some(handle),
+        }
+    }
+}
+
+impl Drop for StallGuard {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(handle) = self.handle.take() {
+            // The thread only looks at the progress every [`SSH_STALL_POLL`] and does
+            // nothing else, so joining it here cannot wait on the other end.
+            let _ = handle.join();
+        }
+    }
+}
+
+/// How long `ssh` may take to connect and authenticate before it gives up.
+///
+/// Without it a host that does not answer - a blackholed address, a SYN that is
+/// dropped in the middle - is left to the kernel's TCP timeout, and this command
+/// waits for as long as the network decides.
+const SSH_CONNECT_TIMEOUT_SECS: u32 = 30;
+
+/// How often `ssh` asks the other end whether the connection is still alive, and how
+/// many of those may go unanswered before it gives up.
+///
+/// These bound the *connection*, and only the connection: `sshd` answers them from its
+/// own main loop whether or not the command it runs makes progress, so a peer whose
+/// network went away after the session was up - a blackholed route, an `sshd` that was
+/// killed, a connection a middlebox no longer forwards - is ended by them and the read
+/// this process is in returns instead of waiting on a socket nothing will answer on.
+/// They do not bound the remote command: a forced command (or the `arche serve
+/// --stdio` under it) that is stuck on the repository lock, a hung mount or a full disk
+/// leaves the connection healthy and this client blocked in a read. That is what the
+/// session's own watchdog bounds ([`SSH_SESSION_STALL_TIMEOUT`]).
+const SSH_SERVER_ALIVE_INTERVAL_SECS: u32 = 30;
+
+/// See [`SSH_SERVER_ALIVE_INTERVAL_SECS`].
+const SSH_SERVER_ALIVE_COUNT_MAX: u32 = 4;
+
+/// How long a session may stay silent while the transfer waits on it before the child
+/// is killed ([`SessionProgress`], [`StallGuard`]).
+///
+/// This is the bound for the one case `ssh`'s own options do not cover: a remote
+/// command that stopped making progress while its connection is fine
+/// ([`SSH_SERVER_ALIVE_INTERVAL_SECS`]). The commands below read the session's answers
+/// with no bound of their own, so without this a forced command stuck on a lock or a
+/// mount keeps `arche fetch` / `arche push` waiting for as long as the other end likes,
+/// and nothing says what it is waiting for.
+///
+/// The value has to fit under `agentd`'s fallback of five minutes without output, which
+/// `progress.rs`'s 30-second heartbeat otherwise keeps away - a session stuck in a read
+/// writes no progress at all, so the fallback would be the only thing left to end it,
+/// and a command run by hand has not even that. Four minutes ends it here first, and
+/// the error the read gets says the command can be run again.
+const SSH_SESSION_STALL_TIMEOUT: Duration = Duration::from_secs(240);
+
+/// How often the watchdog looks at the session's progress.
+const SSH_STALL_POLL: Duration = Duration::from_millis(50);
+
+/// How long a finished session may take to exit.
+///
+/// Every answer the transfer needed has been read when [`ssh_wait`] is called, so
+/// what is left is `ssh` closing the channel and the remote's command exiting: a
+/// wait whose length the remote would otherwise decide.
+const SSH_EXIT_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// How often [`ssh_wait`] looks again while the child is still there.
+const SSH_WAIT_POLL: Duration = Duration::from_millis(50);
+
+/// The arguments `ssh` is started with, for a remote at `authority` serving `root`.
+///
+/// The options are the bound on the ways a session can otherwise hang: without
+/// `BatchMode` a host key that is not in `known_hosts` or a key that needs a
+/// passphrase makes `ssh` ask on the terminal, while this process waits on the
+/// session's pipes for an answer that cannot come; `ConnectTimeout` bounds the
+/// connection itself; the two `ServerAlive` options end a *connection* whose peer
+/// stopped answering on the network ([`SSH_SERVER_ALIVE_INTERVAL_SECS`]). What no
+/// `ssh` option bounds is a remote command that stops making progress on a healthy
+/// connection, which the session's own watchdog does ([`SSH_SESSION_STALL_TIMEOUT`]),
+/// and `ssh_wait` bounds the exit.
+fn ssh_command_args(port: Option<&str>, authority: &str, root: &str) -> Result<Vec<String>> {
+    // Never ask anything: the pipes this process holds are the protocol's, and a
+    // question written to the terminal is a command that never returns.
+    let mut args = vec![
+        "-o".to_owned(),
+        "BatchMode=yes".to_owned(),
+        "-o".to_owned(),
+        format!("ConnectTimeout={SSH_CONNECT_TIMEOUT_SECS}"),
+        "-o".to_owned(),
+        format!("ServerAliveInterval={SSH_SERVER_ALIVE_INTERVAL_SECS}"),
+        "-o".to_owned(),
+        format!("ServerAliveCountMax={SSH_SERVER_ALIVE_COUNT_MAX}"),
+    ];
+    if let Some(port) = port {
+        args.push("-p".to_owned());
+        args.push(port.to_owned());
+    }
+    args.push(authority.to_owned());
+    args.push("arche".to_owned());
+    args.push("serve".to_owned());
+    args.push("--stdio".to_owned());
+    args.push("--root".to_owned());
+    // Not quoted: see [`remote_root_arg`] - the forced command that reads this compares
+    // it byte for byte, and everything a shell would act on is refused there instead.
+    args.push(remote_root_arg(root)?.to_owned());
+    Ok(args)
+}
+
+/// The `--root` value, refused unless it can be handed over exactly as it is written.
+///
+/// `ssh` joins these arguments with spaces into one command line, and a remote's shell
+/// would parse that line again - but the remote this client is written for does not: both
+/// documented deployments run `deploy/foundry-arche-stdio` as the key's forced command
+/// (`deploy/README.md`, the standalone mapping and the key lines the control plane writes),
+/// and that wrapper takes everything after `arche serve --stdio --root ` from
+/// `SSH_ORIGINAL_COMMAND` byte for byte, without any shell parsing, and compares it with
+/// the repository the key is for. Quoting the path there is not neutral: `'/srv/arche/p'`
+/// is not `p`, so quoting it made every `ssh://` remote answer `repository not allowed`,
+/// ordinary paths included. The path therefore goes over as one argument, unchanged, and
+/// what a shell could act on - or what the wrapper cannot carry - is refused here instead,
+/// with the path in the message.
+///
+/// `install.sh` is the other half of this contract: it refuses a repository root holding
+/// a quote, a backslash, a carriage return or a newline (it has to survive being written
+/// into the forced command), and it accepts a root with a space. So a space is allowed
+/// here too - the wrapper compares the whole value, so nothing re-splits it; a bare `sshd`
+/// with no forced command would split it, which is one of the reasons the wrapper exists,
+/// and the client cannot tell the two deployments apart (quoting for the bare one would
+/// break the documented one). Everything else a shell would expand, split or execute
+/// (`'`, `"`, `\`, `;`, `$`, backticks, `&`, `|`, `<`, `>`, `(`, `)`, `*`, `?`, `[`, `]`,
+/// `{`, `}`, `#`) and every control byte is refused: a path holding one is either a remote
+/// command this account may not run or one the wrapper cannot match.
+fn remote_root_arg(root: &str) -> Result<&str> {
+    if let Some(bad) = root.chars().find(|ch| {
+        matches!(
+            ch,
+            '\'' | '"'
+                | '\\'
+                | ';'
+                | '$'
+                | '`'
+                | '&'
+                | '|'
+                | '<'
+                | '>'
+                | '('
+                | ')'
+                | '*'
+                | '?'
+                | '['
+                | ']'
+                | '{'
+                | '}'
+                | '#'
+        ) || ch.is_control()
+    }) {
+        bail!(
+            "ssh url path {root:?} holds {bad:?}, which cannot be handed to the remote \
+             `arche serve --stdio` as one word; use a path without shell metacharacters"
+        );
+    }
+    Ok(root)
+}
+
+/// Wait for the child to exit, but not for as long as the other end likes.
+///
+/// Every answer the transfer needed has been read by the time this is called, so what
+/// is left is `ssh` closing the channel and the remote's command exiting: a wait whose
+/// length the remote would otherwise decide. A session whose connection goes away on
+/// the network is ended by `ssh` itself ([`SSH_SERVER_ALIVE_INTERVAL_SECS`]); this is
+/// the bound for one that does not, and the error says the command can be run again
+/// rather than leaving it hanging.
+fn ssh_wait(child: &Mutex<Child>, what: &str) -> Result<()> {
+    let deadline = Instant::now() + SSH_EXIT_TIMEOUT;
+    loop {
+        {
+            let mut child = child.lock().unwrap_or_else(|error| error.into_inner());
+            if child
+                .try_wait()
+                .with_context(|| format!("{what}: wait for ssh"))?
+                .is_some()
+            {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                bail!(
+                    "{what}: the ssh session did not exit within {} s - run the command again",
+                    SSH_EXIT_TIMEOUT.as_secs()
+                );
+            }
+        }
+        thread::sleep(SSH_WAIT_POLL);
+    }
 }
 
 fn parse_ssh_url(url: &str) -> Result<(String, Option<String>, String)> {
@@ -706,5 +1132,260 @@ mod tests {
         let mut reader = RefusalThenTheNextCommand(Some(refusal.as_bytes()));
         let error = read_ssh_file_list(&mut reader).expect_err("a refusal was read as a listing");
         assert!(format!("{error:#}").contains("cannot be read"), "{error:#}");
+    }
+
+    /// What the documented deployment actually reads: `deploy/foundry-arche-stdio` takes
+    /// everything after `arche serve --stdio --root ` out of `SSH_ORIGINAL_COMMAND`, byte
+    /// for byte and without any shell parsing, and compares it with the repository the
+    /// key is for. This is that parsing, so the client's command line is checked against
+    /// its real consumer rather than against a shell.
+    fn forced_command_repo(original: &str, repos_root: &str, allowed_repo: &str) -> Result<String> {
+        const PREFIX: &str = "arche serve --stdio --root ";
+        let requested = original
+            .strip_prefix(PREFIX)
+            .with_context(|| format!("unsupported command: {original}"))?;
+        let repo = if let Some(rest) = requested.strip_prefix(&format!("{repos_root}/")) {
+            rest
+        } else if let Some(rest) = requested.strip_prefix('/') {
+            rest
+        } else {
+            requested
+        };
+        if repo != allowed_repo {
+            bail!("repository not allowed: {requested} (this key is for '{allowed_repo}')");
+        }
+        Ok(repo.to_owned())
+    }
+
+    /// The remote path goes over as one argument, unchanged, because the forced command
+    /// that reads it compares it byte for byte. Quoting it made every `ssh://` remote
+    /// answer `repository not allowed`, ordinary paths included, not just paths with a
+    /// space - so the quoting is retracted rather than the wrapper changed.
+    #[test]
+    fn the_remote_path_is_read_verbatim_by_the_forced_command() {
+        let (authority, port, path) =
+            parse_ssh_url("ssh://foundry@example.test/srv/arche/project a").unwrap();
+        let args = ssh_command_args(port.as_deref(), &authority, &path).unwrap();
+        assert_eq!(
+            args.last().unwrap(),
+            &"/srv/arche/project a",
+            "the remote path was rewritten on its way into the command line"
+        );
+
+        // `ssh` joins the arguments after the authority with spaces, and that is the
+        // `SSH_ORIGINAL_COMMAND` the wrapper reads: an ordinary path and one with a
+        // space both select the repository the key is for.
+        let command = args[args.len() - 5..].join(" ");
+        assert_eq!(command, "arche serve --stdio --root /srv/arche/project a");
+        assert_eq!(
+            forced_command_repo(&command, "/srv/arche", "project a").unwrap(),
+            "project a"
+        );
+        assert_eq!(
+            forced_command_repo(
+                "arche serve --stdio --root /srv/arche/project",
+                "/srv/arche",
+                "project"
+            )
+            .unwrap(),
+            "project"
+        );
+        // Quoting it - what this did before - is refused by that same reader, which is
+        // why the quoting was retracted instead of kept.
+        let error = forced_command_repo(
+            "arche serve --stdio --root '/srv/arche/project a'",
+            "/srv/arche",
+            "project a",
+        )
+        .expect_err("the forced command accepted the quoted path");
+        assert!(
+            format!("{error:#}").contains("repository not allowed"),
+            "{error:#}"
+        );
+
+        // The authority is still one argument `ssh` reads as a host, and a plain path is
+        // unchanged.
+        let args = ssh_command_args(None, "foundry@example.test", "/repos/a").unwrap();
+        assert!(args.contains(&"foundry@example.test".to_owned()));
+        assert_eq!(args.last().unwrap(), &"/repos/a");
+    }
+
+    /// A path holding anything a shell would act on, or that the wrapper cannot carry,
+    /// is refused in words that name it, instead of being handed to the remote command.
+    #[test]
+    fn a_path_that_a_shell_would_act_on_is_refused() {
+        for path in [
+            "/srv/arche/it's",
+            "/srv/arche/a\"b",
+            "/srv/arche/a\\b",
+            "/srv/arche/a;id",
+            "/srv/arche/$(id)",
+            "/srv/arche/`id`",
+            "/srv/arche/a&id",
+            "/srv/arche/a|id",
+            "/srv/arche/a>id",
+            "/srv/arche/a<id",
+            "/srv/arche/a*",
+            "/srv/arche/a?",
+            "/srv/arche/a[b]",
+            "/srv/arche/a{b}",
+            "/srv/arche/a#b",
+            "/srv/arche/a\tb",
+            "/srv/arche/a\rb",
+            "/srv/arche/a\nb",
+            "/srv/arche/a\0b",
+        ] {
+            let error =
+                remote_root_arg(path).expect_err(&format!("{path:?} was handed to the remote"));
+            let message = format!("{error:#}");
+            assert!(message.contains("ssh url path"), "{path:?}: {message}");
+            assert!(
+                message.contains("arche serve --stdio"),
+                "{path:?}: {message}"
+            );
+            // The URL still parses: the refusal is at the boundary where the command
+            // line is written, so it covers the path from `remote=` and from the command
+            // line alike.
+            let (authority, port, path) = parse_ssh_url(&format!("ssh://host{path}")).unwrap();
+            assert!(
+                ssh_command_args(port.as_deref(), &authority, &path).is_err(),
+                "{path:?} reached ssh"
+            );
+        }
+        // A space is not refused: the forced command compares bytes and `install.sh`
+        // accepts a root with a space in it (see [`remote_root_arg`]).
+        assert_eq!(
+            remote_root_arg("/srv/arche/project a").unwrap(),
+            "/srv/arche/project a"
+        );
+    }
+
+    /// Nothing `ssh` is started with can make it ask a question, and every wait it
+    /// owns is bounded: the connection timeout, the two keepalive values, and the
+    /// batch mode that turns an unrecorded host key or a passphrase into a failure.
+    #[test]
+    fn the_ssh_call_is_bounded_and_never_asks_anything() {
+        let args = ssh_command_args(Some("2222"), "foundry@example.test", "/repos/a").unwrap();
+        assert_eq!(
+            args,
+            vec![
+                "-o".to_owned(),
+                "BatchMode=yes".to_owned(),
+                "-o".to_owned(),
+                format!("ConnectTimeout={SSH_CONNECT_TIMEOUT_SECS}"),
+                "-o".to_owned(),
+                format!("ServerAliveInterval={SSH_SERVER_ALIVE_INTERVAL_SECS}"),
+                "-o".to_owned(),
+                format!("ServerAliveCountMax={SSH_SERVER_ALIVE_COUNT_MAX}"),
+                "-p".to_owned(),
+                "2222".to_owned(),
+                "foundry@example.test".to_owned(),
+                "arche".to_owned(),
+                "serve".to_owned(),
+                "--stdio".to_owned(),
+                "--root".to_owned(),
+                "/repos/a".to_owned(),
+            ]
+        );
+        // The bounds are worth something next to the fallback they have to fit under
+        // (`agentd` ends a command after five minutes without output): the connection
+        // bound, the session watchdog, and the exit wait each end before it.
+        let connection = Duration::from_secs(
+            u64::from(SSH_CONNECT_TIMEOUT_SECS)
+                + u64::from(SSH_SERVER_ALIVE_INTERVAL_SECS) * u64::from(SSH_SERVER_ALIVE_COUNT_MAX),
+        );
+        assert!(
+            connection < Duration::from_secs(300),
+            "the ssh connection bound outlasts agentd's fallback"
+        );
+        assert!(
+            SSH_SESSION_STALL_TIMEOUT < Duration::from_secs(300),
+            "the session watchdog outlasts agentd's fallback"
+        );
+        assert!(SSH_EXIT_TIMEOUT < Duration::from_secs(300));
+    }
+
+    /// A session around a child this test starts: `sh -c` is enough to be a remote that
+    /// answers nothing, which is the case the watchdog is for.
+    #[cfg(unix)]
+    fn child_session(script: &str, stall: Duration) -> SshSession {
+        let mut child = Command::new("sh")
+            .args(["-c", script])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("spawn the test's child");
+        let stdin = child.stdin.take().expect("the child's stdin");
+        let stdout = child.stdout.take().expect("the child's stdout");
+        SshSession::from_parts(child, stdin, stdout, stall)
+    }
+
+    /// Whether the session's child has exited within `within`.
+    #[cfg(unix)]
+    fn has_exited(child: &Mutex<Child>, within: Duration) -> bool {
+        let deadline = Instant::now() + within;
+        loop {
+            if child
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .try_wait()
+                .expect("ask whether the child exited")
+                .is_some()
+            {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// The bound `ssh`'s options do not give: a remote command that stopped answering on
+    /// a healthy connection. The read the transfer is in has to return - with an error
+    /// that says the command can be run again - instead of waiting for as long as the
+    /// other end likes.
+    #[cfg(unix)]
+    #[test]
+    fn a_session_that_stops_answering_is_ended_rather_than_waited_on() {
+        let mut session = child_session("exec sleep 60", Duration::from_millis(100));
+        let started = Instant::now();
+        let error = read_ssh_line(&mut session.stdout, MAX_LISTED_NAME, "ssh fetch refs")
+            .expect_err("a session that never answered was waited on");
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "the read was not bounded"
+        );
+        let message = format!("{error:#}");
+        assert!(message.contains("run the command again"), "{message}");
+        assert!(
+            has_exited(&session.child, Duration::from_secs(5)),
+            "the silent session was not ended"
+        );
+    }
+
+    /// Only a transfer waiting on the other end is a stalled session: the work between
+    /// two commands is this process's own, and a healthy session must not be ended for
+    /// it.
+    #[cfg(unix)]
+    #[test]
+    fn a_session_is_not_ended_between_commands() {
+        let mut session = child_session("exec sleep 60", Duration::from_millis(100));
+        thread::sleep(Duration::from_millis(400));
+        assert!(
+            !has_exited(&session.child, Duration::ZERO),
+            "a session was ended while the transfer was not waiting on it"
+        );
+        // A read is a wait, and then it is ended like any other.
+        let error = read_ssh_line(&mut session.stdout, MAX_LISTED_NAME, "ssh fetch refs")
+            .expect_err("a session that never answered was waited on");
+        assert!(
+            format!("{error:#}").contains("run the command again"),
+            "{error:#}"
+        );
+        assert!(
+            has_exited(&session.child, Duration::from_secs(5)),
+            "the silent session was not ended"
+        );
     }
 }
