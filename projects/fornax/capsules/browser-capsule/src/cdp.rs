@@ -1,4 +1,4 @@
-use crate::{Error, Input, Result, PAGE_LOAD_TIMEOUT};
+use crate::{Error, Input, Result};
 use base64::Engine as _;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
@@ -8,6 +8,10 @@ use tokio::sync::Mutex;
 use tokio_tungstenite::tungstenite::Message;
 
 const NAVIGATE_TIMEOUT: Duration = Duration::from_secs(15);
+/// How long `navigate` waits, after the navigation request was accepted, for the page to
+/// reach `document.readyState == complete`. The two phases of `navigate` are bounded by
+/// this and [`NAVIGATE_TIMEOUT`] on top of the per-exchange [`CALL_TIMEOUT`].
+const PAGE_LOAD_TIMEOUT: Duration = Duration::from_secs(30);
 /// Upper bound for one CDP request, the WebSocket handshake and the HTTP
 /// target lookup.  Chromium can stop answering while the TCP connection stays
 /// up (a blocked renderer, a hung page), so every wait on the browser needs a

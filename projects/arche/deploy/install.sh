@@ -35,7 +35,10 @@ deploy_dir=$(cd "$(dirname "$0")" && pwd -P)
 arche_bin=${1:-}
 repos_root=${2:-/srv/arche}
 service_user=fornax-arche
-config_dir=/etc/arche
+# Where Arche's own runtime configuration lives (`keys`, `repos-root`). Named for what it
+# is: `install-sshd.sh` uses `sshd_config_dir` for `/etc/ssh/sshd_config.d`, and the shared
+# report function takes that same meaning as `arche_config_dir`.
+arche_config_dir=/etc/arche
 
 if [ -z "$arche_bin" ] || [ ! -x "$arche_bin" ]; then
     echo "usage: $0 /path/to/arche [repos-root]" >&2
@@ -88,7 +91,7 @@ resolved_root=$(cd "$repos_root" && pwd -P)
 describe_root_problem "$resolved_root"
 if [ -n "$root_problem" ]; then
     printf 'the directory %s names resolves to a path that %s\n' "$repos_root" "$root_problem" >&2
-    printf 'that resolved path is what %s would record and the forced command uses; install.sh stops before recording it\n' "$config_dir/repos-root" >&2
+    printf 'that resolved path is what %s would record and the forced command uses; install.sh stops before recording it\n' "$arche_config_dir/repos-root" >&2
     exit 64
 fi
 repos_root=$resolved_root
@@ -104,7 +107,7 @@ install -m 0755 "$deploy_dir/fornax-arche-stdio" /usr/local/bin/fornax-arche-std
 install -m 0755 "$deploy_dir/fornax-arche-authorized-keys" /usr/local/bin/fornax-arche-authorized-keys
 install -m 0755 "$arche_bin" /usr/local/bin/arche
 
-install -d -m 0755 "$config_dir"
+install -d -m 0755 "$arche_config_dir"
 # The mapping file is opened with a redirection by fornax-arche-authorized-keys,
 # so it has to be a regular file - and "create it if it is not one" is the wrong
 # answer for everything that is not one: `install -m 0644 /dev/null <dir>` takes
@@ -113,7 +116,7 @@ install -d -m 0755 "$config_dir"
 # the reader warns "key mapping ... is a directory" and serves no key at all. A
 # fifo, device or socket is not a mapping file either. Only a path with nothing
 # at it gets the empty mapping file created.
-keys_file=$config_dir/keys
+keys_file=$arche_config_dir/keys
 if [ -d "$keys_file" ]; then
     echo "$keys_file is a directory, not the key mapping file itself" >&2
     echo "fornax-arche-authorized-keys reads that path as one file ('type blob repository [mode]'" >&2
@@ -136,7 +139,7 @@ fi
 # sshd starts AuthorizedKeysCommand with its own environment, so the root the
 # forced command will use cannot be passed per login: record the root created
 # here and let fornax-arche-authorized-keys read it back.
-record_file=$config_dir/repos-root
+record_file=$arche_config_dir/repos-root
 # The record is read back here (to report a root that moved) and published by
 # rename below, so it has to be a file: a directory at that path - a
 # configuration-management template that "ensures" every path the docs mention is
@@ -191,7 +194,7 @@ fi
 # record as a broken record instead of silently using the built-in /srv/arche, so
 # a write that fails halfway (ENOSPC, a signal) must not be able to truncate the
 # value the last install recorded.
-record_tmp=$config_dir/.repos-root.$$
+record_tmp=$arche_config_dir/.repos-root.$$
 if ! printf '%s\n' "$repos_root" > "$record_tmp"; then
     rm -f "$record_tmp"
     echo "cannot write $record_file" >&2
@@ -237,7 +240,7 @@ fi
 
 # Which key source this host has is decided by sshd's configuration, not by this
 # script: the fourth-argument form serves a ready-made authorized_keys file and
-# never reads $config_dir/keys, the mapping form reads only that file. sshd keeps
+# never reads $arche_config_dir/keys, the mapping form reads only that file. sshd keeps
 # the first AuthorizedKeysCommand it obtains for a Match block, so two drop-ins
 # that name the command mean one of the two key sources is dead while looking
 # configured - which is why this reports what is installed instead of telling
@@ -263,12 +266,12 @@ Installed Arche SSH service.
 1. Exactly one sshd configuration decides where keys come from - install one of:
    - Fornax (the control plane writes the keys):
        sudo $deploy_dir/install-sshd.sh /home/<operator>/.fornax/arche-sshd/authorized_keys "\$USER"
-     That drop-in hands sshd that file as the fourth argument; $config_dir/keys
+     That drop-in hands sshd that file as the fourth argument; $arche_config_dir/keys
      is NOT read on such a host.
    - standalone (this host keeps its own key list): add lines such as
        ssh-ed25519 AAAA... project
        ssh-ed25519 AAAA... project admin
-     to $config_dir/keys (append "admin" after the repository name to make that
+     to $arche_config_dir/keys (append "admin" after the repository name to make that
      key an admin, which may move a protected branch), then install
      $deploy_dir/sshd_config.example (no fourth argument) as
      /etc/ssh/sshd_config.d/arche.conf and reload sshd; do not run install-sshd.sh.
@@ -284,7 +287,7 @@ Installed Arche SSH service.
    sshd -T and refuses instead of reporting a working install).
 
 2. Repositories live under $repos_root, which is recorded in
-   $config_dir/repos-root: fornax-arche-authorized-keys reads it there because
+   $arche_config_dir/repos-root: fornax-arche-authorized-keys reads it there because
    sshd does not pass the root to an AuthorizedKeysCommand. A repository must be
    initialised (arche init $repos_root/project) before a key can use it:
    fornax-arche-stdio reports a directory that is not a repository on the
@@ -311,7 +314,7 @@ if [ -n "$named_configs" ]; then
     echo
     echo 'sshd configuration naming fornax-arche-authorized-keys:'
     printf '%s\n' "$named_configs" | while IFS= read -r candidate; do
-        echo "  $candidate: $(sshd_serves "$candidate" "$config_dir")"
+        echo "  $candidate: $(sshd_serves "$candidate" "$arche_config_dir")"
     done
     if [ "$named_count" -gt 1 ]; then
         echo 'warning: they all name the command, and sshd uses only the first AuthorizedKeysCommand'

@@ -20,6 +20,10 @@ const ADB_PORT: u16 = 5555;
 const BOOT_TIMEOUT: Duration = Duration::from_secs(300);
 /// Host port collisions are retried: the free-port probe and podman's bind are not atomic.
 const PORT_ATTEMPTS: u8 = 3;
+/// How many hex characters of a UUID a container name and an owner token keep. 12 hex
+/// digits (48 bits) keeps concurrent capsules on one host apart and stays readable in
+/// `podman ps` and in the labels.
+const ID_LEN: usize = 12;
 /// The label every container this crate creates carries, whose value is `true`.
 /// `Podman::managed_containers` reads it back to reclaim capsules an earlier run left
 /// running.
@@ -44,12 +48,12 @@ fn live_tokens() -> &'static Mutex<HashSet<String>> {
 }
 
 fn new_owner() -> String {
-    let token = uuid::Uuid::new_v4().simple().to_string();
-    let token = token[..12].to_string();
+    let id = uuid::Uuid::new_v4().simple().to_string();
+    let token = &id[..ID_LEN];
     live_tokens()
         .lock()
         .expect("lock poisoned")
-        .insert(token.clone());
+        .insert(token.to_string());
     format!("{}:{token}", std::process::id())
 }
 
@@ -192,7 +196,7 @@ impl AndroidCapsule {
         let mut last_error = None;
         for _ in 0..PORT_ATTEMPTS {
             let id = uuid::Uuid::new_v4().simple().to_string();
-            let name = format!("android-capsule-{}", &id[..12]);
+            let name = format!("android-capsule-{}", &id[..ID_LEN]);
             let port = free_port()?;
             let owner = new_owner();
             let args = build_create_args(&name, image, port, &owner);
@@ -291,11 +295,21 @@ impl AndroidCapsule {
         let _ = adb::disconnect(&self.serial).await;
         let stopped = self.podman.stop(&self.name).await;
         let removed = self.podman.force_remove(&self.name).await;
-        self.closed = true;
+        if close_completed(&stopped, &removed) {
+            self.closed = true;
+        }
         forget_owner(&self.owner);
         stopped?;
         removed
     }
+}
+
+/// Whether `close` may disable the [`Drop`] fallback: only when the container is really
+/// gone (both `podman stop` and `podman rm -f` succeeded, or reported "already gone"). On a
+/// real failure `closed` stays false, so `Drop` gets one more removal attempt instead of
+/// leaving the emulator, its host port and `/dev/kvm` behind.
+fn close_completed(stopped: &Result<()>, removed: &Result<()>) -> bool {
+    stopped.is_ok() && removed.is_ok()
 }
 
 impl Drop for AndroidCapsule {
@@ -400,5 +414,18 @@ mod tests {
             1234,
         );
         assert_eq!(custom.last().unwrap(), "localhost/android-capsule:dev");
+    }
+
+    #[test]
+    fn close_is_not_marked_closed_when_removal_failed() {
+        assert!(close_completed(&Ok(()), &Ok(())));
+        let removal_failed = Err(Error::Backend("podman rm -f: device busy".into()));
+        assert!(!close_completed(&Ok(()), &removal_failed));
+        let stop_failed = Err(Error::Backend("podman stop: no such container".into()));
+        assert!(!close_completed(&stop_failed, &Ok(())));
+        assert!(!close_completed(
+            &stop_failed,
+            &Err(Error::Backend("x".into()))
+        ));
     }
 }

@@ -84,7 +84,7 @@ sshd_command_arguments() {
 # all. This is the report's half of the dispatch `fornax-arche-authorized-keys`
 # performs; that script remains the authority on what it reads.
 #
-#   sshd_serves <file> <keys_dir>
+#   sshd_serves <file> <arche_config_dir>
 sshd_serves() {
     arguments=$(sshd_command_arguments "$1")
     case "$arguments" in

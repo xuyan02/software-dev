@@ -1,3 +1,13 @@
+# Build context: this Containerfile needs a `Cargo.toml` **and** a `Cargo.lock` at the
+# context root. This crate is a member of the repository workspace, so its lock file lives at
+# the repository root and this directory has none: build with
+#
+#   install.sh            # assembles Cargo.toml + Cargo.lock + src + images in a temp dir
+#
+# or copy both files into a context yourself. `podman build` directly in this directory
+# fails at the `COPY Cargo.toml Cargo.lock ./` below, and a context rooted at the repository
+# has no `src/` at that path either.
+
 ARG RUST_IMAGE=docker.io/library/rust:1-bookworm
 ARG BASE_IMAGE=docker.io/library/debian:bookworm-slim
 
@@ -7,9 +17,14 @@ COPY Cargo.toml Cargo.lock ./
 # Compile the dependency tree on a layer that only depends on the manifests: the placeholder
 # sources below are not the sidecar, so editing `src/` reuses the compiled dependencies
 # instead of rebuilding tokio/axum/reqwest/x11rb along with it.
+# Every `[[bin]]` in Cargo.toml needs a placeholder here: cargo loads the whole manifest
+# before compiling anything, so a declared bin whose `path` does not exist (`linuxcapsule`
+# used to be the one) makes this `RUN` fail before the dependency cache can be built. The
+# `containerfile_has_a_placeholder_for_every_bin` test keeps the two in sync without podman.
 RUN mkdir -p src/bin \
     && : > src/lib.rs \
     && printf 'fn main() {}\n' > src/bin/sidecar.rs \
+    && printf 'fn main() {}\n' > src/bin/linuxcapsule.rs \
     && cargo build --release --bin linux-capsule-sidecar \
     && rm -rf src
 COPY src ./src
@@ -33,6 +48,10 @@ COPY --from=build /src/target/release/linux-capsule-sidecar /usr/local/bin/linux
 COPY images/linux-capsule/entrypoint.sh /usr/local/bin/entrypoint.sh
 RUN chmod +x /usr/local/bin/entrypoint.sh
 
+# Defaults for a container started with plain `podman run`, i.e. without the library:
+# those three are also in `RESERVED_ENV_KEYS` of `src/lib.rs`, which always passes its own
+# `-e` values (`LinuxCapsuleMode::default()`, `Screen::default()`), so a library-created
+# capsule never sees these. They must be kept equal to those two `Default` impls.
 ENV DISPLAY=:99 \
     LINUX_CAPSULE_MODE=desktop \
     LINUX_CAPSULE_SCREEN=1280x800x24 \

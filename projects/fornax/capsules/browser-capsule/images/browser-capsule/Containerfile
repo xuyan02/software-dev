@@ -19,6 +19,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 COPY images/browser-capsule/entrypoint.sh /usr/local/bin/entrypoint.sh
 RUN chmod +x /usr/local/bin/entrypoint.sh
 
-ENV BROWSER_CAPSULE_VIEWPORT=1280x800
+# The viewport has exactly one source: the fallback in `entrypoint.sh`
+# (`BROWSER_CAPSULE_VIEWPORT:=1280x800`), which a library caller overrides with `-e`
+# (`VIEWPORT` in `src/lib.rs`). Declaring it here as well made a third copy that silently
+# won for a direct `podman run` and was silently overridden for a library call.
 
 ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]

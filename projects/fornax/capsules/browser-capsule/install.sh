@@ -7,14 +7,17 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
-IMAGE="${IMAGE:-localhost/browser-capsule:1}"
+# Must stay equal to `DEFAULT_IMAGE` in `src/lib.rs`: the crate cannot read this script, so
+# the two literals are bound by this comment only.
+DEFAULT_IMAGE="localhost/browser-capsule:1"
+IMAGE="${IMAGE:-$DEFAULT_IMAGE}"
 REBUILD=0
 SKIP_PACKAGES=0
 SKIP_IMAGE=0
 SKIP_SMOKE=0
 ENABLE_LINGER=0
 # Readiness bound for the smoke test. Must not be shorter than the library's own
-# STARTUP_TIMEOUT (30 s, capsules/browser-capsule/src/lib.rs): the smoke test answers
+# STARTUP_TIMEOUT (30 s, src/lib.rs): the smoke test answers
 # "can this capsule work", not "can it work within 15 s".
 SMOKE_READY_SECONDS="${SMOKE_READY_SECONDS:-35}"
 TMP_DIR="$(mktemp -d)"
@@ -31,7 +34,7 @@ usage() {
     cat <<EOF
 Usage: ./install.sh [options]
 
-  --image NAME        Browser image tag (default: $IMAGE)
+  --image NAME        Browser image tag (default: $DEFAULT_IMAGE)
   --rebuild           Rebuild the image even if it exists
   --skip-packages     Do not install Podman/uidmap
   --skip-image        Do not build the browser image
@@ -45,7 +48,7 @@ Environment:
                       STARTUP_TIMEOUT (30 s)
   BASE_IMAGE=...      Debian base image; use a registry mirror if Docker Hub is unreachable
   DEBIAN_MIRROR=...   Debian apt mirror host (default: deb.debian.org)
-  IMAGE=...           Output image tag (default: localhost/browser-capsule:1)
+  IMAGE=...           Output image tag (default: $DEFAULT_IMAGE)
 EOF
 }
 
@@ -186,14 +189,17 @@ if [[ "$SKIP_IMAGE" -eq 0 ]]; then
     if [[ "$REBUILD" -eq 1 ]] || ! podman image exists "$IMAGE" >/dev/null 2>&1; then
         echo "==> building $IMAGE"
         echo "    (the first build downloads Debian and Chromium packages)"
-        build_args=()
+        # Script-level state uses upper-case names (`IMAGE`, `ROOTLESS`, `PORT`, ...), so a
+        # `local`-style lower-case name here read like a function variable while living for
+        # the whole run.
+        BUILD_ARGS=()
         if [[ -n "${BASE_IMAGE:-}" ]]; then
-            build_args+=(--build-arg "BASE_IMAGE=$BASE_IMAGE")
+            BUILD_ARGS+=(--build-arg "BASE_IMAGE=$BASE_IMAGE")
         fi
         if [[ -n "${DEBIAN_MIRROR:-}" ]]; then
-            build_args+=(--build-arg "DEBIAN_MIRROR=$DEBIAN_MIRROR")
+            BUILD_ARGS+=(--build-arg "DEBIAN_MIRROR=$DEBIAN_MIRROR")
         fi
-        podman build "${build_args[@]}" \
+        podman build "${BUILD_ARGS[@]}" \
             -t "$IMAGE" \
             -f images/browser-capsule/Containerfile \
             .
@@ -273,20 +279,23 @@ cat <<EOF
 
 Next steps:
   cargo run --bin browsercapsule -- demo --url https://example.com
+  cargo run --bin browsercapsule -- demo --image "$IMAGE"    # this image tag
 
 The demo creates a browser container, navigates to the page, sends input, and
 removes the container. It saves two screenshots named
 browser-capsule-before-<pid>-<nanos>.png and browser-capsule-after-<pid>-<nanos>.png
 in the OS temp directory unless --out-dir names another one, and neither
 overwrites an existing file. The library entry point is
-browser_capsule::BrowserCapsule::create.
+browser_capsule::BrowserCapsule::create; `demo --image <tag>` and
+create_with_image(<tag>) use the tag built by this run.
 
 EOF
-if [[ "$IMAGE" != "localhost/browser-capsule:1" ]]; then
+if [[ "$IMAGE" != "$DEFAULT_IMAGE" ]]; then
     cat <<EOF
-This run built the image tag $IMAGE, not the library default
-localhost/browser-capsule:1. Start the capsule from that tag with
-browser_capsule::BrowserCapsule::create_with_image("$IMAGE") - create() uses the
+This run built the image tag $IMAGE, not the library default $DEFAULT_IMAGE.
+Start the capsule from that tag with
+  cargo run --bin browsercapsule -- demo --image "$IMAGE"
+or browser_capsule::BrowserCapsule::create_with_image("$IMAGE") - create() uses the
 default tag and will report the image as missing.
 EOF
 fi

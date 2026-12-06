@@ -18,6 +18,10 @@ enum Command {
     Demo {
         #[arg(long, default_value = "com.android.settings")]
         package: String,
+        /// Image tag to create the emulator from (default: the library's default image).
+        /// `install.sh --image <tag>` builds such a tag; this is the CLI entry point for it.
+        #[arg(long)]
+        image: Option<String>,
         /// Directory the two screenshots are written to (default: the OS temp directory).
         #[arg(long)]
         out_dir: Option<PathBuf>,
@@ -28,10 +32,17 @@ enum Command {
 async fn main() -> Result<()> {
     let args = Args::parse();
     match args.command {
-        Command::Demo { package, out_dir } => {
+        Command::Demo {
+            package,
+            image,
+            out_dir,
+        } => {
             let out_dir = out_dir.unwrap_or_else(std::env::temp_dir);
             let started = Instant::now();
-            let capsule = AndroidCapsule::create().await?;
+            let capsule = match image {
+                Some(image) => AndroidCapsule::create_with_image(&image).await?,
+                None => AndroidCapsule::create().await?,
+            };
             println!(
                 "created in {:.2} ms",
                 started.elapsed().as_secs_f64() * 1000.0
@@ -78,4 +89,30 @@ fn write_screenshot(dir: &Path, stem: &str, bytes: &[u8]) -> Result<PathBuf> {
     file.write_all(bytes)
         .with_context(|| format!("write {}", path.display()))?;
     Ok(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `install.sh --image <tag>` only verifies the image it just built if the demo can be
+    /// pointed at that tag; this pins the option and that it reaches the demo command.
+    #[test]
+    fn demo_accepts_an_image_tag() {
+        let args = Args::try_parse_from(["androidcapsule", "demo", "--image", "localhost/ac:dev"])
+            .expect("demo --image must parse");
+        match args.command {
+            Command::Demo { image, .. } => {
+                assert_eq!(image.as_deref(), Some("localhost/ac:dev"));
+            }
+        }
+    }
+
+    #[test]
+    fn demo_defaults_to_the_library_image() {
+        let args = Args::try_parse_from(["androidcapsule", "demo"]).expect("demo must parse");
+        match args.command {
+            Command::Demo { image, .. } => assert_eq!(image, None),
+        }
+    }
 }

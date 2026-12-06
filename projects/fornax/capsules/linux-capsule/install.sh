@@ -7,7 +7,7 @@
 #   - installs Podman and uidmap if missing;
 #   - adds a non-overlapping subuid/subgid range for the current user;
 #   - verifies rootless user namespaces;
-#   - creates the Podman network used by capsulees;
+#   - creates the Podman network used by capsules;
 #   - builds the desktop base image with the screenshot sidecar.
 #
 # It does not start a capsule; use `cargo run --bin linuxcapsule -- demo`.
@@ -22,11 +22,9 @@ SKIP_IMAGE=0
 SKIP_SMOKE=0
 ENABLE_LINGER=0
 TMP_DIR="$(mktemp -d)"
-SMOKE_CONTAINERS=()
 cleanup() {
-    for container in "${SMOKE_CONTAINERS[@]}"; do
-        podman rm -f "$container" >/dev/null 2>&1 || true
-    done
+    # The smoke test goes through `linuxcapsule demo` (see below), which creates and removes
+    # its own container, so this script has no container ids to clean up.
     rm -rf "$TMP_DIR"
 }
 trap cleanup EXIT
@@ -35,8 +33,8 @@ usage() {
     cat <<EOF
 Usage: ./install.sh [options]
 
-  --image NAME        Tag for the capsule image this script builds (default: $IMAGE);
-                      the base image is BASE_IMAGE/RUST_IMAGE
+  --image NAME        Tag for the capsule image this script builds (default: $IMAGE)
+                      (env BASE_IMAGE / RUST_IMAGE override the build base images)
   --network NAME      Podman network (default: $NETWORK)
   --rebuild           Rebuild the image even if it exists
   --skip-packages     Do not install Podman/uidmap

@@ -38,8 +38,9 @@ fn gone_or_ok_stderr(success: bool, stderr: &str, what: &str, name: &str) -> Res
 /// How long `Drop`'s synchronous removal may hold its thread.
 const REMOVE_WAIT: Duration = Duration::from_secs(5);
 
-/// How many trailing log lines `logs` asks podman for.
-const LOG_TAIL_LINES: &str = "200";
+/// How many trailing log lines `logs` asks podman for. A number, like `MAX_LOG_BYTES`
+/// below: the call site converts it to the string `podman logs --tail` expects.
+const LOG_TAIL_LINES: u32 = 200;
 /// How many bytes of a container log a failure message may carry.
 const MAX_LOG_BYTES: usize = 16 * 1024;
 

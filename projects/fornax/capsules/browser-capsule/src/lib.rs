@@ -23,7 +23,7 @@
 //! dedicated, single-user host or user. Until one of those is in place, only run this capsule on a
 //! host whose other local accounts are trusted, and do not point it at pages whose session state
 //! belongs to a real user. The `linux-capsule` sidecar port is the contrast: it carries a bearer
-//! token (`capsules/linux-capsule/src/lib.rs`, `LINUX_CAPSULE_TOKEN`).
+//! token (`projects/fornax/capsules/linux-capsule/src/lib.rs`, `LINUX_CAPSULE_TOKEN`).
 
 mod cdp;
 mod podman;
@@ -33,11 +33,19 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 const DEFAULT_IMAGE: &str = "localhost/browser-capsule:1";
+/// Viewport the container is started with, as `WIDTHxHEIGHT` in device pixels
+/// (`--force-device-scale-factor=1`), so screenshot pixel coordinates and [`Input`]
+/// coordinates are the same. The image's own fallback
+/// (`images/browser-capsule/entrypoint.sh`) carries the same value for a `podman run` that
+/// bypasses this crate; they have to be changed together.
 const VIEWPORT: &str = "1280x800";
+/// How many hex characters of a UUID are kept for a container name and for an owner token.
+/// 12 hex digits (48 bits) is plenty to keep concurrent capsules on one host apart while
+/// staying readable in `podman ps` and in the labels.
+const ID_LEN: usize = 12;
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
 /// Upper bound on one readiness probe, so `STARTUP_TIMEOUT` is a bound on `create()`.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
-const PAGE_LOAD_TIMEOUT: Duration = Duration::from_secs(30);
 /// The label every container this crate creates carries, whose value is `true`.
 ///
 /// Like [`OWNER_LABEL`] it is the label's key and not a whole `key=value` pair: the value is
@@ -54,12 +62,12 @@ fn live_tokens() -> &'static Mutex<HashSet<String>> {
 }
 
 fn new_owner() -> String {
-    let token = uuid::Uuid::new_v4().simple().to_string();
-    let token = token[..12].to_string();
+    let id = uuid::Uuid::new_v4().simple().to_string();
+    let token = &id[..ID_LEN];
     live_tokens()
         .lock()
         .expect("lock poisoned")
-        .insert(token.clone());
+        .insert(token.to_string());
     format!("{}:{token}", std::process::id())
 }
 
@@ -122,12 +130,26 @@ pub enum Error {
 
 pub type Result<T> = std::result::Result<T, Error>;
 
+/// One mouse or keyboard event for [`BrowserCapsule::input`].
+///
+/// Coordinates are CSS pixels inside the viewport the capsule was created with
+/// (`VIEWPORT`), i.e. the same pixel grid as the PNG [`BrowserCapsule::screenshot`]
+/// returns (`deviceScaleFactor=1`). The origin is the top-left corner.
 #[derive(Debug, Clone)]
 pub enum Input {
+    /// Move the pointer to `(x, y)` without pressing a button.
     Move { x: i32, y: i32 },
+    /// Click at `(x, y)`. `button` uses the CDP/DOM numbering: `1` left, `2` middle,
+    /// `3` right; any other value is rejected with [`Error::InvalidRequest`].
     Click { x: i32, y: i32, button: u8 },
+    /// Turn the wheel at `(x, y)`. `delta` is counted in wheel clicks (not pixels): a
+    /// positive value scrolls down. The CDP layer multiplies it by 100.
     Scroll { x: i32, y: i32, delta: i32 },
+    /// Press and release one named key. Single characters are inserted as text; longer
+    /// names must be one of the names `cdp::key_def` knows (`Return`, `Tab`, `Left`,
+    /// `F5`, ...). Unknown names are rejected with [`Error::InvalidRequest`].
     Key { key: String },
+    /// Insert `text` as a single `Input.insertText` event (no key events are synthesised).
     Text { text: String },
 }
 
@@ -175,7 +197,7 @@ impl BrowserCapsule {
         let mut last_error = None;
         for _ in 0..PORT_ATTEMPTS {
             let id = uuid::Uuid::new_v4().simple().to_string();
-            let name = format!("browser-capsule-{}", &id[..12]);
+            let name = format!("browser-capsule-{}", &id[..ID_LEN]);
             let port = free_port()?;
             let owner = new_owner();
             let args = build_create_args(&name, image, port, &owner);
@@ -256,19 +278,33 @@ impl BrowserCapsule {
         self.cdp.screenshot().await
     }
 
+    /// Send one input event (a click is one call and synthesises move/press/release
+    /// internally). Coordinates and units are documented on [`Input`].
     pub async fn input(&self, input: Input) -> Result<()> {
         self.cdp.input(input).await
     }
 
     /// Stop and remove the browser container.
+    ///
+    /// The capsule is only marked closed when both steps succeeded. A failed removal
+    /// therefore leaves `closed` false, so [`Drop`] runs `force_remove_blocking` once more
+    /// instead of skipping the cleanup while the container and its host port stay behind.
     pub async fn close(mut self) -> Result<()> {
         let stopped = self.podman.stop(&self.name).await;
         let removed = self.podman.force_remove(&self.name).await;
-        self.closed = true;
+        if close_completed(&stopped, &removed) {
+            self.closed = true;
+        }
         forget_owner(&self.owner);
         stopped?;
         removed
     }
+}
+
+/// Whether `close` may disable the [`Drop`] fallback: only when the container is really
+/// gone (both `podman stop` and `podman rm -f` succeeded, or reported "already gone").
+fn close_completed(stopped: &Result<()>, removed: &Result<()>) -> bool {
+    stopped.is_ok() && removed.is_ok()
 }
 
 impl Drop for BrowserCapsule {
@@ -407,5 +443,22 @@ mod tests {
             "{joined}"
         );
         assert_eq!(args.last().unwrap(), DEFAULT_IMAGE);
+    }
+
+    /// `close` used to set `closed = true` before looking at the two results, so a real
+    /// `podman rm -f` failure turned the `Drop` fallback off and left the container (and
+    /// its published host port) on the host. The decision is a pure function so the
+    /// failing combination is pinned without a podman.
+    #[test]
+    fn close_is_not_marked_closed_when_removal_failed() {
+        assert!(close_completed(&Ok(()), &Ok(())));
+        let removal_failed = Err(Error::Backend("podman rm -f: device busy".into()));
+        assert!(!close_completed(&Ok(()), &removal_failed));
+        let stop_failed = Err(Error::Backend("podman stop: no such container".into()));
+        assert!(!close_completed(&stop_failed, &Ok(())));
+        assert!(!close_completed(
+            &stop_failed,
+            &Err(Error::Backend("x".into()))
+        ));
     }
 }

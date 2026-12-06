@@ -39,7 +39,7 @@ Headless:
 
 ```
 capsules/linux-capsule/
-  Cargo.toml                     # 根 workspace 的成员（依赖版本、Cargo.lock、target/ 都由仓库根统一管）
+  Cargo.toml                     # 根 workspace 的成员（Cargo.lock 与 target/ 由仓库根统一管；依赖版本在本 crate 自己声明）
   src/lib.rs                     # LinuxCapsule / Input / ExecOutput
   src/podman.rs                  # Podman CLI 后端
   src/sidecar_client.rs          # 宿主侧 HTTP 客户端
@@ -66,6 +66,11 @@ cd projects/fornax/capsules/linux-capsule
 4. 创建 Podman 网络 `linux-capsule`；
 5. 用 `images/linux-capsule/Containerfile` 构建 `localhost/linux-capsule:1`（多阶段构建，sidecar 在镜像内编译）；
 6. 跑两个 smoke test：Desktop 的 sidecar 健康检查，以及 Headless 的 `exec` + `upload/download`。
+
+`images/linux-capsule/Containerfile` 的构建上下文里必须同时有 `Cargo.toml` 和**仓库根的**
+`Cargo.lock`（本 crate 没有自己的锁文件）；`install.sh` 会把这些文件组装进临时上下文再
+`podman build`。直接在本目录按文件路径 `podman build` 会在第一个 `COPY Cargo.toml
+Cargo.lock ./` 失败。
 
 常用选项：
 
@@ -238,9 +243,11 @@ async fn main() -> linux_capsule::Result<()> {
 - `desktop()` 默认启动 xterm；`headless()` 默认 `sleep infinity`。`*_with_image*` 构造器可以指定镜像、持久 `/home` 和标签。
   `LinuxCapsuleSpec` 的字段（`mode`/`image`/`app`/`env`/`files`/`screen`/`network`/`ports`/`setup`/
   `startup_timeout`/`settle`/`labels`）全部公开，并且都有对应的 builder
-  （`with_mode`/`with_image`/`with_app`/`with_env`/`with_file`/`with_screen`/`with_port`/
-  `with_setup`/`with_startup_timeout`/`with_settle`/`with_labels`/`with_volume`；`network` 是公开字段，没有
-  同名 builder）；唯一入口是
+  （`with_mode`/`with_image`/`with_network`/`with_app`/`with_env`/`with_file`/`with_screen`/
+  `with_port`/`with_setup`/`with_startup_timeout`/`with_settle`/`with_labels`/`with_volume`）。
+  `with_network` 只设置 `network.name`，`host_access` 仍需直接改字段；`with_volume(host,
+  container)` 可以把宿主目录挂到任意路径，而 `*_with_workspace*` 构造器只是
+  `with_volume(workspace, "/home")` 的简写。唯一入口是
   `LinuxCapsule::create_with_spec(spec).await`。`create()` 会把 `spec.files` 写进 `/config` 并在
   `spec.setup` 存在时等待 sentinel。资源限额（内存/CPU/pids）固定。
 - 镜像同时包含桌面依赖；Headless 运行时不会启动 X，但镜像体积仍然较大。

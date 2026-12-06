@@ -54,7 +54,7 @@
 #
 # Only one of the two sources is live on a host: sshd keeps the first value it
 # obtains for AuthorizedKeysCommand inside a Match block. The fourth-argument
-# form therefore says so in the auth log when $config_dir/keys has entries - a
+# form therefore says so in the auth log when $arche_config_dir/keys has entries - a
 # key added there on such a host would otherwise never be read, and the login it
 # was added for would fail with nothing in the log pointing at the two sources.
 
@@ -69,15 +69,19 @@ user=${1:-}
 key_type=${2:-}
 key=${3:-}
 authorized_keys=${4:-}
-config_dir=${ARCHE_CONFIG_DIR:-/etc/arche}
-mapping=${ARCHE_KEY_MAP:-$config_dir/keys}
+arche_config_dir=${ARCHE_CONFIG_DIR:-/etc/arche}
+mapping=${ARCHE_KEY_MAP:-$arche_config_dir/keys}
 
 # The account sshd runs this command as - AuthorizedKeysCommandUser, a
 # low-privilege account, not the account that owns the key sources. Its own
 # permissions, not the owner's, decide whether any file below can be reached, so
 # the account is named in the messages about that: "which account do I have to
 # give access to" is the question those messages have to answer.
-run_user=$(id -un 2>/dev/null) || run_user=${USER:-unknown}
+#
+# The name is `command_user`, matching `AuthorizedKeysCommandUser` and
+# install-sshd.sh. It is not `service_user` in install.sh (`fornax-arche`, the account
+# Arche itself runs as): this one only has to be able to read the key files.
+command_user=$(id -un 2>/dev/null) || command_user=${USER:-unknown}
 
 # sshd reads only stdout, so anything an operator needs to see has to go
 # elsewhere: stderr when run by hand, the auth log when run by the daemon.
@@ -183,7 +187,7 @@ if [ -n "$authorized_keys" ]; then
     # The two causes are therefore reported together, with the account named, as
     # the one state this process can observe.
     if [ ! -f "$authorized_keys" ] || [ ! -r "$authorized_keys" ]; then
-        warn "cannot serve authorized keys file $authorized_keys: $run_user cannot see it as a regular file it can read. Either the fourth argument does not name the file itself (AuthorizedKeysCommand has to name the authorized_keys file, not the directory that holds it), or $run_user cannot reach it - stat needs search permission on every parent directory and reading needs read permission on the file. install-sshd.sh checks the same two things at install time (the file, and 'runuser -u <AuthorizedKeysCommandUser> -- test -r'), so AuthorizedKeysCommandUser has to be an account that can open this file"
+        warn "cannot serve authorized keys file $authorized_keys: $command_user cannot see it as a regular file it can read. Either the fourth argument does not name the file itself (AuthorizedKeysCommand has to name the authorized_keys file, not the directory that holds it), or $command_user cannot reach it - stat needs search permission on every parent directory and reading needs read permission on the file. install-sshd.sh checks the same two things at install time (the file, and 'runuser -u <AuthorizedKeysCommandUser> -- test -r'), so AuthorizedKeysCommandUser has to be an account that can open this file"
         exit 0
     fi
     # This form serves a ready-made file and never reads the mapping file. Say
@@ -233,15 +237,15 @@ fi
 # -f` cannot see a mapping file this account may not traverse to, and a mapping
 # file under an operator's home (ARCHE_KEY_MAP) is the documented case for that.
 # "No mapping file there" and "not reachable by this account" are reported as the
-# two causes they are; $run_user is the account that has to be given access.
+# two causes they are; $command_user is the account that has to be given access.
 if [ ! -f "$mapping" ] || [ ! -r "$mapping" ]; then
-    warn "cannot read key mapping $mapping: $run_user cannot see it as a regular file it can read. Either no mapping file is there (it has to be the file with one 'type blob repository [mode]' line per key, not the directory that holds it), or $run_user cannot reach it - stat needs search permission on every parent directory and reading needs read permission on the file, and the entries are read with a redirection whose failure sshd discards. Set ARCHE_KEY_MAP to a readable path, or give $run_user access to this one"
+    warn "cannot read key mapping $mapping: $command_user cannot see it as a regular file it can read. Either no mapping file is there (it has to be the file with one 'type blob repository [mode]' line per key, not the directory that holds it), or $command_user cannot reach it - stat needs search permission on every parent directory and reading needs read permission on the file, and the entries are read with a redirection whose failure sshd discards. Set ARCHE_KEY_MAP to a readable path, or give $command_user access to this one"
     exit 0
 fi
 
 # Both ways of naming the repository root are process-level settings: sshd
 # starts this command with its own environment, so there is no per-login way to
-# pass it. install.sh writes the root it created into $config_dir/repos-root;
+# pass it. install.sh writes the root it created into $arche_config_dir/repos-root;
 # ARCHE_REPOS_ROOT overrides that for a host that keeps the root elsewhere.
 # root_source is carried along so a bad value is reported with the place it was
 # read from - an operator who set Environment= in sshd's unit and one with an old
@@ -276,7 +280,7 @@ fi
 # a record it could have seen: stat needs search permission on the directory
 # holding the record, so a record that is there but out of reach would otherwise
 # be read as "never installed" and the built-in default used for it.
-root_file=$config_dir/repos-root
+root_file=$arche_config_dir/repos-root
 repos_root=${ARCHE_REPOS_ROOT:-}
 root_source="ARCHE_REPOS_ROOT"
 if [ -z "$repos_root" ]; then
@@ -290,15 +294,15 @@ if [ -z "$repos_root" ]; then
             warn "$root_file is not a regular file, so the repository root cannot be read from it: install.sh records the root as one line in a regular file and this script reads that file with a redirection; remove it and re-run install.sh, or set ARCHE_REPOS_ROOT to an absolute path"
             exit 0
         fi
-        if [ -d "$config_dir" ] && [ ! -x "$config_dir" ]; then
-            warn "cannot tell whether $root_file records a repository root: $run_user cannot search $config_dir, where install.sh writes that record, so a record that is there would be invisible here; give $run_user search permission on $config_dir and read permission on the record (or set ARCHE_REPOS_ROOT in sshd's environment), because the built-in /srv/arche is only used on a host with no record at all"
+        if [ -d "$arche_config_dir" ] && [ ! -x "$arche_config_dir" ]; then
+            warn "cannot tell whether $root_file records a repository root: $command_user cannot search $arche_config_dir, where install.sh writes that record, so a record that is there would be invisible here; give $command_user search permission on $arche_config_dir and read permission on the record (or set ARCHE_REPOS_ROOT in sshd's environment), because the built-in /srv/arche is only used on a host with no record at all"
             exit 0
         fi
         repos_root=/srv/arche
         root_source="the built-in default"
     else
         if [ ! -r "$root_file" ]; then
-            warn "cannot read $root_file, which records the repository root install.sh installed: $run_user needs read permission on it; re-run install.sh, or set ARCHE_REPOS_ROOT to an absolute path"
+            warn "cannot read $root_file, which records the repository root install.sh installed: $command_user needs read permission on it; re-run install.sh, or set ARCHE_REPOS_ROOT to an absolute path"
             exit 0
         fi
         IFS= read -r repos_root < "$root_file" || true
