@@ -257,8 +257,9 @@ dep_reader_awk="$(cat <<'AWK'
         s = substr(s, 2, length(s) - 2)
       return s
     }
-    # A trailing # starts a comment in a table header, unless it is inside a quoted key such
-    # as the target scope, so the quotes are tracked.
+    # A trailing # starts a comment on any line this reader sees - a table header or a
+    # dependency line, including its continuation lines - unless it is inside quotes (the target
+    # scope of a header, a quoted path, a quoted features element), so the quotes are tracked.
     function uncomment(line,   i, c, quote, out) {
       out = ""
       quote = ""

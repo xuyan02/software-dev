@@ -13,9 +13,10 @@
 # fail (the check then reports `has no entry` instead of `denies`).
 #
 # Both halves of the rule are pinned here: an edge the parser reads must be compared against the
-# layer lists (`layer ... denies ...`), and a layer that names no member it cannot reach must be
-# reported (`layer ... has no entry for workspace member ...`) - the second half is what makes a
-# member's absence from a list a decision rather than a hole.
+# layer lists (`layer ... denies ...`), and a member a layer cannot reach but does not name must be
+# reported (`layer ... has no entry for workspace member ...`) - the check looks at one member at a
+# time, so the second half is what makes each member's absence from a list a decision rather than a
+# hole.
 #
 # The fixture is a temporary directory with hand-written manifests: no dependency is resolved,
 # no lock file is read. This script itself runs only `bash` and the usual coreutils (`mktemp`,
@@ -511,4 +512,5 @@ if (( status != 0 )); then
   exit 1
 fi
 
-echo "scripts/check-deny-coverage.sh: every manifest shape is read and every layer list is compared"
+echo "scripts/check-deny-coverage.sh: every dependency shape the reader lists is read, and every"
+echo "layer list is compared"
