@@ -467,32 +467,47 @@ detailed_design、development、tests）。
   它 `abandon`（池恢复后控制平面会新建一条迭代任务）。
 - 池空：任务保持 InProgress 等待。
 
-任务怎么进入 `Failed`、`retry` 之后从哪继续，三类迭代不一样：
+任务怎么进入 `Failed`、`retry` 之后从哪继续，八份迭代定义（上面七个池迭代加 `design_iteration`）是同一副
+骨架，两条失败出口都成立：
 
-- `design_iteration` / `development_iteration` / `test_iteration` 有失败出口：`verify` 的
-  `blocked_rounds`（`reset_on_retry`）连续三次 `blocked` 后进入 `failed` stage，同时
-  `transition_issue_pool(..., "pooled", ...)` 把本批 Issue 退回池。这条 `failed` stage 的
-  `retry_to: dispatch`，所以 `retry` 从 `dispatch` 开始新一轮，`blocked_rounds` 归零，池内 Issue
-  重新分派。
-- `requirements_iteration` / `interaction_design_iteration` / `visual_design_iteration` /
-  `architecture_design_iteration` / `detailed_design_iteration` 没有 `failed` stage，也没有
-  `blocked_rounds`：它们唯一的失败路径是平台 `failed` 操作，而 `dispatch`、`waiting`、`verify` 都声明了
-  active role（`dispatcher` / `verifier`）、都不声明 `failed` operation，所以这三个 stage 里任一角色发
-  `failed` 都走平台分支，任务 `Failed` 而 stage 不变；`working` 没有 active role，没有角色能在那里报
-  失败。`retry` 因此落在原 stage（没有 `retry_to` 可进）：任务回到 `in_progress`，该 stage 的变量按声明
-  重置（`reset_stage_variables`），并对它求值一次（`Reevaluate`）：
-  - 停在 `verify`：`outcome` 清空，没有转移可用，verifier 重新发 `ready` / `blocked` —— 发 `blocked`
-    回到 `waiting`，池在下一次有新 Issue 时被唤醒；发 `ready` 直接回到 `dispatch`。
-  - 停在 `dispatch`：只有 stage 变量 `attempted` 清空；`no_work` 是 task 变量、没有声明
-    `reset_on_retry`（`definitions/requirements_iteration.json` 顶层的 `vars`），`begin_retried_round`
-    只清 `result` 和声明了 `reset_on_retry` 的 task 变量，所以 `retry` 不回滚它。恢复结果因此由
-    `no_work` 和活动子任务数共同决定：池里仍有活动子任务时按 `count_active_children(...) > 0` 立刻跳到
-    `working` 等它们结束；没有活动子任务时，`no_work` 仍为 true（上一轮发过 `nothing`，之后被
-    `waiting:work_arrived` 唤醒回到 `dispatch` 才失败）就直接按 `no_work` 那条转移进 `waiting`，等控制
-    平面下一次唤醒；只有 `no_work` 为 false 时才留在 `dispatch`，等 dispatcher 重新发 `dispatched` /
-    `nothing`。
-  - 停在 `waiting`：`woken` 清空，求值不产生转移，任务在 `waiting` 等控制平面的
-    `waiting:work_arrived`——此时 state 已不是 `Failed`，`authorize_operation` 不再拒绝。
-  这五个池没有「`retry` 就重新分派」那条捷径。
+- 连续三轮验证阻塞：`verify` 的 `blocked` 操作把 task 变量 `blocked_rounds`（`reset_on_retry: true`，初始
+  0）加一，并按该操作的说明把本批 Issue 退回对应池；`ready` 把它清零。正因为它是 task 变量，累计的轮次
+  能跨 `waiting` / `dispatch` 保留到下一次 `verify`。第三次 `blocked` 时 `verify` 的
+  `blocked_rounds >= 3` 转移先执行 `result = 'failed'`，再进入 `failed` stage。八份定义都声明了这条
+  `failed`：没有 active role、没有 operation、没有 transition，只有 `retry_to: dispatch`；进入它就是置任务
+  `Failed`（`WorkflowStage::is_failure_stage`，`enter_stage` 据此 `set_state(TaskState::Failed)`），stage
+  本身没有别的动作——退回池是 verifier 发 `blocked` 时按该操作的说明做的，不是 `failed` 的动作。
+- 平台 `failed` 操作：`dispatch`、`waiting`、`verify` 都声明了 active role（`dispatcher` / `verifier`）、
+  都不声明 `failed` operation，这三个 stage 里任一活跃角色发 `failed` 都走平台分支，任务 `Failed` 而 stage
+  不变；`working` 没有 active role，没有角色能在那里报失败。
+
+两条出口的 `retry` 共用一套变量语义：`begin_retried_round` 先清 `result` 与声明了 `reset_on_retry` 的
+task 变量（于是 `blocked_rounds` 归零）；随后是 `enter_stage` 按声明重建目标 stage 的变量（有 `retry_to`
+的分支），或 `reset_stage_variables` 就地重建当前 stage 的变量（没有 `retry_to` 的分支）；任务回到
+`in_progress` 后对该 stage 求值一次（`Reevaluate`）。stage 变量是每轮状态（`attempted`、`woken`、
+`outcome` / `ready` / `blocked`，以及七份定义里的 `no_work`），重入即按声明重建，上一轮的残留不会被带进
+新轮；task 变量只有声明了 `reset_on_retry` 的才清。
+
+- 从 `failed` stage `retry`：`retry_to: dispatch`，新一轮从 `dispatch` 开始，`dispatcher` 重新激活。求值
+  时池里仍有活动子任务就按 `count_active_children(...) > 0` 直接进 `working`；否则 `attempted` 与
+  `no_work` 都是 false，没有转移可用，任务停在 `dispatch` 等 dispatcher 重新发 `dispatched` /
+  `nothing`——上一轮退回池的 Issue 正是它这一轮要重新分派的。
+- 平台失败后 `retry`：没有 `retry_to` 可进，落在原 stage，就地重建该 stage 的变量后求值一次：
+  - 停在 `verify`：`outcome` 清空（`development_iteration` 用的是 `ready` / `blocked` 两个 bool），没有转移
+    可用，verifier 重新发 `ready` / `blocked`——发 `blocked` 回到 `waiting`，池在下一次有新 Issue 时被唤醒；
+    发 `ready` 直接回到 `dispatch`。
+  - 停在 `dispatch`：`attempted` 与 `no_work` 都是 stage 变量，重建后都是 false，没有转移可用，任务留在
+    `dispatch` 等 dispatcher 重新发 `dispatched` / `nothing`。唯一的例外是 `test_iteration`：它的 `no_work`
+    声明在顶层 task `vars`、没有 `reset_on_retry`（`definitions/test_iteration.json`），`retry` 不清它；若
+    上一轮发过 `nothing`，求值会立刻按 `no_work` 那条转移进 `waiting`。
+  - 停在 `waiting`：`woken` 清空，求值不产生转移，任务在 `waiting` 等控制平面的 `waiting:work_arrived`
+    ——此时 state 已不是 `Failed`，`authorize_operation` 不再拒绝。
+
+八份定义除上述共同骨架外只在这些细节上有别：`development_iteration` 的 `verify` 用 `blocked` 而非 `outcome`
+判阻塞；`test_iteration` 的 `no_work` 是 task 变量（见上）；`interaction_design_iteration` /
+`visual_design_iteration` 的 `waiting` 多一条 `woken and count_active_children(...) > 0 → working`；
+`development_iteration` / `test_iteration` 的 `dispatch` 多一条
+`attempted and count_active_children(...) > 0 → working`。失败出口与 `retry` 语义在八份定义里没有差别：
+没有哪个池缺少 `failed` 出口或 `blocked_rounds` 预算。
 
 控制平面监听 `foundry_issue_changes`，并提供 30 秒对账作为通知丢失的兜底。
