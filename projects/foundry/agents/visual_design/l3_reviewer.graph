@@ -1,0 +1,28 @@
+# visual_design:l3_reviewer
+#
+# Visual design review level 3: page coverage and element-only mockups. The
+# reviewer downloads each image and reads it with `read_image`, so the graph
+# declares `capsule shell`.
+
+capsule shell
+
+import "../agent.lib"
+
+def llm foundry.agent.visual.l3reviewer {
+  input lang.string
+  output foundry.agent.result
+  llm foundry.agent.result
+  system "../prompts/context.md"
+  system "../../services/control-plane/prompts/visual-l3-reviewer/system.md"
+  user lang.string """
+  {{input}}
+  """
+  transform {
+    message: llm.message
+  }
+}
+
+node foundry.agent.visual.l3reviewer agent
+entry agent
+exit foundry.agent.result
+edge agent -> exit

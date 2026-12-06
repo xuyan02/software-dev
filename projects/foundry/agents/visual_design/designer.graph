@@ -1,0 +1,29 @@
+# visual_design:designer
+#
+# Visual design: draw one PNG mockup per visible interaction element with Python +
+# Pillow and upload it to the element. The role prompt runs `python3` through
+# `shell` and must look at every image with `read_image`, so the graph declares
+# `capsule shell`.
+
+capsule shell
+
+import "../agent.lib"
+
+def llm foundry.agent.visual.designer {
+  input lang.string
+  output foundry.agent.result
+  llm foundry.agent.result
+  system "../prompts/context.md"
+  system "../../services/control-plane/prompts/visual-designer/system.md"
+  user lang.string """
+  {{input}}
+  """
+  transform {
+    message: llm.message
+  }
+}
+
+node foundry.agent.visual.designer agent
+entry agent
+exit foundry.agent.result
+edge agent -> exit

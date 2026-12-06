@@ -2515,6 +2515,182 @@ mod tests {
         }
     }
 
+    /// The prompt files a role graph declares with `system "..."`, resolved the
+    /// way `graph-lang` resolves them: relative to the graph file. Inline
+    /// `system """..."""` text has no file to check and no shipped graph uses
+    /// it.
+    fn graph_prompt_files(graph: &Path) -> Vec<PathBuf> {
+        let Ok(source) = std::fs::read_to_string(graph) else {
+            return Vec::new();
+        };
+        let Some(dir) = graph.parent() else {
+            return Vec::new();
+        };
+        source
+            .lines()
+            .filter_map(|line| {
+                let rest = line.trim().strip_prefix("system \"")?;
+                Some(dir.join(rest.strip_suffix('"')?))
+            })
+            .collect()
+    }
+
+    /// The control-plane prompt shipped for a role, found by the directory
+    /// naming the platform already uses (`visual-l2-reviewer`,
+    /// `integration-test-l2`, ...). A role without a graph has no `system` lines
+    /// to read, and that is exactly the case this scan has to catch, so the
+    /// directory convention is the fallback.
+    fn shipped_role_prompt(foundry: &Path, workflow: &str, role: &str) -> Option<PathBuf> {
+        let prompts = foundry.join("services/control-plane/prompts");
+        if workflow == "integration_test" {
+            if let Some(level) = role.strip_prefix("test_l") {
+                return Some(prompts.join(format!("integration-test-l{level}/system.md")));
+            }
+            if role == "finalizer" {
+                return Some(foundry.join("agents/prompts/integration_test_finalizer.md"));
+            }
+            return None;
+        }
+        let stage = match workflow {
+            "requirement_design" => "requirement",
+            "interaction_design" => "interaction",
+            "visual_design" => "visual",
+            "architecture_design" => "architecture",
+            "detailed_design" => "detail",
+            "code_develop" => "code",
+            _ => return None,
+        };
+        let suffix = if role == "designer" {
+            "designer".to_string()
+        } else {
+            let level = role.strip_prefix('l')?.strip_suffix("_reviewer")?;
+            format!("l{level}-reviewer")
+        };
+        Some(prompts.join(format!("{stage}-{suffix}/system.md")))
+    }
+
+    /// The skills a role composes. The shipped docs pin `test-execution` to the
+    /// product verification roles; every other role's skill list lives in the
+    /// platform's agent definition, which this repository does not write.
+    fn role_skills(workflow: &str) -> &'static [&'static str] {
+        match workflow {
+            "integration_test" => &["test-execution"],
+            _ => &[],
+        }
+    }
+
+    /// The complement of `every_role_graph_gets_the_capsule_tools_its_capsules_declare`:
+    /// that test starts from a graph's capsule declarations, this one starts from
+    /// the shipped instructions. A role told to use `shell` or `read_image` must
+    /// have a graph and that graph must declare `capsule shell`; otherwise
+    /// `build_tools` registers neither tool and
+    /// `reconcile_platform_agent_definitions` disables the role, which is the
+    /// broken chain the product and visual review prompts ran into.
+    #[tokio::test]
+    async fn roles_whose_instructions_need_a_shell_declare_capsule_shell() {
+        use foundry_domain::{RoleKind, TaskWorkflow};
+
+        let foundry =
+            std::fs::canonicalize(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../.."))
+                .expect("resolve the foundry checkout");
+        let agents = foundry.join("agents");
+        let display = |path: &Path| {
+            let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+            path.strip_prefix(&foundry)
+                .unwrap_or(&path)
+                .display()
+                .to_string()
+        };
+
+        let mut checked = Vec::new();
+        let mut failures = Vec::new();
+        for workflow in foundry_domain::builtin_workflows() {
+            let id = workflow.id();
+            for role in &workflow.body_ref().roles {
+                if role.kind != RoleKind::Agent {
+                    continue;
+                }
+                let graph = agents.join(id).join(format!("{}.graph", role.name));
+                let mut sources: Vec<(String, String)> = Vec::new();
+                for path in graph_prompt_files(&graph) {
+                    if let Ok(text) = std::fs::read_to_string(&path) {
+                        sources.push((display(&path), text));
+                    }
+                }
+                if let Some(path) = shipped_role_prompt(&foundry, id, &role.name) {
+                    let text = std::fs::read_to_string(&path)
+                        .unwrap_or_else(|error| panic!("read {}: {error}", path.display()));
+                    sources.push((display(&path), text));
+                }
+                for skill_id in role_skills(id) {
+                    let skill = foundry_agent_runtime::skills::skill(skill_id)
+                        .unwrap_or_else(|| panic!("{id}: no shipped skill {skill_id}"));
+                    sources.push((format!("skills/{}", skill.id), skill.prompt.to_string()));
+                }
+                sources.sort();
+                sources.dedup();
+
+                let mut triggers = Vec::new();
+                for (label, text) in &sources {
+                    let names = tool_names_in_markdown(text);
+                    for name in ["shell", "read_image"] {
+                        if names.contains(name) {
+                            triggers.push(format!("{label} names `{name}`"));
+                        }
+                    }
+                }
+                triggers.sort();
+                triggers.dedup();
+                if triggers.is_empty() {
+                    continue;
+                }
+
+                let needed_by = triggers.join(", ");
+                if !graph.is_file() {
+                    failures.push(format!(
+                        "{id}:{}: missing {} (needed by {needed_by})",
+                        role.name,
+                        display(&graph)
+                    ));
+                    continue;
+                }
+                let capsules = foundry_agent_runtime::graph_runtime::graph_capsules(&graph)
+                    .await
+                    .unwrap_or_else(|error| panic!("read {}: {error}", graph.display()));
+                if !capsules.contains(&graph_lang::def::CapsuleKind::Shell) {
+                    failures.push(format!(
+                        "{id}:{}: {} does not declare `capsule shell` (needed by {needed_by})",
+                        role.name,
+                        display(&graph)
+                    ));
+                    continue;
+                }
+                checked.push(format!("{id}:{}", role.name));
+            }
+        }
+
+        assert!(
+            failures.is_empty(),
+            "roles whose instructions use `shell`/`read_image` but whose graph is missing or \
+             does not declare `capsule shell`:\n{}",
+            failures.join("\n")
+        );
+        for role in [
+            "integration_test:test_l2",
+            "integration_test:test_l3",
+            "integration_test:test_l4",
+            "integration_test:test_l5",
+            "integration_test:finalizer",
+            "visual_design:designer",
+            "visual_design:l2_reviewer",
+        ] {
+            assert!(
+                checked.iter().any(|name| name == role),
+                "the scan no longer finds {role} by its instructions: {checked:?}"
+            );
+        }
+    }
+
     fn graph_files(dir: &Path, files: &mut Vec<PathBuf>) {
         for entry in
             std::fs::read_dir(dir).unwrap_or_else(|error| panic!("read {}: {error}", dir.display()))

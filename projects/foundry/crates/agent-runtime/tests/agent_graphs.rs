@@ -49,7 +49,36 @@ async fn every_agent_graph_builds() {
     graph_files(&root, &mut paths);
     paths.sort();
 
-    assert_eq!(paths.len(), 13, "every current-task role needs a graph");
+    assert_eq!(paths.len(), 31, "every current-task role needs a graph");
+
+    // The roles whose shipped instructions call `shell`/`read_image` declare
+    // `capsule shell`; the agentd test
+    // `roles_whose_instructions_need_a_shell_declare_capsule_shell` pins the
+    // other direction (an instruction that needs a shell must not lose the
+    // declaration).
+    let shell_graphs: &[&str] = &[
+        "code_develop/task_developer.graph",
+        "code_develop/resolver.graph",
+        "development_iteration/inspector.graph",
+        "requirement_design/designer.graph",
+        "visual_design/designer.graph",
+        "visual_design/l2_reviewer.graph",
+        "visual_design/l3_reviewer.graph",
+        "visual_design/l4_reviewer.graph",
+        "visual_design/l5_reviewer.graph",
+        "architecture_design/l3_reviewer.graph",
+        "architecture_design/l4_reviewer.graph",
+        "architecture_design/l5_reviewer.graph",
+        "detailed_design/l2_reviewer.graph",
+        "detailed_design/l3_reviewer.graph",
+        "detailed_design/l4_reviewer.graph",
+        "detailed_design/l5_reviewer.graph",
+        "integration_test/test_l2.graph",
+        "integration_test/test_l3.graph",
+        "integration_test/test_l4.graph",
+        "integration_test/test_l5.graph",
+        "integration_test/finalizer.graph",
+    ];
 
     let builder = GraphBuilder::new(Arc::new(FileGraphRegistry::new()));
 
@@ -59,9 +88,8 @@ async fn every_agent_graph_builds() {
             .await
             .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
 
-        let expected_shell = path.ends_with("code_develop/task_developer.graph")
-            || path.ends_with("code_develop/resolver.graph")
-            || path.ends_with("development_iteration/inspector.graph");
+        let relative = path.strip_prefix(&root).unwrap_or(path).to_string_lossy();
+        let expected_shell = shell_graphs.contains(&relative.as_ref());
         assert_eq!(
             graph.capsules().contains(&CapsuleKind::Shell),
             expected_shell,

@@ -25,6 +25,24 @@ instructions come from the files.
 | `code_review_l2_full:reviewer` | `code_review_l2_full/reviewer.graph` | — |
 | `code_review_l3_full:reviewer` | `code_review_l3_full/reviewer.graph` | — |
 | `code_review_l4_full:reviewer` | `code_review_l4_full/reviewer.graph` | — |
+| `requirement_design:designer` | `requirement_design/designer.graph` | `shell` |
+| `visual_design:designer` | `visual_design/designer.graph` | `shell` |
+| `visual_design:l2_reviewer` | `visual_design/l2_reviewer.graph` | `shell` |
+| `visual_design:l3_reviewer` | `visual_design/l3_reviewer.graph` | `shell` |
+| `visual_design:l4_reviewer` | `visual_design/l4_reviewer.graph` | `shell` |
+| `visual_design:l5_reviewer` | `visual_design/l5_reviewer.graph` | `shell` |
+| `architecture_design:l3_reviewer` | `architecture_design/l3_reviewer.graph` | `shell` |
+| `architecture_design:l4_reviewer` | `architecture_design/l4_reviewer.graph` | `shell` |
+| `architecture_design:l5_reviewer` | `architecture_design/l5_reviewer.graph` | `shell` |
+| `detailed_design:l2_reviewer` | `detailed_design/l2_reviewer.graph` | `shell` |
+| `detailed_design:l3_reviewer` | `detailed_design/l3_reviewer.graph` | `shell` |
+| `detailed_design:l4_reviewer` | `detailed_design/l4_reviewer.graph` | `shell` |
+| `detailed_design:l5_reviewer` | `detailed_design/l5_reviewer.graph` | `shell` |
+| `integration_test:test_l2` | `integration_test/test_l2.graph` | `shell` |
+| `integration_test:test_l3` | `integration_test/test_l3.graph` | `shell` |
+| `integration_test:test_l4` | `integration_test/test_l4.graph` | `shell` |
+| `integration_test:test_l5` | `integration_test/test_l5.graph` | `shell` |
+| `integration_test:finalizer` | `integration_test/finalizer.graph` | `shell` |
 
 `agent-runtime/tests/agent_graphs.rs` builds every file, so a malformed graph
 fails the test suite.

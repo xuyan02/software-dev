@@ -1,0 +1,28 @@
+# architecture_design:l4_reviewer
+#
+# Architecture design review level 4: completeness. The reviewer reads the full
+# design with `shell` (one call returns only the first 64 KiB), so the graph
+# declares `capsule shell`.
+
+capsule shell
+
+import "../agent.lib"
+
+def llm foundry.agent.architecture.l4reviewer {
+  input lang.string
+  output foundry.agent.result
+  llm foundry.agent.result
+  system "../prompts/context.md"
+  system "../../services/control-plane/prompts/architecture-l4-reviewer/system.md"
+  user lang.string """
+  {{input}}
+  """
+  transform {
+    message: llm.message
+  }
+}
+
+node foundry.agent.architecture.l4reviewer agent
+entry agent
+exit foundry.agent.result
+edge agent -> exit

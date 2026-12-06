@@ -1,0 +1,28 @@
+# integration_test:test_l4
+#
+# Integration test level 4: every promised function and error path. The role
+# prompt drives the product through `shell` (and the service capsule tools) and
+# reads screenshots with `read_image`, so the graph declares `capsule shell`.
+
+capsule shell
+
+import "../agent.lib"
+
+def llm foundry.agent.integrationtest.testl4 {
+  input lang.string
+  output foundry.agent.result
+  llm foundry.agent.result
+  system "../prompts/context.md"
+  system "../../services/control-plane/prompts/integration-test-l4/system.md"
+  user lang.string """
+  {{input}}
+  """
+  transform {
+    message: llm.message
+  }
+}
+
+node foundry.agent.integrationtest.testl4 agent
+entry agent
+exit foundry.agent.result
+edge agent -> exit

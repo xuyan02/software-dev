@@ -1,0 +1,28 @@
+# detailed_design:l3_reviewer
+#
+# Detailed design review level 3: main-path coverage. The reviewer reads the full
+# design and the branch comments with `shell` (one call returns only the first
+# 64 KiB), so the graph declares `capsule shell`.
+
+capsule shell
+
+import "../agent.lib"
+
+def llm foundry.agent.detail.l3reviewer {
+  input lang.string
+  output foundry.agent.result
+  llm foundry.agent.result
+  system "../prompts/context.md"
+  system "../../services/control-plane/prompts/detail-l3-reviewer/system.md"
+  user lang.string """
+  {{input}}
+  """
+  transform {
+    message: llm.message
+  }
+}
+
+node foundry.agent.detail.l3reviewer agent
+entry agent
+exit foundry.agent.result
+edge agent -> exit
