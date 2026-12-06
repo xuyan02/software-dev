@@ -1395,6 +1395,82 @@ async fn insert_thread_rejects_a_missing_project() {
     );
 }
 
+/// The memory adapter's `insert_thread_rejects_a_duplicate_comment_id`: `git_review_comments.id`
+/// is the primary key, so the second `insert_thread` - two rows in one transaction - writes its
+/// thread and then hits the unique violation on the comment, and the uncommitted transaction
+/// rolls the thread back with it. The refused call has to leave the first thread and its comment
+/// exactly as they were stored, the visible state the memory adapter reaches by checking the id
+/// before it writes either row.
+#[tokio::test]
+async fn insert_thread_rejects_a_duplicate_comment_id() {
+    let Some(store) = test_store().await else {
+        eprintln!("TEST_DATABASE_URL is unset; skipping Postgres integration test");
+        return;
+    };
+
+    let (owner, project, request) = project_with_request(&store, "thread-dup").await;
+    let now = OffsetDateTime::now_utc();
+    let first_thread = GitReviewThreadDAO {
+        id: Uuid::now_v7(),
+        project_id: project.id,
+        merge_request_id: request.id,
+        anchor_commit: request.head_commit.clone(),
+        anchor: GitReviewAnchor::General,
+        status: GitReviewThreadStatus::Open,
+        author_kind: owner.kind.as_str().to_string(),
+        author_id: owner.id,
+        blocking: false,
+        created_at: now,
+        resolved_by: None,
+        resolved_at: None,
+        resolution: None,
+    };
+    let first_comment = GitReviewCommentDAO {
+        id: Uuid::now_v7(),
+        project_id: project.id,
+        merge_request_id: request.id,
+        thread_id: first_thread.id,
+        author_kind: owner.kind.as_str().to_string(),
+        author_id: owner.id,
+        body: "first comment".to_string(),
+        created_at: now,
+    };
+    GitMergeRequestRepository::insert_thread(&store, &first_thread, &first_comment)
+        .await
+        .unwrap();
+
+    let second_thread = GitReviewThreadDAO {
+        id: Uuid::now_v7(),
+        ..first_thread.clone()
+    };
+    let second_comment = GitReviewCommentDAO {
+        id: first_comment.id,
+        thread_id: second_thread.id,
+        body: "overwrite the first comment".to_string(),
+        ..first_comment.clone()
+    };
+
+    assert!(matches!(
+        GitMergeRequestRepository::insert_thread(&store, &second_thread, &second_comment).await,
+        Err(RepoError::Duplicate(_))
+    ));
+
+    let threads = GitMergeRequestRepository::threads(&store, project.id, request.id)
+        .await
+        .unwrap();
+    assert_eq!(threads.len(), 1, "the refused thread must not be stored");
+    assert_eq!(threads[0].id, first_thread.id);
+    let comments = GitMergeRequestRepository::comments(&store, project.id, request.id)
+        .await
+        .unwrap();
+    assert_eq!(comments.len(), 1, "the refused comment must not add a row");
+    assert_eq!(comments[0].id, first_comment.id);
+    assert_eq!(
+        comments[0].body, "first comment",
+        "the stored comment must keep its body"
+    );
+}
+
 /// The memory adapter's `check_and_diff_writes_reject_a_missing_project`: the checks and the
 /// diff cascade from the request and from the project, so a check or a diff naming a project
 /// that is not there is `NotFound` in both backends.
