@@ -1,8 +1,17 @@
 #[derive(Debug, thiserror::Error)]
 pub enum ValueError {
+    /// The path text was rejected by [`crate::Path::parse`].
+    ///
+    /// The payload is the whole input as it was handed in, trimmed, not the segment that failed:
+    /// the grammar is checked per segment and an empty segment (``a..b``) or an illegal one
+    /// (``a.1b``) rejects the path as a whole, so a caller pointing back at user input has the
+    /// original text to show.
     #[error("invalid path: {0}")]
     InvalidPath(String),
 
+    /// A number this crate cannot put in JSON: JSON numbers are finite, so a NaN or an
+    /// infinity has no JSON form and [`crate::Value::to_json`] fails instead of writing a
+    /// value that no JSON reader would read back as the same number.
     #[error("number is not finite")]
     NonFiniteNumber,
 

@@ -203,7 +203,23 @@ enum ServedStep {
     Served(Option<CommitHash>),
 }
 
-type CodeTypeOwner = (String, &'static str, SymbolHash, SymbolHash, String);
+/// Where a new code type goes: the object list it is appended to and the fields that name it in
+/// its record. A struct and not a tuple because two of the five fields have the same type and
+/// the rest read alike at a call site: swapped positions would compile and only show up as a
+/// type in the wrong list or a child under the wrong owner.
+struct CodeTypeOwner {
+    /// qname of the object that owns the list: the parent, or the namespace when the type has
+    /// no parent.
+    owner_qname: String,
+    /// The list field of the owner's record the new type is appended to.
+    field: &'static str,
+    /// SymbolHash of the parent object; `SymbolHash::ZERO` when the owner is a namespace.
+    parent: SymbolHash,
+    /// SymbolHash of the namespace object; `SymbolHash::ZERO` when the owner is a parent.
+    namespace: SymbolHash,
+    /// The qname the new type's object is stored and listed under.
+    qname_text: String,
+}
 
 /// What a caller hands to [`Repository::write_snapshot`].
 ///
@@ -459,12 +475,29 @@ impl std::fmt::Display for NoSuchRepository {
 
 impl std::error::Error for NoSuchRepository {}
 
+/// How a documented field of a design object is represented.
+///
+/// This is the vocabulary of the field table in this module (`doc_field_kind`): a caller that
+/// reads or writes one documented field asks which kind it is, and then uses the matching
+/// representation - a child document object for [`DocFieldKind::List`],
+/// [`DocFieldKind::ParagraphList`] and [`DocFieldKind::Mermaid`], the scalar text on the object
+/// itself for [`DocFieldKind::Text`], and the inline topic list on the object itself for
+/// [`DocFieldKind::TopicList`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DocFieldKind {
+    /// Scalar text stored on the object itself (for example `position`); it has no document
+    /// object of its own.
     Text,
+    /// An ordered list of text items, stored as a `DocumentList` whose items are document texts.
     List,
+    /// Paragraph text, stored as a `DocumentParagraphList` of document texts.
     ParagraphList,
+    /// An inline `TopicList` on the object itself: titled sections, each with a paragraph body
+    /// and an optional image (for example `usage`). It has no document container, which is why
+    /// this kind cannot be written through the document-container path.
     TopicList,
+    /// A `DocumentMermaid` diagram. No field of the current table has this kind; the variant is
+    /// part of the vocabulary the table is written in.
     Mermaid,
 }
 
@@ -5265,8 +5298,13 @@ impl Repository {
         name: &str,
     ) -> Result<(SymbolHash, ObjectHash)> {
         validate_local_name(name)?;
-        let (owner_qname, field, parent, namespace, qname_text) =
-            self.code_type_owner(parent_qname, namespace_qname, name, "types")?;
+        let CodeTypeOwner {
+            owner_qname,
+            field,
+            parent,
+            namespace,
+            qname_text,
+        } = self.code_type_owner(parent_qname, namespace_qname, name, "types")?;
         let mut snapshot = self.editable_worktree_snapshot()?;
         if snapshot.get(SymbolHash::of(&qname_text)).is_some() {
             bail!("object {qname_text} already exists");
@@ -5319,13 +5357,13 @@ impl Repository {
         if let Some(parent) = parent_qname {
             let parent_symbol = self.intern(parent)?;
             self.require_container(parent, parent_symbol, inner_field, "code type")?;
-            Ok((
-                parent.to_owned(),
-                inner_field,
-                parent_symbol,
-                SymbolHash::ZERO,
-                format!("{parent}/{name}"),
-            ))
+            Ok(CodeTypeOwner {
+                owner_qname: parent.to_owned(),
+                field: inner_field,
+                parent: parent_symbol,
+                namespace: SymbolHash::ZERO,
+                qname_text: format!("{parent}/{name}"),
+            })
         } else if let Some(namespace) = namespace_qname {
             let namespace_symbol = self.intern(namespace)?;
             self.require_kind(
@@ -5334,13 +5372,13 @@ impl Repository {
                 |object| matches!(object, Object::TechnicalNamespace(_)),
                 "a technical namespace",
             )?;
-            Ok((
-                namespace.to_owned(),
-                "entities",
-                SymbolHash::ZERO,
-                namespace_symbol,
-                format!("{namespace}/{name}"),
-            ))
+            Ok(CodeTypeOwner {
+                owner_qname: namespace.to_owned(),
+                field: "entities",
+                parent: SymbolHash::ZERO,
+                namespace: namespace_symbol,
+                qname_text: format!("{namespace}/{name}"),
+            })
         } else {
             bail!("code type requires --parent or --namespace")
         }
@@ -5406,8 +5444,13 @@ impl Repository {
         name: &str,
     ) -> Result<(SymbolHash, ObjectHash)> {
         validate_local_name(name)?;
-        let (owner_qname, field, parent, namespace, qname_text) =
-            self.code_type_owner(parent_qname, namespace_qname, name, "types")?;
+        let CodeTypeOwner {
+            owner_qname,
+            field,
+            parent,
+            namespace,
+            qname_text,
+        } = self.code_type_owner(parent_qname, namespace_qname, name, "types")?;
         let mut snapshot = self.editable_worktree_snapshot()?;
         if snapshot.get(SymbolHash::of(&qname_text)).is_some() {
             bail!("object {qname_text} already exists");
@@ -5443,8 +5486,13 @@ impl Repository {
         name: &str,
     ) -> Result<(SymbolHash, ObjectHash)> {
         validate_local_name(name)?;
-        let (owner_qname, field, parent, namespace, qname_text) =
-            self.code_type_owner(parent_qname, namespace_qname, name, "types")?;
+        let CodeTypeOwner {
+            owner_qname,
+            field,
+            parent,
+            namespace,
+            qname_text,
+        } = self.code_type_owner(parent_qname, namespace_qname, name, "types")?;
         let mut snapshot = self.editable_worktree_snapshot()?;
         if snapshot.get(SymbolHash::of(&qname_text)).is_some() {
             bail!("object {qname_text} already exists");
@@ -5476,8 +5524,13 @@ impl Repository {
         name: &str,
     ) -> Result<(SymbolHash, ObjectHash)> {
         validate_local_name(name)?;
-        let (owner_qname, field, parent, namespace, qname_text) =
-            self.code_type_owner(parent_qname, namespace_qname, name, "types")?;
+        let CodeTypeOwner {
+            owner_qname,
+            field,
+            parent,
+            namespace,
+            qname_text,
+        } = self.code_type_owner(parent_qname, namespace_qname, name, "types")?;
         let mut snapshot = self.editable_worktree_snapshot()?;
         if snapshot.get(SymbolHash::of(&qname_text)).is_some() {
             bail!("object {qname_text} already exists");
@@ -5517,8 +5570,13 @@ impl Repository {
         name: &str,
     ) -> Result<(SymbolHash, ObjectHash)> {
         validate_local_name(name)?;
-        let (owner_qname, field, parent, namespace, qname_text) =
-            self.code_type_owner(parent_qname, namespace_qname, name, "types")?;
+        let CodeTypeOwner {
+            owner_qname,
+            field,
+            parent,
+            namespace,
+            qname_text,
+        } = self.code_type_owner(parent_qname, namespace_qname, name, "types")?;
         let mut snapshot = self.editable_worktree_snapshot()?;
         if snapshot.get(SymbolHash::of(&qname_text)).is_some() {
             bail!("object {qname_text} already exists");

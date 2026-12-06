@@ -83,13 +83,22 @@ impl Value {
                         // Turning it into an `f64` silently rounded the number and
                         // changed its type, so `to_json` could never reproduce the
                         // input. `from_json` is the persistence boundary for this
-                        // crate (`template-core`, Arche JSON fields), so an integer
+                        // crate: `template-core` renders templates through it, and
+                        // Arche's JSON fields are a planned consumer (no crate under
+                        // `projects/arche` depends on `data-core` yet). An integer
                         // that does not fit is an error, not another number.
                         Err(_) => Err(ValueError::IntegerOutOfRange(value)),
                     };
                 }
                 if let Some(value) = number.as_f64() {
-                    return Ok(Value::number(value));
+                    // Keep the float even when it is integral: `Value::number` normalizes `1.0`
+                    // to the integer `1`, and `to_json` would then write `1` where the input
+                    // held `1.0` - two different JSON numbers. This is the same fidelity rule
+                    // that refuses a `u64` above `i64::MAX`: a boundary may not change the
+                    // value it carries. Equality and hashing still treat an integral float and
+                    // the integer it denotes as the same number (`value/eq.rs`), so keeping
+                    // the representation does not change what the value is.
+                    return Ok(Value::heap(HeapKind::Float(value)));
                 }
                 Err(ValueError::NonFiniteNumber)
             }

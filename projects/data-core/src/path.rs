@@ -21,9 +21,19 @@ pub struct Path {
     segments: Box<[PathSegment]>,
 }
 
+/// One step of a [`Path`]: an object member or an array element.
+///
+/// The two are never inferred from the text when a path is read: a [`PathSegment::Index`]
+/// addresses an array element by position, a [`PathSegment::Key`] an object member by its exact
+/// key - whatever characters that key contains. An all-digit object key such as `"0"` is a
+/// `Key` when built by [`Path::key`] or [`Path::from_segments`], while the text `0` parsed by
+/// [`Path::parse`] is an `Index`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PathSegment {
+    /// An object member, addressed by its exact key (it may contain `.`, `-`, non-ASCII text
+    /// or be all digits).
     Key(Box<str>),
+    /// An array element, addressed by position.
     Index(usize),
 }
 
@@ -58,6 +68,8 @@ impl Path {
         })
     }
 
+    /// The segments in the order they are read: the first is looked up in the value itself,
+    /// the next in the child the first one selected, and so on.
     pub fn segments(&self) -> &[PathSegment] {
         &self.segments
     }
@@ -89,6 +101,11 @@ impl Path {
     }
 }
 
+/// Render the segments separated by dots.
+///
+/// The output is meant for people: a key and an index with the same text render identically, so
+/// the result cannot be parsed back into the same path in general - `Path::key("0")` and
+/// `Path::parse("0")` both print `0` while addressing an object key and an array element.
 impl fmt::Display for Path {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         for (index, segment) in self.segments.iter().enumerate() {

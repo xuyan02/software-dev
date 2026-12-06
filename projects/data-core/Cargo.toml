@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
-description = "A compact, arena-backed JSON-like data store"
+description = "A compact, reference-counted JavaScript-like value store"
 
 # Member of the repository workspace at the repository root: one Cargo.lock and
 # one target/ directory, and `cargo fmt/clippy/test --workspace` covers it. Every

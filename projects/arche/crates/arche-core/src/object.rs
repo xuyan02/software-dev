@@ -418,45 +418,45 @@ pub struct InteractionRoot {
     qname: SymbolHash,
     name: SymbolHash,
     parent: SymbolHash, // Root qname
-    system: ObjectHash,
-    flow: ObjectHash,
+    system: ObjectHash, // InteractionSystemRoot
+    flow: ObjectHash,   // InteractionFlowRoot
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct InteractionSystemRoot {
     qname: SymbolHash,
     name: SymbolHash,
-    parent: SymbolHash,
-    systems: Vec<ObjectHash>,
+    parent: SymbolHash,       // InteractionRoot qname
+    systems: Vec<ObjectHash>, // InteractionSystem
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct InteractionFlowRoot {
     qname: SymbolHash,
     name: SymbolHash,
-    parent: SymbolHash,
-    directories: Vec<ObjectHash>,
-    flows: Vec<ObjectHash>,
+    parent: SymbolHash,           // InteractionRoot qname
+    directories: Vec<ObjectHash>, // InteractionFlowDirectory
+    flows: Vec<ObjectHash>,       // InteractionFlow
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct InteractionFlowDirectory {
     qname: SymbolHash,
     name: SymbolHash,
-    parent: SymbolHash,
-    directories: Vec<ObjectHash>,
-    flows: Vec<ObjectHash>,
+    parent: SymbolHash, // InteractionFlowRoot or InteractionFlowDirectory qname
+    directories: Vec<ObjectHash>, // InteractionFlowDirectory
+    flows: Vec<ObjectHash>, // InteractionFlow
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct InteractionSystem {
     qname: SymbolHash,
     name: SymbolHash,
-    parent: SymbolHash,
-    requirement_system: SymbolHash,
+    parent: SymbolHash,             // InteractionSystemRoot qname
+    requirement_system: SymbolHash, // RequirementSystem qname
     medium: u8,
-    top_level: Vec<ObjectHash>,
-    entry: SymbolHash,
+    top_level: Vec<ObjectHash>, // InteractionElement
+    entry: SymbolHash,          // InteractionElement qname
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -645,11 +645,11 @@ pub struct CommandParameter {
 pub struct InteractionElementCommon {
     qname: SymbolHash,
     name: SymbolHash,
-    parent: SymbolHash,
+    parent: SymbolHash, // InteractionSystem or InteractionElement qname
     display_name: String,
     position: String,
     notes: Vec<String>,
-    children: Vec<ObjectHash>,
+    children: Vec<ObjectHash>, // InteractionElement
     ui_mockups: TopicList,
 }
 
@@ -1026,9 +1026,9 @@ impl InteractionElement {
 pub struct InteractionFlow {
     qname: SymbolHash,
     name: SymbolHash,
-    parent: SymbolHash,
-    function: SymbolHash,
-    elements: Vec<ObjectHash>,
+    parent: SymbolHash,   // InteractionFlowRoot or InteractionFlowDirectory qname
+    function: SymbolHash, // RequirementFunction qname
+    elements: Vec<ObjectHash>, // InteractionElement
     description: String,
 }
 

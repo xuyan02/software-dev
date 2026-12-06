@@ -123,7 +123,9 @@ impl std::hash::Hash for Value {
                 2u8.hash(state);
                 match f64_to_i64_exact(value) {
                     Some(integer) => integer.hash(state),
-                    None if value.is_nan() => value.to_bits().hash(state),
+                    // Everything else - NaN included - hashes by bits: an integral float hashes
+                    // as the integer it equals, and every other float (including a NaN) as the
+                    // bytes `PartialEq` compares.
                     None => value.to_bits().hash(state),
                 }
             }

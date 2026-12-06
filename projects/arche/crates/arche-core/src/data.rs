@@ -126,11 +126,18 @@ pub trait OutputObject {
         self.u32(value.end);
     }
 
-    /// Publish the finished record and the envelope it wrote.
+    /// Publish the finished record and answer the name it is stored under.
     ///
-    /// `object_hash` is the name the codec already computed for the bytes it wrote
-    /// ([`crate::object::Object::write`]'s result): an implementation stores the record under
-    /// exactly that name and must not compute a name of its own, because a second answer
-    /// would put the record under a name its content does not hash to.
-    fn commit(self: Box<Self>, object_hash: ObjectHash) -> Result<()>;
+    /// The name is decided by the bytes that were written and not stated by the caller: a
+    /// record is content addressed, so a name the caller computed separately could disagree
+    /// with the bytes it names - and every caller would have to keep the field list of a
+    /// codec's `save` and of its own name computation in step by hand. They have disagreed
+    /// before (`RequirementStory::save` wrote a filtered list under the name of the unfiltered
+    /// one), and such a record is not published with an error but simply stops being
+    /// content addressed, with the symptom surfacing far from the codec
+    /// ([`crate::store::object_record_name`] is the one function that turns record bytes into
+    /// a name). An implementation hashes the record it is about to publish and stores it
+    /// under that name; a writer that keeps no record (the symbol collector) publishes
+    /// nothing and answers [`ObjectHash::ZERO`].
+    fn commit(self: Box<Self>) -> Result<ObjectHash>;
 }

@@ -114,6 +114,23 @@ fn round_trips_json() {
 }
 
 #[test]
+fn floats_round_trip_as_floats() {
+    // `1.0` and `1` are different JSON numbers. `Value::number` normalizes an integral float to
+    // the integer representation, so the JSON boundary keeps the float arm as it is: otherwise
+    // `to_json` could never reproduce the input it was given.
+    let input = json!({"ratio": 1.0, "half": 0.5});
+    let value = Value::from_json(&input).unwrap();
+    assert_eq!(value.to_json().unwrap(), input);
+
+    // The representation is not what the number is: an integral float still equals the integer
+    // it denotes and still reads through the accessors as that number.
+    let one = Value::from_json(&json!(1.0)).unwrap();
+    assert_eq!(one, Value::number(1.0));
+    assert_eq!(one.as_i64(), Some(1));
+    assert_eq!(one.as_f64(), Some(1.0));
+}
+
+#[test]
 fn rejects_non_finite_floats_in_json() {
     let value = Value::number(f64::NAN);
     assert!(value.to_json().is_err());
@@ -199,7 +216,10 @@ fn path_can_address_arbitrary_keys() {
             .and_then(|value| value.as_str().map(str::to_owned)),
         Some("zero".to_owned())
     );
-    assert!(Path::parse("0").unwrap().segments() == [PathSegment::Index(0)]);
+    assert_eq!(
+        Path::parse("0").unwrap().segments(),
+        &[PathSegment::Index(0)][..]
+    );
 }
 
 #[test]

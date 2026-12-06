@@ -19,20 +19,53 @@ const PUSH_BUNDLE_VERSION: u8 = 1;
 /// ([`decode_bundle`]), and what [`encode_bundle`] writes per command.
 const REF_COMMAND_SIZE: usize = 4 + 32 + 32 + 1;
 
+/// One branch update a push asks the receiving repository to make.
 #[derive(Debug, Clone)]
 pub struct RefCommand {
+    /// The branch the update lands on, without the `refs/heads/` prefix. It is validated as a
+    /// branch name when the frame is decoded ([`crate::protocol::validate_branch_name`]),
+    /// because the receiving side joins it to `refs/heads/` as a path.
     pub branch: String,
+    /// The commit the sender believes the branch is at; the receiving side refuses the update
+    /// unless the branch is still there (a compare-and-set).
     pub expected: CommitHash,
+    /// The commit the branch is moved to.
     pub new: CommitHash,
+    /// Whether the update may replace a branch that moved since `expected` (a non-fast-forward
+    /// update the caller asked for) instead of being refused.
     pub force: bool,
 }
 
+/// The bytes one push carries: a pack of records beside the ref updates that land them.
 #[derive(Debug, Clone)]
 pub struct PushBundle {
+    /// The records the receiving repository gains, as [`encode`]/[`decode`] frame them.
     pub records: Vec<PackRecord>,
+    /// The branch updates that make those records reachable, in the order they are applied.
     pub refs: Vec<RefCommand>,
 }
 
+/// Frame `bundle` as the bytes a push sends.
+///
+/// Layout, all integers little-endian:
+///
+/// ```text
+/// magic          4 bytes  b"PSH2"
+/// version        1 byte   PUSH_BUNDLE_VERSION (1)
+/// pack length    4 bytes  u32, the length of the pack that follows
+/// pack           n bytes  encode(&bundle.records)
+/// ref count      4 bytes  u32, how many ref commands follow
+/// per ref:
+///   branch length  4 bytes  u32
+///   branch         n bytes  UTF-8, without the `refs/heads/` prefix
+///   expected       32 bytes commit hash the update is based on
+///   new            32 bytes commit hash the update lands on
+///   force          1 byte   0 or 1
+/// ```
+///
+/// A length that does not fit its 32-bit prefix panics here (see [`frame_len`]): the frame is
+/// built in memory, so a push that large is already beyond what a transport carries, and
+/// writing a wrapped length would produce a frame the receiver decodes at the wrong offsets.
 pub fn encode_bundle(bundle: &PushBundle) -> Vec<u8> {
     let pack = encode(&bundle.records);
     let mut bytes = Vec::new();
@@ -65,6 +98,18 @@ fn frame_len(len: usize, what: &str) -> u32 {
     u32::try_from(len).unwrap_or_else(|_| panic!("a push bundle cannot carry {what}"))
 }
 
+/// Read the frame [`encode_bundle`] writes.
+///
+/// The bytes arrive from a client, so every count and name is checked before it is used:
+///
+/// * a frame shorter than its header, or not starting with the magic, or carrying another
+///   version, is refused;
+/// * a pack length that runs past the frame, a truncated pack, a pack that does not decode,
+///   or trailing bytes after the last ref are refused ([`decode`] has the pack's own rules);
+/// * a ref count above [`crate::protocol::MAX_REF_UPDATES`] is refused, and so is a count the
+///   remaining bytes cannot hold, before either becomes a capacity;
+/// * a branch name that is not valid UTF-8, or that would leave `refs/heads/` as a path
+///   (checked by [`crate::protocol::validate_branch_name`]), is refused.
 pub fn decode_bundle(bytes: &[u8]) -> Result<PushBundle> {
     if bytes.len() < 9 || &bytes[..4] != PUSH_BUNDLE_MAGIC {
         bail!("invalid push bundle");
