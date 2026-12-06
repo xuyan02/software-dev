@@ -1,19 +1,14 @@
-文档字段顺序
+文档字段
 
-TechnicalClass、TechnicalStruct、TechnicalEnum、TechnicalInterface、
-TechnicalMethod、TechnicalFunction、TechnicalMixin 的文档字段按 schema 顺序出现。
-可省略的字段直接省略，不能调换顺序。
+每个技术对象有自己的一组文档字段，不能按一张表套到所有 kind 上：TechnicalClass
+最全；TechnicalStruct 只有 position、invariants；TechnicalEnum 只有 position；
+TechnicalInterface / TechnicalMixin 没有 constraints、design_principles；
+TechnicalMethod / TechnicalFunction 只有 position、usage、design_points；
+TechnicalSystem 与 TechnicalModule 另有 external_dependencies / dependencies。
 
-  position
-  responsibilities
-  non_responsibilities
-  features
-  non_features
-  invariants
-  constraints
-  design_principles
-  usage
-  design_points
+逐 kind 的字段顺序与写法见 `arche help writing-detail` 第 3 节，完整字段表见
+`arche help fields`。本页只讲这些字段共用的写作规则：字段按 schema 顺序出现，
+可省略的字段直接省略，不能调换顺序；写 schema 之外的字段会失败。
 
 参数和返回值不是文档字段：
 

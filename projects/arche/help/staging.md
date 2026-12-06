@@ -35,14 +35,25 @@
   checkout 有未提交修改时拒绝；丢弃本地改动用 `arche pull --discard` 或
   `arche reset --hard`；
   rm 默认拒绝删除有子对象或仍被引用的对象。
-  add --file 按以下关系级联暂存（唯一一份说明，source 页只保留指针）：
-    TechnicalFile
+  add --file 按以下关系级联暂存（唯一一份说明，source 页只保留指针），
+  分三层：
+
+  对象：
+    TechnicalFile，以及 qname 在 `technical/file/<path>/` 下的对象
     TechnicalClass / TechnicalStruct / TechnicalEnum / TechnicalInterface /
-    TechnicalFunction / TechnicalMixin 的 file 字段
-    对象的 source 路径
-    parent 链
-    ObjectList / DocumentList / DocumentParagraphList
-    文档字段对象
+    TechnicalFunction / TechnicalMixin（`file` 字段指向被加的文件）
+    TechnicalFile 的目录链（technical/file、technical/directory 与各级
+    technical/directory/<dir>）
+
+  引用字段：
+    上述对象的 source 路径（SourcePath 落在该文件的行范围内）
+    它们的 parent 链：沿 parent 引用向上，直到不再有引用本文件子对象的节点
+
+  容器与文档字段对象：
+    ObjectList / DocumentList / DocumentParagraphList（包含被引用对象的容器）
+    文档字段对象：DocumentText / DocumentList / DocumentTopic / DocumentCode /
+    DocumentMermaid / DocumentHtml / DocumentImage；它们被上述对象或容器引用时
+    一起暂存
 
 Pack：
 

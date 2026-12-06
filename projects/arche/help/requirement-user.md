@@ -18,10 +18,10 @@
 
 修改：
 
-  arche update <user-qname> --display-name <假想角色姓名>
-  arche update <user-qname> --age <年龄> --occupation <角色/职位> \
+  arche update <qname> --display-name <假想角色姓名>
+  arche update <qname> --age <年龄> --occupation <角色/职位> \
     --priority <core|primary|secondary|peripheral>
-  arche update <user-qname> \
+  arche update <qname> \
     --situation "<处境/困难>" \
     --hobby "<爱好>" \
     --need "<用户目标>" \
@@ -52,7 +52,7 @@
 JSON 创建和更新：
 
   arche create requirement-user --name <role-id> --json user.json
-  arche update <user-qname> --json user.json
+  arche update <qname> --json user.json
 
   {
     "display_name": "张三",

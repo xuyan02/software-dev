@@ -30,5 +30,11 @@ interaction-mode
       --command interaction/system/<system>/command/issue
 
   更新：
+    # --command 是整表替换：记录里只剩这一条命令，创建时给的其它根命令会消失，
+    # 要保留就必须全部重写。
     arche update <mode> --prompt-text "foundry> " --command <根命令>
+    # 保留 task 与 issue 两个根命令的写法：
+    arche update <mode> --prompt-text "foundry> " \
+      --command interaction/system/<system>/command/task \
+      --command interaction/system/<system>/command/issue
 

@@ -90,4 +90,5 @@ functions  ObjectList<RequirementFunction>（自动）
     --position "围绕账户概念，完成账户全生命周期管理"
   arche create requirement-function --name create-account \
     --parent requirement/system/warehouse-android/account-management \
-    --display-name "创建账户" --type operation --position "创建一个新账户"
+    --display-name "创建账户" --type operation --position "创建一个新账户" \
+    --output "创建账户是否成功" --effect "产生一条新账户"

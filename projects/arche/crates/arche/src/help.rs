@@ -26,9 +26,17 @@ const SOURCE: &str = include_str!("../../../help/source.md");
 const REMOTE: &str = include_str!("../../../help/remote.md");
 const EXAMPLES: &str = include_str!("../../../help/examples.md");
 
-/// The kinds `arche help <kind>` answers for, and the topics [`design_kind`] maps to
-/// `design.md`. Sections of that file are found by their heading (see
+/// The kinds `arche help <kind>` answers for, and the topics [`design_kind`] maps to a
+/// section of `design.md`. Sections of that file are found by their heading (see
 /// [`print_design_section`]), not by this list.
+///
+/// [`design_kind`] compares its argument with these names lowercased *and with the
+/// hyphens removed*: the topic that reaches `design.md` is `requirementsystem` or
+/// `technicalclass`, not the kebab-case `requirement-system` / `technical-class` that
+/// the rest of the CLI uses. The kebab-case spelling answers its own page instead
+/// (`arche help requirement-system` prints `requirement-system.md`), so the same kind
+/// has two entrances with no overlap. Add a kind here, in PascalCase, when it gains a
+/// section in `design.md`.
 const DESIGN_KINDS: &[&str] = &[
     "TechnicalSystem",
     "TechnicalModule",
@@ -159,6 +167,12 @@ fn print_design_section(kind: &str) -> Result<()> {
 
 pub fn print(topic: Option<&str>) -> Result<()> {
     let topic = topic.map(|topic| topic.to_ascii_lowercase());
+    // `design_kind` allocates while it lowers every name, so the lookup is made once
+    // here rather than twice in the match below. A kind topic is not one of the explicit
+    // arms (those are kebab-case), so answering it first keeps the output identical.
+    if let Some(kind) = topic.as_deref().and_then(design_kind) {
+        return print_design_section(kind);
+    }
     match topic.as_deref() {
         None | Some("overview") => print!("{OVERVIEW}"),
         Some("objects") => print!("{OBJECTS}"),
@@ -168,9 +182,6 @@ pub fn print(topic: Option<&str>) -> Result<()> {
         Some("writing-detail") | Some("writing-guide") => print!("{WRITING_DETAIL}"),
         Some("kinds") | Some("kind") => print!("{KINDS}"),
         Some("naming") | Some("names") => print!("{NAMING}"),
-        Some(topic) if design_kind(topic).is_some() => {
-            print_design_section(design_kind(topic).expect("checked"))?
-        }
         Some("technical") => print!("{TECHNICAL}"),
         Some("requirement") | Some("requirements") => print!("{REQUIREMENT}"),
         Some("requirement-story") => print!("{REQUIREMENT_STORY}"),
@@ -194,11 +205,16 @@ pub fn print(topic: Option<&str>) -> Result<()> {
         Some("source") => print!("{SOURCE}"),
         Some("remote") => print!("{REMOTE}"),
         Some("examples") => print!("{EXAMPLES}"),
-        // A topic that names no document above is an unknown topic, whichever prefix it
-        // shares with one: answering with another topic's document tells the reader that a
-        // misspelt name exists. `arche help technical-modul` used to print the field table
-        // and answer 0, so a reader could not tell "there is no such topic" from "this is
-        // the topic, and it is the field table".
+        // The two prefix arms above this line are deliberate aliases, not a rule that
+        // prefixes are answered: `interaction-system*` and `interaction-flow*` answer the
+        // system/flow documents so a reader whose spelling carries an extra suffix still
+        // lands somewhere. Every other spelling starting with `interaction` is refused
+        // by the arm above this comment. A topic that names no document at all is an
+        // unknown topic, whichever prefix it shares with one: answering with another
+        // topic's document tells the reader that a misspelt name exists.
+        // `arche help technical-modul` used to print the field table and answer 0, so a
+        // reader could not tell "there is no such topic" from "this is the topic, and it
+        // is the field table".
         Some(other) => bail!("unknown help topic {other}"),
     }
     Ok(())
