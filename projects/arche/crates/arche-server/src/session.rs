@@ -615,13 +615,6 @@ impl PushSessions {
         drop(removed);
     }
 
-    /// Open a session and register it under the name it gave its own area.
-    ///
-    /// The caller holds the registry's lock.
-    ///
-    /// A full table is [`TooManySessions`] and not a plain message, so the transport can
-    /// answer it as the state it is - "busy, try again" - instead of blaming the request
-    /// that happened to arrive while the table was full.
     /// Take the session `name` out, so the caller can publish what it staged.
     ///
     /// Taking it out is what gives the area up: a publish has already moved every record,
@@ -877,8 +870,6 @@ mod tests {
             "the area of the given-up session was kept"
         );
     }
-    use crate::session::PushSessions;
-    use arche_core::Repository;
 
     /// A session a client stopped addressing has to be given up by the server on
     /// its own: the client that abandoned it never makes another request, so an
@@ -907,6 +898,7 @@ mod tests {
         assert!(!lease.exists(), "the abandoned lease was kept");
         assert!(sessions.lock().is_empty(), "the session was kept");
     }
+
     /// The area a live session stages into is not reaped: the deadline is about
     /// being unaddressed, not about existing. A record write is what addresses a session
     /// ([`PushSessions::stage`]), so it is the request that keeps the area - and it is also
@@ -930,6 +922,7 @@ mod tests {
         }
         assert_eq!(sessions.lock().len(), 1);
     }
+
     /// Two uploads never share a staging area, and the server is what keeps them apart: every
     /// session is opened by [`PushSessions::open`], its area is named and leased there, and a
     /// request can only address a name it was answered. A name a client sent would make the two

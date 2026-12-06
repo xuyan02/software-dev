@@ -42,8 +42,8 @@ pub(crate) fn text(body: &[u8]) -> Result<&str> {
 /// ref update carries a few hundred bytes per branch.
 ///
 /// These bound one request. What the process holds at once is bounded as well, and not
-/// by their product with [`MAX_CONNECTIONS`] - that would be `128 × 128 MiB ≈ 16 GiB`
-/// for bundles alone: see [`MAX_IN_FLIGHT_BODIES`].
+/// by their product with [`crate::options::MAX_CONNECTIONS`] - that would be
+/// `128 × 128 MiB ≈ 16 GiB` for bundles alone: see [`MAX_IN_FLIGHT_BODIES`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Body {
     /// One push: a whole bundle of records, or the ref lines of a push whose records
@@ -149,7 +149,7 @@ pub(crate) const MAX_COMMENTS_BODY: usize = 64 * 1024 * 1024;
 
 /// How much request body this process holds at once.
 ///
-/// [`MAX_CONNECTIONS`] bounds how many peers are served at the same time, and the
+/// [`crate::options::MAX_CONNECTIONS`] bounds how many peers are served at the same time, and the
 /// [`Body`] limits bound what one request may declare - but their product is what the
 /// process would hold if both bounds were reached: 128 connections each sending a
 /// maximum bundle is about 16 GiB, and allocation failure in Rust aborts the process,
@@ -182,9 +182,10 @@ pub(crate) const MAX_ANSWER_BODY: usize = MAX_BUNDLE_BODY;
 ///
 /// The bytes of an answer are held from the moment they are read to the moment the peer has
 /// read them, and a peer decides how long that is ([`crate::http::Deadline`] bounds it).
-/// [`MAX_ANSWER_BODY`] bounds one answer, and [`MAX_CONNECTIONS`] bounds how many answers are
-/// being written at once - their product is what the process would hold if only the first
-/// bound existed, which is the same 16 GiB that [`MAX_IN_FLIGHT_BODIES`] exists for, on the
+/// [`MAX_ANSWER_BODY`] bounds one answer, and [`crate::options::MAX_CONNECTIONS`] bounds how
+/// many answers are being written at once - their product is what the process would hold if
+/// only the first bound existed, which is the same 16 GiB that [`MAX_IN_FLIGHT_BODIES`] exists
+/// for, on the
 /// side a request does not have to send anything to reach. So an answer is counted here as
 /// it is read or built, and the count goes back down when it has been written; a request that
 /// finds the process full of answers is answered `503` and can be sent again.

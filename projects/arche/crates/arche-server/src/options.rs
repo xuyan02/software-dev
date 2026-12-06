@@ -63,7 +63,16 @@ pub struct ServerOptions {
     pub listen: String,
     /// Optional bearer token for every HTTP request.
     pub token: Option<String>,
-    /// Token allowed to move protected branches.
+    /// The second credential: the token that may move a protected branch, and a credential for
+    /// everything else as well.
+    ///
+    /// A request that bears it is served whether or not it also bears [`Self::token`], and it is
+    /// what decides that a push may move a branch of [`Self::protected`]
+    /// (`crate::http::ServeContext::admin`). What it does *not* do is protect the server on its
+    /// own: when `token` is `None` every request is served anyway, so a server with an
+    /// `admin_token` and no `token` is open to everyone, and the admin token then constrains only
+    /// which pushes may move a protected branch. With both set, a client may send either - the
+    /// admin token is accepted where `token` is expected.
     pub admin_token: Option<String>,
     /// Branch names that only the admin token may update.
     pub protected: Vec<String>,
@@ -88,6 +97,9 @@ pub struct ServerOptions {
 }
 
 impl ServerOptions {
+    /// A server with the defaults: `127.0.0.1:7700`, no tokens, `main` protected, and the default
+    /// connection and timeout bounds (`MAX_CONNECTIONS`, `CONNECTION_TIMEOUT`,
+    /// `REQUEST_TIMEOUT`).
     pub fn new(root: impl Into<PathBuf>) -> Self {
         Self {
             root: root.into(),
@@ -101,21 +113,33 @@ impl ServerOptions {
         }
     }
 
+    /// Set the address the HTTP transport listens on.
     pub fn listen(mut self, listen: impl Into<String>) -> Self {
         self.listen = listen.into();
         self
     }
 
+    /// Set the bearer token every HTTP request must carry; `None` serves every request.
+    ///
+    /// It is the first of the two credentials, and the second ([`Self::admin_token`]) is accepted
+    /// here as well.
     pub fn token(mut self, token: Option<String>) -> Self {
         self.token = token;
         self
     }
 
+    /// Set the second credential: the token that may move a protected branch, and one that is
+    /// accepted for every other request too ([`Self::admin_token`] the field says what a server
+    /// with an admin token and no [`Self::token`] is).
     pub fn admin_token(mut self, token: Option<String>) -> Self {
         self.admin_token = token;
         self
     }
 
+    /// **Replace** the set of branches only the admin may move: the default `main` is not kept
+    /// unless it is in `branches`, and an empty set protects nothing. [`ServerOptions::validate`]
+    /// refuses a name that is not a branch name, and [`ServerOptions::protected_line`] is what
+    /// says the set that took effect.
     pub fn protected(mut self, branches: Vec<String>) -> Self {
         self.protected = branches;
         self

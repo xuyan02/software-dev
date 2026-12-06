@@ -73,6 +73,10 @@ fn a_listing_answered_with_a_cursor_names_what_comes_after_it() {
 /// The ref listing is what a fetch starts from, and a branch another client
 /// deletes while the listing is made must not fail it: the answer is the branches
 /// that are there, and the transfer goes on.
+/// A symlink is how this test makes an entry whose target is already gone, and
+/// `std::os::unix::fs::symlink` is Unix's: the test is Unix-only, as the same construction in
+/// `tests/names.rs` is.
+#[cfg(unix)]
 #[test]
 fn a_ref_listing_does_not_fail_on_a_branch_that_is_gone() {
     let root = TempDir::new().unwrap();
@@ -82,7 +86,12 @@ fn a_ref_listing_does_not_fail_on_a_branch_that_is_gone() {
     let head = repo.commit_index("init", true).unwrap();
     // An entry whose file is already gone: the ref another process deleted after
     // the directory was read.
-    std::os::unix::fs::symlink("removed", repo.dir().join("refs/heads/vanished")).unwrap();
+    let vanished = repo.dir().join("refs/heads/vanished");
+    std::os::unix::fs::symlink("removed", &vanished).unwrap();
+    assert!(
+        std::fs::symlink_metadata(&vanished).is_ok() && !vanished.exists(),
+        "the entry the listing has to skip was not made: it is not a ref whose file is gone"
+    );
     let address = serve(&root);
 
     let (status, body) = request_with_body(address, "GET", "/project/refs", b"");

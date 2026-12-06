@@ -257,6 +257,18 @@ impl ServeContext {
     }
 }
 
+/// Serve one connection: one request, and the answer to it.
+///
+/// The order is the rule, and this is the one place it is kept: the head first, then the
+/// identity the head carries - `401` before this process holds a body the peer declared, because
+/// a peer that may not ask must not make it allocate - then the body, counted against
+/// [`MAX_IN_FLIGHT_BODIES`] as it arrives (`503` when the process has no room for it, `400` when
+/// it cannot be framed), then the route, then the answer. A request that never became one - an
+/// ended connection, a malformed head, a declared body past its kind's limit, a peer that
+/// stopped sending - is `400`; a route's error is this server failing to do what the request
+/// asked for, which is `500`; a route's answer is the status [`frame`] gives it (`403`, `404`,
+/// `409`, `413`, `503`, …). Head, body and answer share one [`Deadline`], counted from the first
+/// byte of the request, so no part of one request outlives the turn it was given.
 pub(crate) fn handle(mut stream: TcpStream, context: &ServeContext) -> Result<()> {
     // The head, the body and the answer to one request are one piece of work, and the
     // time it may take is counted from here: the timeouts on the connection bound one
@@ -688,6 +700,11 @@ pub(crate) fn read_request_head(stream: &mut TcpStream, deadline: Deadline) -> R
     })
 }
 
+/// Where the header block of a request ends.
+///
+/// The end is the first `\r\n\r\n` and nothing else: a bare `\n\n` is a line a client sent
+/// and not the end of the head, so a request framed that way is read on (and bounded by
+/// [`MAX_REQUEST_HEADERS`]) instead of being routed on a truncated head.
 pub(crate) fn find_header_end(buffer: &[u8]) -> Option<usize> {
     buffer.windows(4).position(|window| window == b"\r\n\r\n")
 }

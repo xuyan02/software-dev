@@ -18,13 +18,45 @@ use crate::session::PushSession;
 /// here, where both transports read them, and not by the transport that framed them.
 pub(crate) const MAX_REF_LINE: usize = 4096;
 
-/// Most ref updates one push may carry, however it framed them
-/// ([`arche_core::protocol::MAX_REF_UPDATES`]): the bundle path and the ref lines are held to
-/// the one number where the push is committed.
+// Most ref updates one push may carry, however it framed them
+// (`arche_core::protocol::MAX_REF_UPDATES`): the bundle path and the ref lines are held to the
+// one number where the push is committed (`Push::commit`), which is the reason it is checked
+// there as well - a framing that let more through is refused before any of the push is
+// published. A `//` and not a `///` because `push` is a private module and this is a
+// `pub(crate) use`: neither is rendered, so a doc comment here would document nothing.
 pub(crate) use arche_core::protocol::MAX_REF_UPDATES;
 
 /// One ref update of a push, as `REFSET` and `PUT refs` carry it.
-pub(crate) type RefUpdate = (String, Option<CommitHash>, CommitHash, bool);
+///
+/// The fields are named because a line carries them by position only
+/// (`branch<TAB>expected<TAB>new[<TAB>force]`, [`ref_update`]) and a bundle's command carries the
+/// same four ([`push_updates`]): a caller that builds or reads one names the field it means
+/// instead of an index, and putting two of them in the wrong order is a compile error rather
+/// than a push to the wrong commit.
+#[derive(Debug)]
+pub(crate) struct RefUpdate {
+    /// The ref this update moves, as the path under `.arche`: `refs/heads/{branch}`.
+    pub(crate) branch: String,
+    /// The value the client last saw the ref at, or `None` for "compare no old value" - the
+    /// all-zero hash of a line, and the all-zero `expected` of a bundle command, which say the
+    /// same thing.
+    pub(crate) expected: Option<CommitHash>,
+    /// The commit the ref is moved to.
+    pub(crate) new: CommitHash,
+    /// Whether the update overwrites a branch that moved since `expected`.
+    pub(crate) force: bool,
+}
+
+impl RefUpdate {
+    /// This update as the tuple the repository's write path takes.
+    ///
+    /// `Repository::update_refs_transaction` is written in terms of the four values by position,
+    /// and it is the one place they cross an API that spells no field: naming them here, once,
+    /// is what keeps the order from being read off a call site.
+    fn as_update(&self) -> (String, Option<CommitHash>, CommitHash, bool) {
+        (self.branch.clone(), self.expected, self.new, self.force)
+    }
+}
 
 /// Parse one ref line of a push: `branch<TAB>expected<TAB>new[<TAB>force]`.
 ///
@@ -38,12 +70,12 @@ pub(crate) fn ref_update(fields: &[&str]) -> Result<RefUpdate> {
     let expected = CommitHash::from_hex(fields[1])?;
     let new = CommitHash::from_hex(fields[2])?;
     let force = fields.get(3).is_some_and(|value| *value == "1");
-    Ok((
-        format!("refs/heads/{branch}"),
-        (!expected.is_zero()).then_some(expected),
+    Ok(RefUpdate {
+        branch: format!("refs/heads/{branch}"),
+        expected: (!expected.is_zero()).then_some(expected),
         new,
         force,
-    ))
+    })
 }
 
 /// Put the records a push moved into packs, and say so if that fails.
@@ -114,13 +146,18 @@ impl Push {
             bail!("a push carries more than {MAX_REF_UPDATES} ref updates");
         }
         self.policy.check(&self.updates)?;
+        let updates = self
+            .updates
+            .iter()
+            .map(RefUpdate::as_update)
+            .collect::<Vec<_>>();
         let result = {
             let _records = repo.write_guard()?;
             let published = match &self.session {
                 Some(session) => repo.publish_incoming(session.area()).map(|_| ()),
                 None => Ok(()),
             };
-            published.and_then(|()| repo.update_refs_transaction(&self.updates))
+            published.and_then(|()| repo.update_refs_transaction(&updates))
         };
         drop(self.session);
         result?;
@@ -136,7 +173,8 @@ impl Push {
 /// refused or allowed for the same reason whether they arrived over HTTP or over a stdio
 /// session, and there is no second place for the two to drift apart. What the transports
 /// supply differently is *who is pushing* - HTTP reads that from the bearer token of the
-/// request, a stdio session from the process that started it ([`StdioIdentity`]) - and
+/// request, a stdio session from the process that started it
+/// ([`crate::stdio::StdioIdentity`]) - and
 /// that identity is the only thing the rule is given besides the refs.
 #[derive(Debug, Clone)]
 pub(crate) struct PushPolicy {
@@ -163,8 +201,8 @@ impl PushPolicy {
         if self.admin {
             return Ok(());
         }
-        for (name, ..) in updates {
-            let Some(branch) = name.strip_prefix("refs/heads/") else {
+        for update in updates {
+            let Some(branch) = update.branch.strip_prefix("refs/heads/") else {
                 continue;
             };
             if self.protected.iter().any(|protected| protected == branch) {
@@ -227,12 +265,12 @@ pub(crate) fn push_updates(bundle: &PushBundle) -> Result<Vec<RefUpdate>> {
         .map(|command| {
             validate_branch_name(&command.branch)
                 .with_context(|| format!("invalid branch name {}", command.branch))?;
-            Ok((
-                format!("refs/heads/{}", command.branch),
-                (!command.expected.is_zero()).then_some(command.expected),
-                command.new,
-                command.force,
-            ))
+            Ok(RefUpdate {
+                branch: format!("refs/heads/{}", command.branch),
+                expected: (!command.expected.is_zero()).then_some(command.expected),
+                new: command.new,
+                force: command.force,
+            })
         })
         .collect()
 }
@@ -341,7 +379,7 @@ impl RefUpdates {
 /// entry points its callers use, so a change to this rule fails here and nowhere else.
 #[cfg(test)]
 mod tests {
-    use crate::push::{MAX_REF_UPDATES, Push, PushPolicy, RefUpdates};
+    use crate::push::{MAX_REF_UPDATES, Push, PushPolicy, RefUpdate, RefUpdates};
     use arche_core::pack::{PushBundle, RefCommand, decode_bundle, encode_bundle};
     use arche_core::{CommitHash, Repository};
     use tempfile::TempDir;
@@ -362,10 +400,13 @@ mod tests {
         refs.line(&format!("feature/x\t{first}\t{second}\t1"));
         let updates = refs.finish().unwrap();
         assert_eq!(updates.len(), 2, "{updates:?}");
-        assert_eq!(updates[0].0, "refs/heads/main");
-        assert_eq!(updates[0].1, None, "a zero expectation is no expectation");
-        assert!(updates[1].1.is_some());
-        assert!(updates[1].3, "the force flag was lost");
+        assert_eq!(updates[0].branch, "refs/heads/main");
+        assert_eq!(
+            updates[0].expected, None,
+            "a zero expectation is no expectation"
+        );
+        assert!(updates[1].expected.is_some());
+        assert!(updates[1].force, "the force flag was lost");
 
         let mut too_many = RefUpdates::default();
         let line = format!("main\t{zero}\t{first}\t0");
@@ -411,13 +452,11 @@ mod tests {
             .refs
             .iter()
             .chain(std::iter::once(&token))
-            .map(|command| {
-                (
-                    format!("refs/heads/{}", command.branch),
-                    None,
-                    command.new,
-                    command.force,
-                )
+            .map(|command| RefUpdate {
+                branch: format!("refs/heads/{}", command.branch),
+                expected: None,
+                new: command.new,
+                force: command.force,
             })
             .collect::<Vec<_>>();
         assert_eq!(updates.len(), MAX_REF_UPDATES + 1);

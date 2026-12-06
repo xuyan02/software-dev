@@ -1,9 +1,9 @@
 //! What both transports answer: the ref listing, the record listing, one record, a comment store.
 //!
-//! Two of those answers are the repository's size and not the request's - a listing names every
-//! record a repository can serve, a ref listing every branch, and a record can be a pack, which
-//! is a record set - so both transports build them under one rule: a listing is answered a page
-//! at a time ([`listing_answer`]), and an answer that belongs to the repository is counted
+//! Three of those answers are the repository's size and not the request's - a listing names
+//! every record a repository can serve, a ref listing every branch, and a record can be a pack,
+//! which is a record set - so both transports build them under one rule: a listing is answered
+//! a page at a time ([`listing_answer`]), and an answer that belongs to the repository is counted
 //! against the room the process has for answers ([`HeldBytes`]) and bounded by what one answer
 //! may carry ([`MAX_ANSWER_BODY`]). What a request asks for never decides how much of the
 //! process an answer takes. The comment store is the same shape - a table that belongs to the
@@ -41,12 +41,15 @@ pub(crate) enum RefListing {
 /// ([`record_answer`]). A repository past either bound is refused with the sentence
 /// [`too_large_message`] (or [`answer_room_message`]) gives, instead of the process holding a
 /// listing whose size belongs to the repository.
-pub(crate) fn ref_listing(repo: &Repository, answers: &Arc<HeldBytes>) -> Result<RefListing> {
-    ref_listing_with(repo, answers, MAX_ANSWER_BODY)
+pub(crate) fn ref_listing_answer(
+    repo: &Repository,
+    answers: &Arc<HeldBytes>,
+) -> Result<RefListing> {
+    ref_listing_answer_with(repo, answers, MAX_ANSWER_BODY)
 }
 
-/// [`ref_listing`] under a bound the caller chooses, so a test can fill one.
-pub(crate) fn ref_listing_with(
+/// [`ref_listing_answer`] under a bound the caller chooses, so a test can fill one.
+pub(crate) fn ref_listing_answer_with(
     repo: &Repository,
     answers: &Arc<HeldBytes>,
     bound: usize,
@@ -104,7 +107,7 @@ pub(crate) enum ListingAnswer {
 ///
 /// A listing names every record a repository can serve, so its size is the repository's
 /// and not the answer's: every answer here is bounded by [`LISTING_PAGE_BYTES`]. A page
-/// is cut from the shared listing ([`crate::listing`]), and a whole listing is answered
+/// is cut out of the shared listing ([`listing_page`]), and a whole listing is answered
 /// only while it fits the same budget - the form exists for a client that does not page,
 /// and a listing that does not fit it is refused instead of being held and sent, so that
 /// no answer (on either transport) is bounded by the repository.
@@ -260,8 +263,8 @@ pub(crate) enum CommentsAnswer {
 /// the request. It is built as a table inside the store ([`Repository::export_comments`],
 /// [`Repository::import_comments`]), so what one answer may carry and what the process has room
 /// for are asked of the table once it exists. The bounds are the ones a ref listing
-/// ([`ref_listing`]) and a record ([`record_answer`]) are answered under, and they are asked
-/// here so that both transports answer one table the same way: an over-large table is refused
+/// ([`ref_listing_answer`]) and a record ([`record_answer`]) are answered under, and they are
+/// asked here so that both transports answer one table the same way: an over-large table is refused
 /// over stdio as well as over HTTP, instead of being written out whole because a stdio session
 /// builds it in memory anyway.
 pub(crate) fn comments_answer(bytes: Vec<u8>, answers: &Arc<HeldBytes>) -> CommentsAnswer {
@@ -306,6 +309,27 @@ pub(crate) fn answer_room_message() -> String {
     format!("more than {MAX_IN_FLIGHT_ANSWERS} bytes of answer in flight")
 }
 
+/// The `key=value` pairs of one request's query, split once on `=`.
+///
+/// This is the one place a request's query is split: a record listing ([`listing_query`]),
+/// `POST /repos`'s `name` and `source`, and the `?push=` of a record write all read their
+/// values through this and [`query_value`], so the rule "a pair without `=` is not a value"
+/// is written once instead of once per route.
+pub(crate) fn query_pairs(query: &str) -> impl Iterator<Item = (&str, &str)> {
+    query.split('&').filter_map(|pair| pair.split_once('='))
+}
+
+/// One query value, decoded, or the malformed request it is.
+///
+/// The value is the client's text - `&`, `=`, `#` and `%` are legal in a branch name, a
+/// repository name and a source URL - so it is decoded here, and a value that is not valid
+/// percent-encoding is a malformed request with the one sentence a client of either transport
+/// reads. This is the only place that sentence is written.
+pub(crate) fn query_value(key: &str, value: &str) -> Result<String> {
+    decode_query_value(value)
+        .with_context(|| format!("query parameter {key} is not correctly encoded"))
+}
+
 /// The `branch` and `after` a record listing was asked with, decoded.
 ///
 /// A branch name is a path segment and a query value at once: `&`, `=`, `#` and
@@ -317,12 +341,8 @@ pub(crate) fn answer_room_message() -> String {
 pub(crate) fn listing_query(query: &str) -> Result<(Option<String>, Option<String>)> {
     let mut branch = None;
     let mut after = None;
-    for pair in query.split('&') {
-        let Some((key, value)) = pair.split_once('=') else {
-            continue;
-        };
-        let value = decode_query_value(value)
-            .with_context(|| format!("query parameter {key} is not correctly encoded"))?;
+    for (key, value) in query_pairs(query) {
+        let value = query_value(key, value)?;
         match key {
             "branch" => branch = Some(value),
             "after" => after = Some(value),
@@ -350,7 +370,7 @@ pub(crate) fn listing_too_large_message() -> String {
 mod tests {
     use crate::answers::{
         CommentsAnswer, ListingAnswer, ListingRequest, RecordAnswer, RefListing, comments_with,
-        listing_with, record_with, ref_listing_with,
+        listing_with, record_with, ref_listing_answer_with,
     };
     use crate::body::{HeldBytes, MAX_ANSWER_BODY, MAX_IN_FLIGHT_ANSWERS};
     use arche_core::Repository;
@@ -456,7 +476,7 @@ mod tests {
         let room = Arc::new(HeldBytes::new(MAX_IN_FLIGHT_ANSWERS));
         assert!(
             matches!(
-                ref_listing_with(&repo, &room, 1).unwrap(),
+                ref_listing_answer_with(&repo, &room, 1).unwrap(),
                 RefListing::TooLarge
             ),
             "a ref listing larger than one answer may be was answered"
@@ -466,7 +486,7 @@ mod tests {
         let full = Arc::new(HeldBytes::new(1));
         assert!(
             matches!(
-                ref_listing_with(&repo, &full, MAX_ANSWER_BODY).unwrap(),
+                ref_listing_answer_with(&repo, &full, MAX_ANSWER_BODY).unwrap(),
                 RefListing::Busy
             ),
             "a ref listing was built with no room for it"
@@ -474,7 +494,8 @@ mod tests {
 
         // The listing itself is the lines of the branches, and it is answered while it fits.
         let room = Arc::new(HeldBytes::new(MAX_IN_FLIGHT_ANSWERS));
-        let RefListing::Body(body) = ref_listing_with(&repo, &room, MAX_ANSWER_BODY).unwrap()
+        let RefListing::Body(body) =
+            ref_listing_answer_with(&repo, &room, MAX_ANSWER_BODY).unwrap()
         else {
             panic!("a ref listing that fits one answer was not answered");
         };

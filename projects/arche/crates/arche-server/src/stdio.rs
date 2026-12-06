@@ -12,7 +12,7 @@ use arche_core::protocol::{BRANCH_NOT_FOUND, valid_record_path};
 use crate::answers::{
     CommentsAnswer, INVALID_RECORD_NAME, ListingAnswer, ListingRequest, RecordAnswer, RefListing,
     answer_room_message, comments_answer, listing_answer, listing_too_large_message, record_answer,
-    ref_listing, too_large_message,
+    ref_listing_answer, too_large_message,
 };
 use crate::body::{Body, HeldBytes, MAX_IN_FLIGHT_ANSWERS};
 use crate::options::ServerOptions;
@@ -62,7 +62,9 @@ pub(crate) fn write_error(output: &mut dyn Write, error: &anyhow::Error) -> Resu
 ///
 /// The three stdio commands that read a listing (`PAGELIST`, `LIST`, `LIST <branch>`)
 /// share this, so the way a listing ends is written once instead of once per command;
-/// `PAGELIST` carries the page marker line already ([`listing_page`]).
+/// `PAGELIST` carries the page marker line already
+/// ([`arche_core::protocol::listing_page`], the one cut of a page out of a listing that both
+/// transports ask for).
 pub(crate) fn write_listing(output: &mut dyn Write, answer: ListingAnswer) -> Result<()> {
     match answer {
         // A page ends with its own marker line ([`listing_page`]), so it is written as
@@ -75,8 +77,8 @@ pub(crate) fn write_listing(output: &mut dyn Write, answer: ListingAnswer) -> Re
         }
         ListingAnswer::MissingBranch => writeln!(output, "ERR {BRANCH_NOT_FOUND}")?,
         ListingAnswer::InvalidBranch(error) => write_error(output, &anyhow!(error))?,
-        // The one sentence for a listing that does not fit, written by [`answers`] and
-        // the same one HTTP sends as the body of its `413`.
+        // The one sentence for a listing that does not fit, written by [`crate::answers`] (the
+        // module the rule lives in) and the same one HTTP sends as the body of its `413`.
         ListingAnswer::TooLarge => write_error(output, &anyhow!(listing_too_large_message()))?,
     }
     Ok(())
@@ -306,11 +308,12 @@ pub(crate) fn run_stdio(
             }
             output.flush()?;
         } else if line == "PUSH" || line.starts_with("PUSH ") {
-            // The command is the one the server tells clients to send ([`SESSION_HINT`]),
-            // with or without the name a client may still carry after it. That name is not
-            // a path and this transport does not use it: the area is named here, so a
-            // second client cannot stage into it. A session that is still open is given up,
-            // records and all - whether or not the new one can be made, because this
+            // The command is the one the server tells clients to send ([`SESSION_HINT`]); what
+            // may follow it is not read (no name here is compared, checked or used as a path) -
+            // a stdio connection holds one session, so there is no second client to keep out of
+            // an area and nothing a name could choose. What the command does is drop the session
+            // this connection has, records and all, and let the server name and lease a new one
+            // ([`PushSession::open`]) - whether or not that new one can be made, because the
             // command asked for a new one.
             session = None;
             // The area or its lease may not be writable (this server's failure), and the
@@ -376,7 +379,7 @@ pub(crate) fn run_stdio(
         } else if line == "REFS" {
             // The same listing HTTP answers as its body; only the `END` line, the
             // frame every stdio command ends with, belongs to this transport.
-            let body = match ref_listing(&repo, &answers) {
+            let body = match ref_listing_answer(&repo, &answers) {
                 Ok(RefListing::Body(body)) => body,
                 Ok(RefListing::TooLarge) => {
                     write_error(output, &anyhow!(too_large_message()))?;
