@@ -310,11 +310,9 @@ impl SshTransport {
 impl Transport for SshTransport {
     fn refs(&mut self, _failure: Failure) -> Result<Vec<(String, CommitHash)>> {
         let SshSession { stdin, stdout, .. } = &mut self.session;
-        {
-            let stdin = stdin.as_mut().context("ssh session closed")?;
-            writeln!(stdin, "REFS")?;
-            stdin.flush()?;
-        }
+        let stdin = stdin.as_mut().context("ssh session closed")?;
+        writeln!(stdin, "REFS")?;
+        stdin.flush()?;
         // A ref listing is a listing like the record one: the same bounds keep the
         // other end from choosing how much this process holds for it, and the same
         // refusal rule ends it - a server that cannot read its refs answers one `ERR`

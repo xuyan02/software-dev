@@ -7,15 +7,16 @@ use std::time::{Duration, Instant};
 
 /// Emit a heartbeat line while a long transfer runs.
 ///
-/// `agentd` treats five minutes without stdout/stderr as an idle timeout, and a
-/// transfer or a `repack_quiet` can be silent for longer than that. The rule is
-/// therefore about the shape of the command, not about two of them: every public
-/// entry point that runs a transfer or a repack reports one (`fetch`, `pull`,
-/// `pull_discard`, `push`, `clone`), because the entry a caller reaches is picked by
-/// its task, not by how quiet it happens to be. `arche clone` is the worst case - it
-/// carries the whole repository and is what Foundry runs for every new workspace.
+/// `agentd` treats five minutes without stdout/stderr as an idle timeout, and a transfer or
+/// a `repack_quiet` can be silent for longer than that. The rule is therefore about the shape
+/// of the command, not about two of them: every public entry point that runs a transfer or a
+/// repack reports one (`fetch`, `pull`, `pull_discard`, `pull_onto`, `push`, `clone`),
+/// because the entry a caller reaches is picked by its task, not by how quiet it happens to
+/// be. `arche clone` is the worst case - it carries the whole repository and is what Foundry
+/// runs for every new workspace.
 pub(crate) struct Progress {
-    phase: Arc<Mutex<String>>,
+    /// The phase name the heartbeat prints; `set_phase` replaces it as the transfer moves on.
+    current: Arc<Mutex<String>>,
     stop: Option<mpsc::Sender<()>>,
     handle: Option<JoinHandle<()>>,
 }
@@ -23,8 +24,8 @@ pub(crate) struct Progress {
 impl Progress {
     pub(crate) fn new(phase: &str) -> Self {
         let label = phase.to_owned();
-        let phase = Arc::new(Mutex::new(label.clone()));
-        let shared = Arc::clone(&phase);
+        let current = Arc::new(Mutex::new(label.clone()));
+        let heartbeat = Arc::clone(&current);
         let (stop, stop_rx) = mpsc::channel();
         eprintln!("arche: {label} started");
         let handle = thread::spawn(move || {
@@ -33,7 +34,10 @@ impl Progress {
                 match stop_rx.recv_timeout(Duration::from_secs(30)) {
                     Ok(()) | Err(RecvTimeoutError::Disconnected) => break,
                     Err(RecvTimeoutError::Timeout) => {
-                        let phase = shared.lock().map(|phase| phase.clone()).unwrap_or_default();
+                        let phase = heartbeat
+                            .lock()
+                            .map(|current| current.clone())
+                            .unwrap_or_default();
                         eprintln!(
                             "arche: {phase} still running ({}s)",
                             started.elapsed().as_secs()
@@ -43,14 +47,14 @@ impl Progress {
             }
         });
         Self {
-            phase,
+            current,
             stop: Some(stop),
             handle: Some(handle),
         }
     }
 
     pub(crate) fn set_phase(&self, phase: &str) {
-        if let Ok(mut current) = self.phase.lock() {
+        if let Ok(mut current) = self.current.lock() {
             *current = phase.to_owned();
         }
     }

@@ -128,7 +128,7 @@ fn a_branch_the_remote_says_it_does_not_have_is_not_a_full_transfer() {
         format!("{}\n", served_record()).into_bytes(),
     );
     let url = format!("http://{address}/repo");
-    let repo = open_pulling(temp.path(), &url);
+    let repo = open_with_remote(temp.path(), &url);
 
     arche_client::pull(&repo, false, false).unwrap();
 
@@ -165,7 +165,7 @@ fn an_older_server_without_a_branch_scoped_listing_still_serves_the_records() {
         format!("{}\n", served_record()).into_bytes(),
     );
     let url = format!("http://{address}/repo");
-    let repo = open_pulling(temp.path(), &url);
+    let repo = open_with_remote(temp.path(), &url);
 
     let error = arche_client::pull(&repo, false, false)
         .expect_err("a branch whose tip records were never carried was read as a sync");
@@ -466,7 +466,7 @@ fn a_pull_names_the_records_a_fresh_listing_keeps_losing() {
     let (address, listings) = vanishing_remote(format!("main\t{}\n", tip.to_hex()));
     let url = format!("http://{address}/repo");
     let temp = TempDir::new().unwrap();
-    let repo = open_pulling(temp.path(), &url);
+    let repo = open_with_remote(temp.path(), &url);
 
     let error = arche_client::pull(&repo, false, false)
         .expect_err("a remote that keeps losing the names it listed");

@@ -17,7 +17,7 @@
 //!   the refs a transfer points;
 //! - `push`: the write direction - the bundle, the records staged one at a time, the refs
 //!   asked for, and what the remote answered;
-//! - `pull`: the three answers a pull gives on top of a fetch;
+//! - `pull`: the answers a pull gives on top of a fetch;
 //! - `clone`: a new repository claimed, filled, and given up whole if anything fails;
 //! - `local`: what a transfer does to a local repository (copy trees, repack), and the one
 //!   owner of a same-host transfer (`local::LocalCopy`) - `clone`, `fetch` and `push` whose
@@ -26,7 +26,8 @@
 //! - `progress`: what a transfer reports while it runs.
 //!
 //! The public surface is small on purpose: [`clone_from`], [`fetch`], [`pull`],
-//! [`pull_discard`], [`push`] and [`PullOutcome`]. The modules are internals of one client.
+//! [`pull_discard`], [`pull_onto`], [`push`] and [`PullOutcome`]. The modules are internals
+//! of one client.
 
 mod clone;
 mod fetch;

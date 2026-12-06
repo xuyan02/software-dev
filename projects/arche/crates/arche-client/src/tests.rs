@@ -18,6 +18,8 @@ use crate::transport::{Failure, RecordListing, ServerBusy, Transport};
 /// write from pruning the branch ref that transfer just wrote.
 #[test]
 fn a_transfer_reads_the_refs_under_the_lock_that_writes_them() {
+    use tempfile::TempDir;
+
     struct LockedTransport {
         head: CommitHash,
         lock: PathBuf,
@@ -70,8 +72,6 @@ fn a_transfer_reads_the_refs_under_the_lock_that_writes_them() {
         }
     }
 
-    use tempfile::TempDir;
-
     let temp = TempDir::new().unwrap();
     let repo = Repository::init(temp.path()).unwrap();
     let head = repo.head_commit().unwrap();
@@ -101,6 +101,7 @@ fn a_transfer_reads_the_refs_under_the_lock_that_writes_them() {
 fn a_busy_ref_read_is_waited_out_without_holding_the_lock_that_writes_the_refs() {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, mpsc};
+    use tempfile::TempDir;
 
     struct BusyTransport {
         head: CommitHash,
@@ -172,8 +173,6 @@ fn a_busy_ref_read_is_waited_out_without_holding_the_lock_that_writes_the_refs()
             Ok(None)
         }
     }
-
-    use tempfile::TempDir;
 
     let temp = TempDir::new().unwrap();
     let repo = Repository::init(temp.path()).unwrap();

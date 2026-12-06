@@ -15,6 +15,9 @@ use tempfile::TempDir;
 
 use common::*;
 
+/// The maintenance lock is what a collection pass queues on, so it may only cover the local
+/// work that has to stay together - never a transfer whose duration the remote decides. A
+/// fetch stalled in a read must not stop `gc`.
 #[test]
 fn a_stalled_fetch_does_not_hold_a_collection_pass_off() {
     let (address, gate, arrived) = stalling_remote_signalling_arrival();

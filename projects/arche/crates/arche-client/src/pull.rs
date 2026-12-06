@@ -1,4 +1,11 @@
-//! Bringing this branch up to date with the remote: the three answers a pull can give.
+//! Bringing this branch up to date with the remote.
+//!
+//! A pull either leaves the branch in step with the remote on its own
+//! ([`PullOutcome::Normal`], which also covers the pulls where there was nothing to apply)
+//! or, for `--rebase --manual` on a branch whose local commits the remote does not have,
+//! stops with the local work kept on a backup branch ([`PullOutcome::ManualRebase`]). A
+//! branch that diverged and was not given `--rebase` is neither: it is an error, so a
+//! caller is never handed a half-applied pull.
 
 use std::collections::BTreeSet;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -8,14 +15,27 @@ use arche_core::protocol::read_ref_file;
 use arche_core::snapshot::Snapshot;
 use arche_core::{CommitHash, Repository, SymbolHash};
 
+use crate::fetch::transfer_carrying;
+use crate::local::repack_quiet;
+use crate::progress::Progress;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PullOutcome {
+    /// The pull left the branch in step with the remote without asking the caller: the two
+    /// tips were already the same; the local branch was ahead of the remote (nothing came
+    /// in, and a later push fast-forwards the remote); the local branch had no remote
+    /// counterpart yet (nothing came in, and a later push creates the remote branch); or the
+    /// remote's commits were applied - by the fast-forward of a plain pull or the rebase of
+    /// `--rebase`.
     Normal,
     /// The current branch was reset to the remote tip. Local work is preserved
     /// on `backup`; the caller should reapply it manually and commit.
     ManualRebase {
         backup: String,
-        /// Qnames that differ between the common ancestor and the local tip.
+        /// The local tip's changes since the common ancestor with the remote, as names to
+        /// print: each differing qname is resolved to its name in this repository, the root
+        /// qname is left out (there is no name to reapply), and one that does not resolve
+        /// here is given as its hex.
         local_changes: Vec<String>,
     },
 }
@@ -177,13 +197,12 @@ pub fn pull(repo: &Repository, rebase: bool, manual: bool) -> Result<PullOutcome
 /// the branch is gone.
 ///
 /// That answer is still a failure and not a second kind of success: the exit code of
-/// `arche pull --discard` is how its caller knows the workspace is at the remote again
-/// (`agent-runtime::arche_prepare::pull_before_work` runs it as the last resort for a
-/// workspace `pull --rebase` could not bring there), and a command that exits 0 after
-/// doing nothing hands it a workspace that is still on the local branch commit, index
-/// and worktree changes. The caller is the one that can decide what to do with "the
-/// remote does not have the branch" - create it again or report it - so it is told,
-/// rather than being told the discard happened.
+/// `arche pull --discard` is the whole of its answer to the command line (`arche` runs it
+/// and lets the error set the exit code), and a command that exits 0 after doing nothing
+/// reports a workspace that is still on the local branch commit, index and worktree
+/// changes. The caller is the one that can decide what to do with "the remote does not
+/// have the branch" - create it again or report it - so it is told, rather than being told
+/// the discard happened.
 ///
 /// "The remote names this branch, and the transfer did not carry it" is a third
 /// answer, and the one that has to be told apart: a ref is only pointed at a tip the
@@ -250,7 +269,3 @@ pub fn pull_onto(repo: &Repository, onto: &str) -> Result<PullOutcome> {
     repack_quiet(repo, "pull --onto");
     Ok(PullOutcome::Normal)
 }
-
-use crate::fetch::transfer_carrying;
-use crate::local::repack_quiet;
-use crate::progress::Progress;
