@@ -33,17 +33,6 @@ echo "==> installing Rust toolchain $TOOLCHAIN (pinned in rust-toolchain.toml)"
 rustup toolchain install "$TOOLCHAIN" --profile minimal
 rustup component add --toolchain "$TOOLCHAIN" rustfmt clippy
 
-# `scripts/check-deny-coverage.sh` reads `cargo metadata`'s JSON with `python3`: the dependency
-# direction rule only holds if the reader sees every legal way to declare the same edge (renames,
-# target tables, a rename inherited from `[workspace.dependencies]`), and a hand-written reader
-# does not see all of them. Without python3 bootstrap would succeed and the gate would fail in
-# the middle of a run, so it is checked here with everything else the gate needs.
-if ! command -v python3 >/dev/null 2>&1; then
-  echo "error: python3 is required by scripts/check-deny-coverage.sh (part of the gate)" >&2
-  echo "       install it (e.g. apt-get install python3) and rerun scripts/bootstrap.sh" >&2
-  exit 1
-fi
-
 # `cargo deny check` and `scripts/check-deny-coverage.sh` are part of the gate
 # (`scripts/check-all.sh` runs both), so cargo-deny is required: a `cargo install` line that
 # carries it together with the optional tools and swallows the failure (`... || true`) leaves

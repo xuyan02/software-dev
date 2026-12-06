@@ -9,14 +9,17 @@
 # reversed edge passes.
 #
 # One fixture per shape it covers, each independent, so a failure names the shape that broke
-# instead of a link in a chain. The shapes pinned here are the ones this repository writes today:
+# instead of a link in a chain. The five fixtures pin five of the shapes the reader follows:
 # `plain` writes the edge as `dep.workspace = true`, `target` writes it inside
 # `[target.'cfg(unix)'.dependencies]`, `table` writes it as `[dependencies.dep]`, `rename` writes
 # it as `dep_alias = { package = "dep", path = "../dep" }`, and `rename-inherited` writes
 # `dep_alias.workspace = true` while the root renames `dep_alias` to `dep` under
-# `[workspace.dependencies]`. A shape on the reader's list without a fixture is not pinned: a
-# reader change for such a shape needs its own case here, or the change can lose that shape
-# silently.
+# `[workspace.dependencies]`. This repository writes `plain` and `rename-inherited` today;
+# `target`, `table` and a member's own `rename` are among the shapes the reader supports but no
+# member manifest uses. Two shapes it does write today have no fixture here: `[dev-dependencies]`
+# (twelve members declare it), and the root's `sqlx` inline table whose `features` array spans
+# lines. A shape on the reader's list without a fixture is not pinned: a reader change for such a
+# shape needs its own case here, or the change can lose that shape silently.
 #
 # Each fixture is a four-member workspace whose `app` depends on `dep` and cannot reach `other`
 # or `spare`. Every shape is run three times against the same fixture, with only the layer list
@@ -30,11 +33,13 @@
 #     This is the missing-entry half of the rule - it is what keeps a reversed edge into the layer
 #     reported - so it is pinned too: a check that dropped it would still pass the two runs above.
 #
-# A reader that loses the shape fails all three runs: the edge is then not read, so the first run
-# reports `dep` as a member the layer denies but cannot reach, and the other two never see the
-# edge either. The two expected sentences below are the only copy of the check's wording in this
-# file: they are named once and used by every shape, so a wording change is one edit here instead
-# of one per case.
+# A reader that loses the shape loses the edge, and the two runs that compare the edge against the
+# layer list catch it: the in-step run then fails with `layer app has no entry for workspace member
+# dep` (the missing-entry half, exit 1 where it expects 0), and the reachable run has no edge left
+# to compare and exits 0 where it expects 1. The missing-entry run still fails on `spare` for its
+# own reason, so it cannot tell the two apart. The two expected sentences below are the only copy
+# of the check's wording in this file: they are named once and used by every shape, so a wording
+# change is one edit here instead of one per case.
 #
 # The fixtures are temporary directories with hand-written manifests: no dependency is resolved,
 # no lock file is read. This script and the check it runs need `bash`, `awk`, `sort`, `mktemp`,
