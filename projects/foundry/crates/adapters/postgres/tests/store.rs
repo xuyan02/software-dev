@@ -16,9 +16,10 @@ use foundry_adapter_postgres::{
     PostgresEventSink, PostgresStore, PostgresTaskDispatcher, PostgresWorkflowCatalog,
 };
 use foundry_app::{
-    AccountRepository, CodeCommentRepository, EventSink, GitMergeRequestRepository, IssueFilter,
-    IssueRepository, MergeRequestRepository, ProjectRepository, RepoError, TaskDispatcher,
-    TaskFilter, TaskLinkRepository, TaskRepository, TaskService, TaskViewer, WorkflowCatalog,
+    AccountRepository, CodeCommentRepository, EventSink, FileQualityScoreRepository,
+    GitMergeRequestRepository, IssueFilter, IssueRepository, MergeRequestRepository,
+    ProjectRepository, RepoError, TaskDispatcher, TaskFilter, TaskLinkRepository, TaskRepository,
+    TaskService, TaskViewer, WorkflowCatalog,
 };
 use foundry_domain::{
     Account, AccountKind, AccountRole, Actor, ArcheMergeRequestDAO, CodeCommentDAO,
@@ -1419,4 +1420,203 @@ async fn reusing_another_requests_diff_id_is_refused() {
             .is_none(),
         "the refused write must not become the other request's diff"
     );
+}
+
+/// The memory adapter's `a_comment_is_not_stored_against_a_project_a_task_or_an_author_that_is_gone`:
+/// `code_comments.project_id`, `task_id` and `author_id` are foreign keys
+/// (`0088_code_comments.sql`), so a write that names a row that is not there is SQLSTATE 23503.
+/// `map_write_error` answers it `NotFound` - the class the memory adapter answers - instead of
+/// the `Backend` (500) an unmapped violation used to produce.
+#[tokio::test]
+async fn a_comment_is_not_stored_against_a_project_a_task_or_an_author_that_is_gone() {
+    let Some(store) = test_store().await else {
+        eprintln!("TEST_DATABASE_URL is unset; skipping Postgres integration test");
+        return;
+    };
+
+    let owner = account("comment-fk-owner");
+    AccountRepository::insert(&store, &owner, &[])
+        .await
+        .unwrap();
+    let project = Project::new(
+        format!("Comment foreign key project {}", suffix()),
+        None,
+        "git@example.com:test/repo.git",
+        owner.id,
+    )
+    .unwrap();
+    ProjectRepository::insert(&store, &project).await.unwrap();
+    let task = TaskDAO::new(
+        project.id,
+        None,
+        WorkflowId::new("development_iteration"),
+        1,
+        "Comment foreign key task".to_string(),
+        OffsetDateTime::now_utc(),
+    );
+    TaskRepository::insert(&store, &task, &[], &[])
+        .await
+        .unwrap();
+
+    let now = OffsetDateTime::now_utc();
+    let comment = |project_id: Uuid, task_id: Uuid, author_id: Uuid| CodeCommentDAO {
+        id: Uuid::now_v7(),
+        project_id,
+        task_id,
+        branch: project.git_branch.clone(),
+        path: "src/lib.rs".to_string(),
+        line: 1,
+        commit: "head".to_string(),
+        body: "no such row".to_string(),
+        author_id,
+        author_kind: owner.kind.as_str().to_string(),
+        state: CodeCommentState::Open,
+        outdated: false,
+        created_at: now,
+        updated_at: now,
+        resolved_by: None,
+        resolved_at: None,
+        closed_by: None,
+        closed_at: None,
+    };
+
+    let missing_project = comment(Uuid::now_v7(), task.id, owner.id);
+    assert!(matches!(
+        CodeCommentRepository::insert_comment(&store, &missing_project).await,
+        Err(RepoError::NotFound)
+    ));
+    let missing_task = comment(project.id, Uuid::now_v7(), owner.id);
+    assert!(matches!(
+        CodeCommentRepository::insert_comment(&store, &missing_task).await,
+        Err(RepoError::NotFound)
+    ));
+    let missing_author = comment(project.id, task.id, Uuid::now_v7());
+    assert!(matches!(
+        CodeCommentRepository::insert_comment(&store, &missing_author).await,
+        Err(RepoError::NotFound)
+    ));
+
+    let stored: i64 = sqlx::query_scalar("select count(*) from code_comments where id = any($1)")
+        .bind(vec![missing_project.id, missing_task.id, missing_author.id])
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+    assert_eq!(stored, 0, "a refused comment must not be stored");
+}
+
+/// The memory adapter's `an_award_for_a_project_that_is_not_there_is_refused`:
+/// `file_quality_scores.project_id` references `projects (id)`, so an award that names a
+/// missing project is SQLSTATE 23503 and `map_write_error` answers `NotFound`, the class the
+/// memory adapter answers.
+#[tokio::test]
+async fn an_award_for_a_project_that_is_not_there_is_refused() {
+    let Some(store) = test_store().await else {
+        eprintln!("TEST_DATABASE_URL is unset; skipping Postgres integration test");
+        return;
+    };
+
+    let blob = "b".repeat(40);
+    let missing = Uuid::now_v7();
+    for level in [1u8, 4] {
+        assert!(
+            matches!(
+                store
+                    .award_file_quality_scores(missing, level, std::slice::from_ref(&blob))
+                    .await,
+                Err(RepoError::NotFound)
+            ),
+            "level {level} for a missing project was accepted"
+        );
+    }
+}
+
+/// The memory adapter's `a_level_outside_one_to_four_is_refused`:
+/// `file_quality_scores.level` has `check (level between 1 and 4)` (`0089`), so an award outside
+/// the four levels is SQLSTATE 23514 and `map_write_error` answers `Invalid` - the class the
+/// memory adapter answers - instead of `Backend`.
+#[tokio::test]
+async fn a_level_outside_one_to_four_is_refused() {
+    let Some(store) = test_store().await else {
+        eprintln!("TEST_DATABASE_URL is unset; skipping Postgres integration test");
+        return;
+    };
+
+    let owner = account("quality-level-owner");
+    AccountRepository::insert(&store, &owner, &[])
+        .await
+        .unwrap();
+    let project = Project::new(
+        format!("Quality level project {}", suffix()),
+        None,
+        "git@example.com:test/repo.git",
+        owner.id,
+    )
+    .unwrap();
+    ProjectRepository::insert(&store, &project).await.unwrap();
+
+    let blob = "c".repeat(40);
+    for level in [0u8, 5, 255] {
+        assert!(
+            matches!(
+                store
+                    .award_file_quality_scores(project.id, level, std::slice::from_ref(&blob))
+                    .await,
+                Err(RepoError::Invalid(_))
+            ),
+            "level {level} was accepted"
+        );
+    }
+    let stored: i64 =
+        sqlx::query_scalar("select count(*) from file_quality_scores where project_id = $1")
+            .bind(project.id)
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+    assert_eq!(stored, 0, "a refused award must not be stored");
+
+    store
+        .award_file_quality_scores(project.id, 4, std::slice::from_ref(&blob))
+        .await
+        .unwrap();
+    let stored: i64 =
+        sqlx::query_scalar("select count(*) from file_quality_scores where project_id = $1")
+            .bind(project.id)
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+    assert_eq!(stored, 1);
+}
+
+/// A task link names its task through a foreign key (`0013_task_links.sql`), so
+/// `insert_task_link_row` no longer turns that 23503 into `Backend`: a link on a task that is
+/// not there is `NotFound`, like any other write that names a missing row.
+///
+/// Unlike the cases above, the memory adapter has no counterpart to pair with: it does not
+/// re-check `task_links.task_id` yet, so it still stores this link (Issue
+/// 01a247b4-5c1d-755e-987d-f5f91b8018d3). This case pins the Postgres answer only, and the
+/// mapping keeps the write out of `Backend` until the other adapter refuses it too.
+#[tokio::test]
+async fn a_task_link_on_a_task_that_is_not_there_is_not_found() {
+    let Some(store) = test_store().await else {
+        eprintln!("TEST_DATABASE_URL is unset; skipping Postgres integration test");
+        return;
+    };
+
+    let link = TaskLink {
+        id: Uuid::now_v7(),
+        task_id: Uuid::now_v7(),
+        kind: TaskLinkKind::Issue,
+        target_id: Some(Uuid::now_v7()),
+        url: None,
+        title: "Missing task".to_string(),
+        relation: TaskLinkRelation::References,
+        active: true,
+        created_by: Actor::System,
+        created_at: OffsetDateTime::now_utc(),
+        metadata: json!(null),
+    };
+    assert!(matches!(
+        TaskLinkRepository::insert(&store, &link).await,
+        Err(RepoError::NotFound)
+    ));
 }

@@ -79,9 +79,8 @@ impl MergeRequestRepository for InMemoryStore {
         // names another task has to name one the store already holds. Nothing checked it on
         // this entry point, unlike `insert` below: a call stored the task and then a request
         // whose `task_id` pointed at no row at all. Postgres refuses that write with 23503,
-        // which `map_write_error` turns into `Backend` (500) for the moment; here it is
-        // `NotFound`, the crate's answer for a write that names a missing row (see `lib.rs`
-        // and Issue 01a247c8-589d-75f5-aa88-10d6c829d5b4).
+        // which `map_write_error` turns into `NotFound` as well; here it is `NotFound`, the
+        // crate's answer for a write that names a missing row (see `lib.rs`).
         //
         // The request's project and its task stay independent keys, exactly as in 0048:
         // `project_id references projects (id)` and `task_id references tasks (id)` are two
@@ -538,8 +537,8 @@ mod tests {
     /// `arche_merge_requests.task_id ... references tasks (id)` is a foreign key in Postgres
     /// (`migrations/0048_design_space_merge_requests.sql`): a request naming a task no row
     /// holds is refused there before any row is stored (SQLSTATE 23503, which
-    /// `map_write_error` answers with `Backend` for the moment - here `NotFound`, the crate's
-    /// error for a write that names a missing row). This call used to store the task and then
+    /// `map_write_error` answers with `NotFound` - the same class this adapter answers for a
+    /// write that names a missing row). This call used to store the task and then
     /// a request whose `task_id` pointed at nothing.
     ///
     /// What 0048 does not tie together is the request's project and its task:
