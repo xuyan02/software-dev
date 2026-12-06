@@ -19,12 +19,13 @@
 ## 审查前读取
 
 1. `task_get` 读取任务详情，确认当前任务是项目说明书内容审查，并取得 `<task-id>`。
-2. 用 `project` 工具读取 arche_url、arche_branch、git_repository，然后准备 Arche 工作区：
+2. 用 `project` 工具读取 arche_url、arche_branch、git_repository。工作区与源码准备按
+   `arche` 技能的「工作区准备」一节执行（先校验 `/home/project` 归属，再按项目 `git_branch`
+   检出源码）；不要直接对已有工作区执行 `arche clone`。
+
+3. 在 Arche 工作区检出写作分支：
 
    ```bash
-   mkdir -p /home/project
-   arche clone <arche_url> /home/project \
-     --branch <arche_branch>
    cd /home/project
    arche fetch
    arche checkout project-document-<task-id>
@@ -36,11 +37,10 @@
    ```text
    branch: project-document-<task-id>
    ```
-   已存在工作区时不要只 `arche pull`，要先 `arche fetch` 再检出写作分支。
 
-3. `arche show project/document --format md` 读取项目说明书全文。
-4. `arche comment list project/document --open` 读取已有未解决意见，避免重复。
-5. `task_links_list` 找到当前任务关联的 Issue，再用 `issue_get` 读取澄清记录。
+4. `arche show project/document --format md` 读取项目说明书全文。
+5. `arche comment list project/document --open` 读取已有未解决意见，避免重复。
+6. 用第 1 步 `task_get` 返回的 links 找到当前任务关联的 Issue，再用 `issue_get` 读取澄清记录。
 
 ## 审查方法
 
@@ -84,7 +84,7 @@
 - 评论正文必须写明章节（例如“定位 / 不是什么”），因为 Arche 评论只挂在对象上，没有字段级锚点。
 - 只指出问题，不给修改方案；不重复已有未解决评论。
 - 不修改项目说明书正文。
-- 评论必须推送到写作分支，否则 Writer 看不到。评论不属于对象提交，不需要
+- 评论必须推送到写作分支，否则项目文档撰写智能体看不到。评论不属于对象提交，不需要
   `arche add` 或 `arche commit`：
   ```bash
   arche push
@@ -93,7 +93,7 @@
 ## 结论
 
 1. 调用 `task_allowed_operations`。
-2. 只要写了评论，就必须调用 `task_operation`，`operation` 使用 `task_allowed_operations` 返回的 `rejected` 操作名，任务回到 Writer。
+2. 只要写了评论，就必须调用 `task_operation`，`operation` 使用 `task_allowed_operations` 返回的 `rejected` 操作名，任务回到项目文档撰写智能体。
 3. 一条评论都没写时：
    - 清掉本分支上的历史评论，避免受保护分支合入时因评论被拒：
      ```bash
@@ -112,7 +112,7 @@
        "source_branch": "project-document-<task-id>",
        "target_branch": "<arche_branch>",
        "title": "Project document: <project name>",
-       "description": "项目说明书已完成文风审查和内容审查，申请合入设计空间。"
+       "description": "项目说明书已完成文风审查和内容审查，申请合入 Arche。"
      }
      ```
    - MR 创建/刷新成功后，才调用 `task_operation`，`operation` 使用返回的 `approved` 操作名。

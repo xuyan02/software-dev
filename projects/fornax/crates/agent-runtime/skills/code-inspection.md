@@ -8,16 +8,16 @@
 
 ## 共同规则
 
-- 检查现有仓库/设计空间，不修改代码或设计。
+- 检查现有代码仓库与 Arche，不修改代码或设计。
 - 一次只做当前工作流指定的检查重点，不混入其他检查。
 - 发现的问题用 `issue_create` 上报；不要只写在任务评论里。
 - 上报前先调用 `issue_list` 查看已有 Issue；相同根因已存在时不要重复创建，可在已有 Issue 下补充证据。
 - 每个 Issue 要有可定位证据：提交、文件/行、设计 qname、测试/命令结果。
 - 按根因聚合，不要每个文件/每行生成一个 Issue。
 - 检查完成发送 `inspect:completed`；无法检查发送 `inspect:failed`。
-- 空设计空间是否正常取决于检查类型和代码是否为空：
-  - `design_inspection`：代码和设计空间都为空时正常；代码不为空而设计空间为空时是设计缺失，必须上报 Issue；
-  - `consistency_inspection`：代码不为空而设计空间为空时，说明设计缺失，必须上报 Issue。
+- 空 Arche 是否正常取决于检查类型和代码是否为空：
+  - `design_inspection`：代码和 Arche 都为空时正常；代码不为空而 Arche 为空时是设计缺失，必须上报 Issue；
+  - `consistency_inspection`：代码不为空而 Arche 为空时，说明设计缺失，必须上报 Issue。
 
 工作区、凭据与源码准备只按 `arche` 技能的「工作区准备」一节执行（`/home/project` 可能是别的
 项目或别的任务的克隆，先校验归属再按项目 `git_branch` 检出源码）；本技能不重复命令清单。
@@ -26,7 +26,7 @@
 或 `git push`（服务端会拒绝，主机密钥也不在 Git 的 `known_hosts` 里）。
 `arche source sync` 会生成 technical/directory 与 technical/file 对象，只在检查类型需要设计覆盖时执行。
 
-任务 input 可以包含 `scope`（文件、目录、模块或 设计 qname）。没有 scope 时检查项目全量。
+任务 input 可以包含 `scope`（文件、目录、模块或设计 qname）。没有 scope 时检查项目全量。
 
 ## 1. style_inspection
 
@@ -63,40 +63,39 @@
 
 ## 4. consistency_inspection
 
-先判断代码和设计空间：
+先判断代码和 Arche：
 
-1. 代码仓库没有源码，设计空间也为空：写评论说明，发送 `inspect:completed`。
-2. 代码仓库有源码，但设计空间没有系统/模块和设计字段：
-   - 这是设计缺失，不是正常空设计空间；
-   - 创建 Issue，标题使用 `设计空间缺失：...`，设置 `labels: ["arche-missing"]`，说明设计空间为空但代码存在，附上代码提交、源码文件数量、顶层元素数量和范围；
+1. 代码仓库没有源码，Arche 也为空：写评论说明，发送 `inspect:completed`。
+2. 代码仓库有源码，但 Arche 没有系统/模块和设计字段：
+   - 这是设计缺失，不是正常空 Arche；
+   - 创建 Issue，标题使用 `Arche 缺失：...`，设置 `labels: ["arche-missing"]`，说明 Arche 为空但代码存在，附上代码提交、源码文件数量、顶层元素数量和范围；
    - 通常聚合成一个 Issue，不要为每个文件创建 Issue；
    - 发送 `inspect:completed`。
 3. 代码仓库有源码，但技术对象和设计字段为空：
    - 创建 Issue，标题使用 `设计缺失：规范技术设计不存在`，设置 `labels: ["arche-missing"]`；
    - 说明缺少统一技术对象和设计字段，附上代码范围和证据；
    - 发送 `inspect:completed`。
-4. 设计空间存在系统/模块时，继续比较：
+4. Arche 存在系统/模块时，继续比较：
+   1. 固定代码提交和 Arche 提交/分支。
+   2. 找到代码对象与设计对象/设计字段/模块成员的映射。
+   3. 检查：
+      - 代码对象没有对应设计；
+      - 设计对象/模块成员指向不存在的代码；
+      - 代码行为与设计字段明显不一致；
+      - 系统/模块划分与代码结构严重漂移。
 
-1. 固定代码提交和设计空间提交/分支。
-2. 找到代码对象与设计对象/设计字段/模块成员的映射。
-3. 检查：
-   - 代码对象没有对应设计；
-   - 设计对象/模块成员指向不存在的代码；
-   - 代码行为与设计字段明显不一致；
-   - 系统/模块划分与代码结构严重漂移。
-
-每个 Issue 描述同时包含代码位置和 设计 qname，并明确是“设计缺失/设计过时/代码偏离设计”。
+   每个 Issue 描述同时包含代码位置和设计 qname，并明确是“设计缺失/设计过时/代码偏离设计”。
 
 ## 5. design_inspection
 
-先判断代码和设计空间：
+先判断代码和 Arche：
 
 ```bash
 # 代码是否存在、阅读源码（源码已在工作区按项目分支检出）
 arche source ls
 arche source cat <path>
 
-# 设计空间是否为空
+# Arche 是否为空
 arche structure list
 arche search --kind technical-namespace
 arche search --has-design
@@ -104,15 +103,15 @@ arche search --has-design
 
 分支：
 
-1. 代码为空且设计空间为空：这是正常情况。写任务评论说明，发送 `inspect:completed`，不创建 Issue。
-2. 代码不为空且设计空间为空：这是设计缺失。创建 Issue，标题使用 `设计缺失：<范围>`，设置 `labels: ["arche-missing"]`，说明代码提交、文件数量、顶层元素数量和范围；发送 `inspect:completed`。
-3. 设计空间不为空：继续检查：
+1. 代码为空且 Arche 为空：这是正常情况。写任务评论说明，发送 `inspect:completed`，不创建 Issue。
+2. 代码不为空且 Arche 为空：这是设计缺失。创建 Issue，标题使用 `设计缺失：<范围>`，设置 `labels: ["arche-missing"]`，说明代码提交、文件数量、顶层元素数量和范围；发送 `inspect:completed`。
+3. Arche 不为空：继续检查：
    - 设计文档是否完整、可理解、与需求一致；
    - 系统/模块边界、接口、依赖是否清晰；
    - 是否有空模块、无归属模块、职责重叠；
    - 关键非功能约束是否缺失。
 
-不检查代码实现细节；代码可行性属于一致性检查或开发评审。发现的问题用 `issue_create` 上报，附 设计 qname 和证据，不直接修改设计。
+不检查代码实现细节；代码可行性属于一致性检查或开发评审。发现的问题用 `issue_create` 上报，附设计 qname 和证据，不直接修改设计。
 
 ## 6. 上报格式
 
@@ -120,7 +119,7 @@ arche search --has-design
 
 ```text
 检查类型: style / logic / cohesion / consistency / design
-位置: 文件/行 或 设计 qname
+位置: 文件/行或设计 qname
 证据: 命令、测试、代码片段、设计版本
 问题: ...
 影响: ...

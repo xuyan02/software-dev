@@ -1,4 +1,4 @@
-# 设计空间需求审查技能
+# Arche 需求审查技能
 
 ## 评审完整性
 
@@ -6,7 +6,7 @@
 
 ## 目标
 
-审查 Arche 设计空间 `requirement` 空间的结构化需求，不修改需求正文，不审批、不发布。
+审查 Arche 的 `requirement` 空间的结构化需求，不修改需求正文，不审批、不发布。
 
 不使用 `document` 工具。
 
@@ -87,8 +87,7 @@ arche comment list requirement --open --subtree > /tmp/requirements-comments.md
    arche check
    ```
    `arche check` 逐条打印问题，发现问题时以**非零**退出；非零即有阻塞问题，逐条修复后重跑，
-   仍有问题即打回。（运行时里的同名检查按 `empty_output` 判定，见
-   `crates/agent-runtime/src/architecture_quality.rs` 的 `CheckSpec`。）
+   仍有问题即打回。
 
 ## 意见
 

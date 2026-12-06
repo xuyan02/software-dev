@@ -150,7 +150,7 @@ tail -n 100 /tmp/<名字>.log
 
 ## 被审查打回后
 
-测试证据写在任务评论里（本技能第 5、58 行），返工同样走任务评论；锚点文档与
+测试证据写在任务评论里（「工作流程」第 9 步与本节第 3 步），返工同样走任务评论；锚点文档与
 `annotations_*` / `content` / `toc` / `validate` 工具已经移除（见
 `migrations/0067_drop_anchor_documents.sql`、`0068_strip_document_review_links.sql`）。
 

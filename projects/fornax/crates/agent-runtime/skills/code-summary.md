@@ -111,7 +111,7 @@ Arche 没有独立文档树：评论直接挂在对象 qname 上，设计内容�
 
 1. 用 `arche source cat <path>` 读取源码；需要时读取调用方、测试和相关文件；
 2. 用 `arche show technical/file/<path>` 查看 File 对象、设计字段和已有子对象；
-3. 找出 `source` 指向当前文件的已有 namespace、class、interface、method、function、part、mixin；
+3. 找出 `source` 指向当前文件的已有 Namespace、Class、Interface、Method、Function、Part、Mixin；
 4. 根据源码反推设计：
    - 这个文件放什么功能或顶层类型；
    - 每个类型/函数的职责、边界、契约和关键约束；
@@ -308,8 +308,8 @@ Arche 没有独立文档树：评论直接挂在对象 qname 上，设计内容�
 - 评论正文不拼进单引号参数；写评论、resolve 结论一律从 stdin 读，命令形式与理由见 `arche` 技能的
   「评论」一节（那里是评论命令的唯一权威）；
 - 命令、参数和 qname 一律以 `arche help`（以及对应对象的 `arche help <kind>`）为准，不凭记忆拼参数；
-- `shell` 只把前 64 KiB 交给模型（尾部是 `[output truncated]`），读长内容的落盘与分段读法见
-  `arche` 技能的「工作区与读取纪律」。Review 尤其如此：没读到的部分不会产生评论，门禁会把
+- `shell` 的输出上限与截断标记见 `arche` 技能的「工作区与读取纪律」一节（那里是这条规则的唯一描述）；
+  读长内容先落盘、量行数、再按区间读完。Review 尤其如此：没读到的部分不会产生评论，门禁会把
   「评论少」当成通过。
 
 ### 10.2 自检

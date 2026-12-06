@@ -223,6 +223,9 @@ mod tests {
             "code-inspection",
             "project-clarification",
             "design-consistency",
+            "project-document-content-review",
+            "project-document-writing",
+            "test-report-review",
         ] {
             let skill = skill(id).expect("skill");
             assert!(
@@ -232,11 +235,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn rejects_unknown_skill() {
-        let error = compose_system_prompt("base", &["missing".to_string()]).unwrap_err();
-        assert_eq!(error.0, "missing");
-    }
     #[test]
     fn appends_design_content_review_skill() {
         let prompt = compose_system_prompt("base", &["design-content-review".to_string()]).unwrap();
@@ -275,6 +273,12 @@ mod tests {
         // text kept in the skill: a copy drifts as soon as a prompt is reworded.
         assert!(prompt.contains("`sections`"));
         assert!(!prompt.contains("当前工作项：kind="));
+    }
+
+    #[test]
+    fn rejects_unknown_skill() {
+        let error = compose_system_prompt("base", &["missing".to_string()]).unwrap_err();
+        assert_eq!(error.0, "missing");
     }
 
     #[test]

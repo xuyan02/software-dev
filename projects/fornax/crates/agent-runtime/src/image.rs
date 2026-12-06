@@ -4,7 +4,9 @@
 //! resized and re-encoded here, so agents never have to compress manually and
 //! the model request stays within provider limits.
 
-use crate::{Tool, ToolContext, ToolError, ToolImage, ToolOutput};
+use crate::{
+    Shell, Tool, ToolContext, ToolError, ToolImage, ToolOutput, ToolSpec, tool_shell::quote,
+};
 use async_trait::async_trait;
 use base64::Engine;
 use image_lib::{
@@ -15,21 +17,19 @@ use serde_json::{Value, json};
 use std::io::Cursor;
 use std::sync::Arc;
 
-use crate::tool_shell::quote;
-use crate::{Shell, ToolSpec};
-
 /// Longest side sent to the model. The provider downsamples large images to
 /// roughly 1300 px anyway, so this keeps readable UI text without wasting
 /// bandwidth, and stays below the 4096 px per-side limit for batched images.
 const MAX_IMAGE_DIMENSION: u32 = 2048;
-/// Largest encoded image sent to the model. The provider downscales large
-/// images to roughly 1300 px anyway, so a small JPEG is enough; 100 KiB keeps
-/// even large batches far below the request-size limits.
+/// Largest encoded image sent to the model. A screenshot at
+/// `MAX_IMAGE_DIMENSION` re-encodes to well under 100 KiB, and 100 KiB per
+/// image keeps even a large batch below the provider's request-size limit.
 const MAX_IMAGE_BYTES: usize = 100 * 1024;
 
-/// How many bytes of a file may be downloaded before decoding it as an image. Far above
-/// `MAX_IMAGE_BYTES` so any real screenshot passes, far below "whatever happens to be at that
-/// path": the download used to be read whole (`tokio::fs::read`) before the limit was applied.
+/// How many bytes of a file may be downloaded before it is decoded as an image.
+/// Far above `MAX_IMAGE_BYTES` so any real screenshot passes, far below
+/// "whatever happens to be at that path": agentd hosts every task, so the size
+/// is checked on the file before it is read into memory.
 const MAX_READ_BYTES: u64 = 64 * 1024 * 1024;
 /// Refuse absurdly large dimensions before decoding. A 16384 px RGBA image is
 /// already 1 GiB in memory; larger inputs must be scaled by the caller.
@@ -278,10 +278,9 @@ fn flatten_on_white(image: &DynamicImage) -> RgbImage {
 async fn read_bytes(shell: &Arc<dyn Shell>, path: &str) -> Result<Vec<u8>, ToolError> {
     let local = std::env::temp_dir().join(format!("fornax-read-image-{}", uuid::Uuid::now_v7()));
     if shell.download(path, &local).await.is_ok() {
-        // The size is checked on the file before it is read: `MAX_IMAGE_BYTES` only applied
-        // after the whole file was in memory, so asking `read_image` for a large workspace file
-        // (the path only has to end in `.png`/`.jpg`) made agentd hold its full size - and
-        // agentd hosts every task of the agent.
+        // The size is checked on the file before it is read: agentd hosts every task,
+        // so a path that merely ends in `.png`/`.jpg` must not make it hold the whole
+        // file in memory.
         let size = tokio::fs::metadata(&local)
             .await
             .map(|metadata| metadata.len())
@@ -295,14 +294,14 @@ async fn read_bytes(shell: &Arc<dyn Shell>, path: &str) -> Result<Vec<u8>, ToolE
                 .await
                 .map_err(|error| ToolError::Failed(error.to_string()))
         };
-        // Removed on every path: a failed read used to leave the download behind for good.
+        // Removed on every path, so a failed read cannot leave the download behind.
         let _ = tokio::fs::remove_file(&local).await;
         return read;
     }
-    // The same limit, checked before the file is read: this fallback base64-encodes the whole
-    // file and takes the output through `ShellOutput`, so a download that failed for any
-    // reason (a shell that does not implement `download`, a `podman cp` that did not run)
-    // would otherwise carry an arbitrarily large file into this process and decode it.
+    // The same limit is checked before the file is read: this fallback base64-encodes the
+    // whole file and takes the output through `ShellOutput`, so a download that failed for
+    // any reason (a shell that does not implement `download`, a `podman cp` that did not
+    // run) must not carry an arbitrarily large file into this process and decode it.
     let size = shell
         .exec(&format!("wc -c < {}", quote(path)))
         .await

@@ -22,7 +22,7 @@
      `git -C /home/project checkout --force <报告里的 commit>`；
    - 报告里的 commit 必须能在 `/home/project` 里查到（`git -C /home/project cat-file -e <commit>`）。
      取不到这个提交就是「无法复核」，按阻塞问题写评论，不要凭旧工作区下结论。
-5. Arche 工作区按 `arche help` 取：已有则 `arche pull`，没有则 `arche clone <arche_url> /home/project`；
+5. Arche 工作区按 `arche` 技能的「工作区准备」一节准备（先校验 `/home/project` 归属）；
    用 `arche show` / `arche search --kind requirement-*` 读取需求，用 `arche ls` / `arche show`
    读取技术设计对象。
 6. 读取 Issue 和任务评论中的测试计划、开发记录、测试报告和已有评审意见。
@@ -79,8 +79,8 @@
 
 提交结论：
 
-- 写了评审意见：调用 `task_allowed_operations`，再用返回的 reject 操作调用 `task_operation`。
-- 没有评审意见：用返回的 approve 操作调用 `task_operation`。
+- 写了评审意见：调用 `task_allowed_operations`，再用它返回的当前阶段 `rejected` 操作名调用 `task_operation`。
+- 没有评审意见：用 `task_allowed_operations` 返回的当前阶段 `approved` 操作名调用 `task_operation`。
 
 ## 不要做的事
 

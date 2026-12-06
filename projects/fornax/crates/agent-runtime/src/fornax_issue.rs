@@ -5,6 +5,7 @@ use serde_json::{Value, json};
 use std::sync::Arc;
 use uuid::Uuid;
 
+use crate::tool::{parse_uuid, pretty};
 use crate::{FornaxClient, Tool, ToolContext, ToolError, ToolOutput, ToolSpec};
 
 pub struct TaskLinksListTool {
@@ -41,7 +42,7 @@ impl Tool for TaskLinksListTool {
             .list_task_links(task_id)
             .await
             .map_err(|error| ToolError::Failed(error.to_string()))?;
-        pretty(links)
+        Ok(pretty(&links)?.with_structured(links))
     }
 }
 
@@ -80,7 +81,7 @@ impl Tool for IssueGetTool {
             .get_issue(issue_id)
             .await
             .map_err(|error| ToolError::Failed(error.to_string()))?;
-        pretty(issue)
+        Ok(pretty(&issue)?.with_structured(issue))
     }
 }
 
@@ -134,7 +135,7 @@ impl Tool for IssueCommentTool {
             .comment_issue(issue_id, body, internal)
             .await
             .map_err(|error| ToolError::Failed(error.to_string()))?;
-        pretty(issue)
+        Ok(pretty(&issue)?.with_structured(issue))
     }
 }
 
@@ -160,21 +161,6 @@ fn current_task_id(arguments: &Value, context: &ToolContext) -> Result<Uuid, Too
     };
     raw.parse()
         .map_err(|_| ToolError::InvalidArguments(format!("invalid task_id: {raw}")))
-}
-
-fn parse_uuid(arguments: &Value, key: &str) -> Result<Uuid, ToolError> {
-    arguments
-        .get(key)
-        .and_then(Value::as_str)
-        .ok_or_else(|| ToolError::InvalidArguments(format!("missing {key}")))?
-        .parse()
-        .map_err(|_| ToolError::InvalidArguments(format!("invalid {key}")))
-}
-
-fn pretty(value: Value) -> Result<ToolOutput, ToolError> {
-    let content = serde_json::to_string_pretty(&value)
-        .map_err(|error| ToolError::Failed(error.to_string()))?;
-    Ok(ToolOutput::success(content).with_structured(value))
 }
 
 pub struct IssueCreateTool {
@@ -231,7 +217,7 @@ impl Tool for IssueCreateTool {
             .create_issue(body)
             .await
             .map_err(|error| ToolError::Failed(error.to_string()))?;
-        pretty(issue)
+        Ok(pretty(&issue)?.with_structured(issue))
     }
 }
 
@@ -324,7 +310,7 @@ impl Tool for IssueTransitionTool {
             .transition_issue(issue_id, to, resolution, duplicate_of, pool)
             .await
             .map_err(|error| ToolError::Failed(error.to_string()))?;
-        pretty(issue)
+        Ok(pretty(&issue)?.with_structured(issue))
     }
 }
 
@@ -360,7 +346,7 @@ impl Tool for IssueTriageBatchTool {
             .issue_triage_batch()
             .await
             .map_err(|error| ToolError::Failed(error.to_string()))?;
-        pretty(batch)
+        Ok(pretty(&batch)?.with_structured(batch))
     }
 }
 
@@ -412,7 +398,7 @@ async fn pooled_issues(client: &FornaxClient, pool: &str) -> Result<ToolOutput, 
         .list_pooled_issues(pool)
         .await
         .map_err(|error| ToolError::Failed(error.to_string()))?;
-    pretty(issues)
+    Ok(pretty(&issues)?.with_structured(issues))
 }
 
 pub struct IssueListTool {
@@ -450,7 +436,7 @@ impl Tool for IssueListTool {
             .list_issues()
             .await
             .map_err(|error| ToolError::Failed(error.to_string()))?;
-        pretty(issues)
+        Ok(pretty(&issues)?.with_structured(issues))
     }
 }
 
@@ -505,7 +491,7 @@ impl Tool for IssueTriageResultTool {
             .set_issue_triage(issue_id, body)
             .await
             .map_err(|error| ToolError::Failed(error.to_string()))?;
-        pretty(issue)
+        Ok(pretty(&issue)?.with_structured(issue))
     }
 }
 

@@ -16,7 +16,7 @@
 - 运行时给每个 agent 注册同一套工具，所以 `issue_create` 也出现在分诊角色的工具清单里；分诊不创建
   Issue，这是角色约束，不是“工具不存在”。
 
-Git 凭据和配置已经由 agentd 预先配好，直接运行 `git` / `arche` 命令；不要自己设置 `HOME`、`GIT_CONFIG_GLOBAL` 或 `GIT_TERMINAL_PROMPT`。源码 URL 记录在设计空间，`arche clone` 自动继承；已有工作区需要切换时用 `arche source set-url <git_url>`。
+Git 凭据和配置已经由 agentd 预先配好，直接运行 `git` / `arche` 命令；不要自己设置 `HOME`、`GIT_CONFIG_GLOBAL` 或 `GIT_TERMINAL_PROMPT`。源码 URL 记录在 Arche，`arche clone` 自动继承；已有工作区需要切换时用 `arche source set-url <git_url>`。
 
 如果工作区根同时有 `.arche/` 和 `.git`（Arche source worktree），Git 提交前必须确保 `.arche/` 在 `.gitignore` 中并被忽略。这条守卫只有这一份实现，所有阶段的提交都用它（不要在别处重写）：
 
@@ -30,18 +30,18 @@ git diff --cached --name-only | grep -q '^\.arche/' && { echo 'refusing to commi
 
 绝不把 `.arche/` 提交进源码。代码修复在 `/home/project` 提交，不在 Arche 工作区提交源码。
 
-代码仓库和设计空间路径：
+代码仓库和 Arche 路径：
 
 ```text
 源码仓库（git）：      /home/project
-设计空间（`.arche/`）：/home/project/.arche
+Arche（`.arche/`）：      /home/project/.arche
 ```
 
 两者共用 `/home/project` 这一个工作区，不是两个目录：`arche` 在 `/home/project/.arche`
-里维护设计空间，git 在同一个目录里管理源码。源码分支与设计分支在同一个工作区里切换，
+里维护 Arche，git 在同一个目录里管理源码。源码分支与设计分支在同一个工作区里切换，
 所以提交源码前必须保证 `.arche/` 被忽略（见上）。
 
-## 关闭责任
+### 关闭责任
 
 每个 Issue 都有明确的关闭者，不要越权关闭别人的 Issue：
 
@@ -123,15 +123,15 @@ agent 可以关闭已经 resolved 的 Issue，但不能代替人类拒绝或重�
    - **咨询或其他非开发问题**：写评论说明，不创建任务。
 
 5. 所有 pending 处理完后，用 `task_allowed_operations` 找到 `triage:done` 并发送；无法继续时发送平台失败操作 `failed`。
-6. 不修改代码或设计空间，不推送分支，不创建 MR。
+6. 不修改代码或 Arche，不推送分支，不创建 MR。
 
 ### 设计缺失
 
-Issue 带 `arche-missing` 标签，或代码存在但设计空间为空时：
+Issue 带 `arche-missing` 标签，或代码存在但 Arche 为空时：
 
 - 这只说明“需要设计”，不是分诊创建基线任务的依据；
 - 必须 `pooled(pool=architecture_design)`，把代码范围、文件数量、证据和要求写进 Issue 评论；
-- 由 `architecture_design_iteration` 分派器读取架构设计池，检查设计空间后决定 `design_baseline` 还是 `design`，并在 `design_scope=architecture` 下创建对应子任务；
+- 由 `architecture_design_iteration` 分派器读取架构设计池，检查 Arche 后决定 `design_baseline` 还是 `design`，并在 `design_scope=architecture` 下创建对应子任务；
 - 架构设计验收后把后续工作交给详细设计池，由 `detailed_design_iteration` 在 `design_scope=detailed` 下继续细化；
 - 同一个设计问题涉及多个 Issue 时，分派器会合并成一个设计任务；分诊不要自己合并成任务。
 
@@ -177,7 +177,7 @@ arche pull
 
 ### design（designer）
 
-1. 修改设计空间：更新设计字段、模块成员、系统/模块结构、设计约束。
+1. 修改 Arche：更新设计字段、模块成员、系统/模块结构、设计约束。
    - 技术对象挂在 `technical/...`；
    - 目录设计字段写在 `technical/directory/<path>` 的 position 字段；
    - 命名空间设计字段写在 `technical/namespace/<name>` 的 position 字段；
@@ -221,7 +221,7 @@ arche push
 
 ### develop（developer）
 
-1. 读取 Issue、分诊报告、修复计划、设计空间 main 和当前任务的 Git MR 评论。
+1. 读取 Issue、分诊报告、修复计划、Arche 分支 `main` 和当前任务的 Git MR 评论。
 2. 检出已有代码分支；只有在本地和远端都没有时才从目标分支创建：
 ```bash
 if git -C /home/project rev-parse --verify refs/heads/code/<issue-id> >/dev/null 2>&1; then

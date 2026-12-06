@@ -1,14 +1,16 @@
-//! The `code` tool: inspect source and manage task-scoped review comments.
+//! The `code` tool: inspect source and manage review comments.
 //!
 //! Code is read through the control plane; reviewers never clone the
-//! repository. Comments are independent of Git merge requests and live on the
-//! task, at a repository path and line.
+//! repository. Comments are independent of Git merge requests and are scoped
+//! by branch, at a repository path and line: `revision` must be a branch name,
+//! never a commit, so a comment stays reachable while the branch moves.
 
 use async_trait::async_trait;
 use serde_json::{Value, json};
 use std::sync::Arc;
 use uuid::Uuid;
 
+use crate::tool::{parse_str, parse_uuid};
 use crate::{FornaxClient, Tool, ToolContext, ToolError, ToolOutput, ToolSpec};
 
 pub struct CodeTool {
@@ -18,14 +20,6 @@ pub struct CodeTool {
 impl CodeTool {
     pub fn new(client: Arc<FornaxClient>) -> Self {
         Self { client }
-    }
-
-    async fn task_id(&self, context: &ToolContext) -> Result<Uuid, ToolError> {
-        context
-            .task_id
-            .as_deref()
-            .and_then(|id| id.parse::<Uuid>().ok())
-            .ok_or_else(|| ToolError::InvalidArguments("missing task context".to_string()))
     }
 }
 
@@ -47,7 +41,7 @@ impl Tool for CodeTool {
                         "enum": ["tree", "read", "diff", "comments", "comment", "reply", "resolve", "close", "reopen", "files", "scores", "prune_scores"]
                     },
                     "path": { "type": "string" },
-                    "revision": { "type": "string", "description": "Required for tree/read/files/scores/comments/comment. Commit, branch or tag for code reads; for comments it must be a branch name (comments are scoped by branch)." },
+                    "revision": { "type": "string", "description": "Required for tree/read/files/scores/prune_scores/comments/comment. A commit, branch or tag for code reads; for comments and prune_scores it must be a branch name (comments are scoped by branch, and prune_scores prunes one branch's scores)." },
                     "recursive": { "type": "boolean" },
                     "from": { "type": "string" },
                     "to": { "type": "string" },
@@ -76,15 +70,15 @@ impl Tool for CodeTool {
     }
 
     async fn call(&self, arguments: Value, context: &ToolContext) -> Result<ToolOutput, ToolError> {
-        let task_id = self.task_id(context).await?;
-        let action = required(&arguments, "action")?;
+        let task_id = require_task_id(context)?;
+        let action = parse_str(&arguments, "action")?;
         let result = match action {
             "tree" => {
                 self.client
                     .code_tree(
                         task_id,
                         arguments.get("path").and_then(Value::as_str).unwrap_or(""),
-                        Some(required(&arguments, "revision")?),
+                        Some(parse_str(&arguments, "revision")?),
                         arguments
                             .get("recursive")
                             .and_then(Value::as_bool)
@@ -96,8 +90,8 @@ impl Tool for CodeTool {
                 self.client
                     .code_file(
                         task_id,
-                        required(&arguments, "path")?,
-                        Some(required(&arguments, "revision")?),
+                        parse_str(&arguments, "path")?,
+                        Some(parse_str(&arguments, "revision")?),
                         arguments
                             .get("offset")
                             .and_then(Value::as_u64)
@@ -113,8 +107,8 @@ impl Tool for CodeTool {
                 self.client
                     .code_diff(
                         task_id,
-                        required(&arguments, "from")?,
-                        required(&arguments, "to")?,
+                        parse_str(&arguments, "from")?,
+                        parse_str(&arguments, "to")?,
                     )
                     .await
             }
@@ -166,14 +160,9 @@ impl Tool for CodeTool {
                 self.client
                     .code_comment(
                         task_id,
-                        required(&arguments, "path")?,
-                        arguments
-                            .get("line")
-                            .and_then(Value::as_u64)
-                            .ok_or_else(|| {
-                                ToolError::InvalidArguments("missing line".to_string())
-                            })? as u32,
-                        required(&arguments, "body")?,
+                        parse_str(&arguments, "path")?,
+                        required_u32(&arguments, "line")?,
+                        parse_str(&arguments, "body")?,
                         branch_revision(&arguments)?,
                     )
                     .await
@@ -183,7 +172,7 @@ impl Tool for CodeTool {
                     .code_reply(
                         task_id,
                         parse_uuid(&arguments, "comment_id")?,
-                        required(&arguments, "body")?,
+                        parse_str(&arguments, "body")?,
                     )
                     .await
             }
@@ -203,46 +192,31 @@ impl Tool for CodeTool {
                     .await
             }
             "files" => {
-                let level = arguments
-                    .get("level")
-                    .and_then(Value::as_u64)
-                    .ok_or_else(|| ToolError::InvalidArguments("missing level".to_string()))?
-                    as u8;
+                let level = required_u8(&arguments, "level")?;
                 self.client
-                    .code_files(task_id, level, Some(required(&arguments, "revision")?))
+                    .code_files(task_id, level, Some(parse_str(&arguments, "revision")?))
                     .await
             }
             "scores" => {
-                let level = arguments
-                    .get("level")
-                    .and_then(Value::as_u64)
-                    .ok_or_else(|| ToolError::InvalidArguments("missing level".to_string()))?
-                    as u8;
+                let level = required_u8(&arguments, "level")?;
                 let files = arguments
                     .get("files")
                     .and_then(Value::as_array)
                     .ok_or_else(|| ToolError::InvalidArguments("missing files".to_string()))?
                     .iter()
                     .map(|file| {
-                        let path = file.get("path").and_then(Value::as_str).ok_or_else(|| {
-                            ToolError::InvalidArguments("missing path".to_string())
-                        })?;
-                        let blob_sha =
-                            file.get("blob_sha")
-                                .and_then(Value::as_str)
-                                .ok_or_else(|| {
-                                    ToolError::InvalidArguments("missing blob_sha".to_string())
-                                })?;
+                        let path = parse_str(file, "path")?;
+                        let blob_sha = parse_str(file, "blob_sha")?;
                         Ok((path.to_string(), blob_sha.to_string()))
                     })
                     .collect::<Result<Vec<_>, ToolError>>()?;
                 self.client
-                    .award_code_scores(task_id, level, required(&arguments, "revision")?, &files)
+                    .award_code_scores(task_id, level, parse_str(&arguments, "revision")?, &files)
                     .await
             }
             "prune_scores" => {
                 self.client
-                    .prune_code_scores(task_id, required(&arguments, "revision")?)
+                    .prune_code_scores(task_id, parse_str(&arguments, "revision")?)
                     .await
             }
             other => {
@@ -260,7 +234,7 @@ impl Tool for CodeTool {
 /// Comments are scoped by branch, never by commit: a commit revision would
 /// make the comment disappear as soon as the branch moves.
 fn branch_revision(arguments: &Value) -> Result<&str, ToolError> {
-    let revision = required(arguments, "revision")?;
+    let revision = parse_str(arguments, "revision")?;
     let full_sha = revision.len() == 40 && revision.bytes().all(|byte| byte.is_ascii_hexdigit());
     if revision.trim().is_empty() || full_sha {
         return Err(ToolError::InvalidArguments(
@@ -270,15 +244,31 @@ fn branch_revision(arguments: &Value) -> Result<&str, ToolError> {
     Ok(revision)
 }
 
-fn required<'a>(arguments: &'a Value, key: &str) -> Result<&'a str, ToolError> {
+/// The task a `code` call applies to: `ToolContext::task_id`, as a UUID.
+fn require_task_id(context: &ToolContext) -> Result<Uuid, ToolError> {
+    context
+        .task_id
+        .as_deref()
+        .and_then(|id| id.parse::<Uuid>().ok())
+        .ok_or_else(|| ToolError::InvalidArguments("missing task context".to_string()))
+}
+
+/// Read one required integer argument as `u64`.
+fn required_u64(arguments: &Value, key: &str) -> Result<u64, ToolError> {
     arguments
         .get(key)
-        .and_then(Value::as_str)
+        .and_then(Value::as_u64)
         .ok_or_else(|| ToolError::InvalidArguments(format!("missing {key}")))
 }
 
-fn parse_uuid(arguments: &Value, key: &str) -> Result<Uuid, ToolError> {
-    required(arguments, key)?
-        .parse()
-        .map_err(|_| ToolError::InvalidArguments(format!("invalid {key}")))
+/// Read one required integer argument as `u32` (line numbers, page limits).
+fn required_u32(arguments: &Value, key: &str) -> Result<u32, ToolError> {
+    u32::try_from(required_u64(arguments, key)?)
+        .map_err(|_| ToolError::InvalidArguments(format!("{key} is too large")))
+}
+
+/// Read one required integer argument as `u8` (review levels are 1..=4).
+fn required_u8(arguments: &Value, key: &str) -> Result<u8, ToolError> {
+    u8::try_from(required_u64(arguments, key)?)
+        .map_err(|_| ToolError::InvalidArguments(format!("{key} is too large")))
 }

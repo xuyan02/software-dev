@@ -5,6 +5,7 @@ use serde_json::{Value, json};
 use std::sync::Arc;
 use uuid::Uuid;
 
+use crate::tool::{parse_str, parse_uuid, pretty};
 use crate::{FornaxClient, FornaxError, Tool, ToolContext, ToolError, ToolOutput, ToolSpec};
 
 pub struct MergeRequestTool {
@@ -53,10 +54,10 @@ impl Tool for MergeRequestTool {
             "create_for_task" => {
                 let task_id = current_task_id(&arguments, context)?;
                 let body = json!({
-                    "title": required(&arguments, "title")?,
+                    "title": parse_str(&arguments, "title")?,
                     "description": arguments.get("description").and_then(Value::as_str).unwrap_or(""),
-                    "source_branch": required(&arguments, "source_branch")?,
-                    "target_branch": required(&arguments, "target_branch")?,
+                    "source_branch": parse_str(&arguments, "source_branch")?,
+                    "target_branch": parse_str(&arguments, "target_branch")?,
                 });
                 self.client
                     .create_merge_request_for_task(task_id, body)
@@ -71,7 +72,7 @@ impl Tool for MergeRequestTool {
                     // whether a branch was ever submitted, and guessing it wrong is what
                     // made a re-entered summary stage resubmit the same commit for ever.
                     Err(FornaxError::Status { status: 404, .. }) => {
-                        return pretty(json!({
+                        return pretty(&json!({
                             "merge_request": Value::Null,
                             "status": Value::Null,
                         }));
@@ -82,7 +83,7 @@ impl Tool for MergeRequestTool {
             "merge" => {
                 let merge_request_id = parse_uuid(&arguments, "merge_request_id")?;
                 return match self.client.merge_merge_request(merge_request_id).await {
-                    Ok(value) => pretty(value),
+                    Ok(value) => pretty(&value),
                     // "The merge has to be refreshed or resolved" is a different outcome
                     // from "the merge failed": the workflow sends `merge:conflict` for the
                     // first and `merge:failed` for the second. It is read from the status
@@ -106,7 +107,7 @@ impl Tool for MergeRequestTool {
                 let _project = context.project_id.as_deref().ok_or_else(|| {
                     ToolError::Failed("merge_request requires a project".to_string())
                 })?;
-                let branch = required(&arguments, "branch")?;
+                let branch = parse_str(&arguments, "branch")?;
                 self.client.delete_arche_branch(branch).await
             }
             other => {
@@ -116,15 +117,8 @@ impl Tool for MergeRequestTool {
             }
         };
         let value = result.map_err(|error| ToolError::Failed(error.to_string()))?;
-        pretty(value)
+        pretty(&value)
     }
-}
-
-fn required<'a>(arguments: &'a Value, key: &str) -> Result<&'a str, ToolError> {
-    arguments
-        .get(key)
-        .and_then(Value::as_str)
-        .ok_or_else(|| ToolError::InvalidArguments(format!("missing {key}")))
 }
 
 /// The task a `create_for_task`/`get_for_task` call applies to.
@@ -150,18 +144,6 @@ fn current_task_id(arguments: &Value, context: &ToolContext) -> Result<Uuid, Too
     };
     raw.parse()
         .map_err(|_| ToolError::InvalidArguments(format!("invalid task_id: {raw}")))
-}
-
-fn parse_uuid(arguments: &Value, key: &str) -> Result<Uuid, ToolError> {
-    required(arguments, key)?
-        .parse()
-        .map_err(|_| ToolError::InvalidArguments(format!("invalid {key}")))
-}
-
-fn pretty(value: Value) -> Result<ToolOutput, ToolError> {
-    let content = serde_json::to_string_pretty(&value)
-        .map_err(|error| ToolError::Failed(error.to_string()))?;
-    Ok(ToolOutput::success(content))
 }
 
 #[cfg(test)]

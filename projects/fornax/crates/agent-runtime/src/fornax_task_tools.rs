@@ -10,6 +10,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use uuid::Uuid;
 
+use crate::tool::{parse_string, parse_uuid, percent_encode, pretty};
 use crate::{FornaxClient, Tool, ToolContext, ToolError, ToolOutput, ToolSpec};
 
 pub struct TaskGetTool {
@@ -58,7 +59,7 @@ impl Tool for TaskGetTool {
         {
             map.insert("relations".to_string(), relations);
         }
-        pretty(task)
+        Ok(pretty(&task)?.with_structured(task))
     }
 }
 
@@ -257,7 +258,7 @@ impl Tool for TaskTool {
                 if self.single_child_only {
                     self.created_child.store(true, Ordering::SeqCst);
                 }
-                pretty(created)
+                Ok(pretty(&created)?.with_structured(created))
             }
             "bind_issue" | "unbind_issue" => {
                 let issues = Self::ids(&arguments, "issue_ids", "issue_id");
@@ -269,7 +270,7 @@ impl Tool for TaskTool {
                         .await
                 }
                 .map_err(|error| ToolError::Failed(error.to_string()))?;
-                pretty(value)
+                Ok(pretty(&value)?.with_structured(value))
             }
             "bind_comment" | "unbind_comment" => {
                 let comments = Self::ids(&arguments, "comment_ids", "comment_id");
@@ -283,7 +284,7 @@ impl Tool for TaskTool {
                         .await
                 }
                 .map_err(|error| ToolError::Failed(error.to_string()))?;
-                pretty(value)
+                Ok(pretty(&value)?.with_structured(value))
             }
             other => Err(ToolError::InvalidArguments(format!(
                 "unknown task action `{other}`"
@@ -329,7 +330,7 @@ impl Tool for TaskAllowedOperationsTool {
             .task_allowed_operations(task_id)
             .await
             .map_err(|error| ToolError::Failed(error.to_string()))?;
-        pretty(operations)
+        Ok(pretty(&operations)?.with_structured(operations))
     }
 }
 
@@ -509,7 +510,7 @@ impl Tool for TaskHistoryTool {
             .task_history(task_id)
             .await
             .map_err(|error| ToolError::Failed(error.to_string()))?;
-        pretty(history)
+        Ok(pretty(&history)?.with_structured(history))
     }
 }
 
@@ -554,7 +555,7 @@ impl Tool for TaskAssignAgentTool {
             .assign_agent(task_id, &role, agent_definition_id)
             .await
             .map_err(|error| ToolError::Failed(error.to_string()))?;
-        pretty(result)
+        Ok(pretty(&result)?.with_structured(result))
     }
 }
 
@@ -606,7 +607,7 @@ impl Tool for TaskAddLinkTool {
             .add_task_link(task_id, body)
             .await
             .map_err(|error| ToolError::Failed(error.to_string()))?;
-        pretty(link)
+        Ok(pretty(&link)?.with_structured(link))
     }
 }
 
@@ -615,37 +616,6 @@ fn optional_string(arguments: &Value, key: &str) -> Option<String> {
         .get(key)
         .and_then(Value::as_str)
         .map(str::to_string)
-}
-
-fn parse_string(arguments: &Value, key: &str) -> Result<String, ToolError> {
-    optional_string(arguments, key)
-        .ok_or_else(|| ToolError::InvalidArguments(format!("missing {key}")))
-}
-
-fn parse_uuid(arguments: &Value, key: &str) -> Result<Uuid, ToolError> {
-    parse_string(arguments, key)?
-        .parse()
-        .map_err(|_| ToolError::InvalidArguments(format!("invalid {key}")))
-}
-
-fn encode(value: &str) -> String {
-    value
-        .bytes()
-        .map(|byte| {
-            if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
-                (byte as char).to_string()
-            } else {
-                format!("%{byte:02X}")
-            }
-        })
-        .collect()
-}
-
-fn pretty(value: Value) -> Result<ToolOutput, ToolError> {
-    let content = serde_json::to_string_pretty(&value)
-        .map_err(|error| ToolError::Failed(error.to_string()))?;
-    // Lua fixed nodes read the structured value; the LLM still gets `content`.
-    Ok(ToolOutput::success(content).with_structured(value))
 }
 
 pub struct TaskSpawnChildrenTool {
@@ -711,7 +681,7 @@ impl Tool for TaskSpawnChildrenTool {
             .spawn_task_children(task_id, tasks, sequential)
             .await
             .map_err(|error| ToolError::Failed(error.to_string()))?;
-        pretty(created)
+        Ok(pretty(&created)?.with_structured(created))
     }
 }
 
@@ -815,7 +785,8 @@ impl Tool for TaskChildrenTool {
             }
             children.push(task);
         }
-        pretty(Value::Array(children))
+        let children = Value::Array(children);
+        Ok(pretty(&children)?.with_structured(children))
     }
 }
 
@@ -882,7 +853,7 @@ impl Tool for TaskCreateFollowUpTool {
             .create_follow_up_task(task_id, issue_id, &workflow, &title, &description, input)
             .await
             .map_err(|error| ToolError::Failed(error.to_string()))?;
-        pretty(created)
+        Ok(pretty(&created)?.with_structured(created))
     }
 }
 
@@ -924,7 +895,7 @@ impl Tool for TasksReadyListTool {
             .ready_tasks(Some(project_id))
             .await
             .map_err(|error| ToolError::Failed(error.to_string()))?;
-        pretty(tasks)
+        Ok(pretty(&tasks)?.with_structured(tasks))
     }
 }
 
@@ -1008,7 +979,7 @@ impl Tool for TasksListTool {
         let mut pairs = Vec::new();
         for key in ["state", "stage", "dispatch_state", "role", "text"] {
             if let Some(value) = optional_string(&arguments, key) {
-                pairs.push(format!("{key}={}", encode(&value)));
+                pairs.push(format!("{key}={}", percent_encode(&value, false)));
             }
         }
         if let Some(limit) = arguments.get("limit").and_then(Value::as_u64) {
@@ -1019,7 +990,7 @@ impl Tool for TasksListTool {
             .list_tasks(None, &pairs.join("&"))
             .await
             .map_err(|error| ToolError::Failed(error.to_string()))?;
-        pretty(tasks)
+        Ok(pretty(&tasks)?.with_structured(tasks))
     }
 }
 
@@ -1066,6 +1037,6 @@ impl Tool for TaskBindActorTool {
             .bind_task_actor(task_id, &role, account_id)
             .await
             .map_err(|error| ToolError::Failed(error.to_string()))?;
-        pretty(result)
+        Ok(pretty(&result)?.with_structured(result))
     }
 }

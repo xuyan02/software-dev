@@ -1,6 +1,6 @@
-# Arche 设计空间使用技能
+# Arche 使用技能
 
-`arche` 是 Arche 设计空间的命令行。设计空间保存技术、需求和概念对象；源码只读。
+`arche` 是 Arche 的命令行。Arche 保存技术、需求和概念对象；源码只读。
 
 本技能只说明工作约束，不重复命令、对象、字段和 qname 的说明。这些内容的权威
 定义一律来自 `arche help`。
@@ -50,8 +50,8 @@ arche help requirement-function
 - 不要移动、删除或替换 `/home/project` 或 `/home/project/.arche`，不要直接读写 `.arche/`
   （唯一例外见下节：确认它是别的项目的克隆时删除重建）。
 - 工作区与凭据的规则只有本节这一份，其它技能与阶段提示词引用本节，不再各写一遍。
-- `shell` 单次只把前 64 KiB 交给模型，超出的部分被静默截断（没有提示）。需要读全文时
-  先落盘、量行数，再按区间读完：
+- `shell` 单次只把前 64 KiB 的 stdout+stderr 交给模型；超出的部分被截断，末尾追加
+  `[output truncated]`。出现该标记说明输出不全，必须落盘分段读取：
 
 ```bash
 arche show <space> --format md --recursive --with-qname > /tmp/space.md
@@ -75,7 +75,7 @@ sed -n '1,800p' /tmp/space.md   # 再用下一段继续，直到覆盖 wc -l 给
   且 `arche remote show` 指向项目的 `arche_url`，才能复用；否则
   `rm -rf /home/project` 后 `arche clone <arche_url> /home/project --branch <arche_branch>`。
   随后用 `arche source set-url <git_repository>`（尽力而为）、`arche source fetch`、
-  `arche source checkout <git_branch>` 把源码对齐到项目分支；设计空间分支不是源码分支，
+  `arche source checkout <git_branch>` 把源码对齐到项目分支；Arche 分支不是源码分支，
   不要混用。具体子命令以 `arche help remote` 与 `arche help source` 为准。
 
 ## 无法读取时的失败出口（评审类阶段）
@@ -95,8 +95,8 @@ sed -n '1,800p' /tmp/space.md   # 再用下一段继续，直到覆盖 wc -l 给
 
 ## 工作约束
 
-- `.arche/` 是设计空间，不是源码；不要手改 `.arche/` 下的文件。
-- 设计空间不是 Git 仓库；不要用 Git 命令操作 `.arche/` 或设计空间远程。
+- `.arche/` 是 Arche 的存储，不是源码；不要手改 `.arche/` 下的文件。
+- Arche 不是 Git 仓库；不要用 Git 命令操作 `.arche/` 或 Arche 远程。
 - 源码只读；读取源码的方法见 `arche help source`，不要修改源码。
 - 不创建外部库、标准库或第三方类型对象。
 - 暂存、提交和检查按 `arche help staging` 操作。

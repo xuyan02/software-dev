@@ -3,6 +3,11 @@ use graph_lang::loader::{FileGraphRegistry, GraphBuilder};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+/// How many graph files `agents/` ships: one per role in the current workflow
+/// set. Adding or retiring a role changes this number on purpose; the failure
+/// message names the directory so the count is traceable.
+const CURRENT_AGENT_GRAPHS: usize = 43;
+
 fn graph_files(root: &Path, paths: &mut Vec<PathBuf>) {
     for entry in std::fs::read_dir(root).expect("read agents directory") {
         let path = entry.expect("directory entry").path();
@@ -49,7 +54,11 @@ async fn every_agent_graph_builds() {
     graph_files(&root, &mut paths);
     paths.sort();
 
-    assert_eq!(paths.len(), 43, "every current-task role needs a graph");
+    assert_eq!(
+        paths.len(),
+        CURRENT_AGENT_GRAPHS,
+        "agents/ must contain one graph per current workflow role"
+    );
 
     // The roles whose shipped instructions call `shell`/`read_image` declare
     // `capsule shell`; the agentd test
