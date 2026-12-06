@@ -6,7 +6,7 @@ interaction-tooltip
   字段：
     公共字段 --name / --parent / --position / --note / --display-name 与公共写法见 `arche help interaction`。
     --anchor     被解释元素的 qname，必填
-    --note       类型补充：还记录触发方式（hover/focus）与显示时机；其余语义见公共字段
+    --note       触发方式（hover/focus）、显示时机或边界说明
 
   宿主：
     page、panel 或 dialog；不单独写 host 字段，parent 就是宿主。

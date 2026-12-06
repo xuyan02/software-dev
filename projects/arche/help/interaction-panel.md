@@ -9,8 +9,9 @@ interaction-panel
     --display-name   面板控件名称，必填；如“筛选条件面板”
 
   宿主：
-    page、dialog 或另一个 panel（设计约定：检查器只拦 menu/notification/tooltip 的
-    宿主，panel 的宿主种类要自己确认）。
+    page、dialog 或另一个 panel。宿主种类由 `arche create` 与 `arche check interaction`
+    校验：挂在 menu、notification、tooltip 或基础对象下会得到 “is not a page, panel
+    or dialog”。
 
   写法：
     - children 只放基础对象或另一个 panel；不能形成循环。写的时候自己保证不会绕回

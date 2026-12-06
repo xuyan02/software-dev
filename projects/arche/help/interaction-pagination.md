@@ -8,9 +8,8 @@ interaction-pagination
     --page-size   每页条数，必填
 
   宿主：
-    page 或 panel（设计约定：检查器只拦 menu/notification/tooltip 的宿主，普通元素的
-    宿主种类要自己确认）。作为 table 或 list 的兄弟元素，放在它们之后：children 的
-    顺序就是界面上的顺序。
+    page 或 panel。作为 table 或 list 的兄弟元素，放在它们之后：children 的顺序就是
+    界面上的顺序。
 
   写法：
     - 不写当前页、总页数、实际页码；这些是运行时数据。

@@ -134,7 +134,10 @@
   --parent        宿主对象 qname；除 `init` 建出的 InteractionRoot、
                   InteractionSystemRoot、InteractionFlowRoot 外，创建时必须给出
                   （`arche create interaction-system` 固定在 `interaction/system` 下，
-                  不用 `--parent`）
+                  不用 `--parent`）。page、dialog、panel、menu、notification、
+                  tooltip、command 的宿主种类由创建与检查强制；基础对象（button、
+                  list、pagination 等）的宿主种类是设计约定，创建时只拦一层：宿主
+                  只能是 page、panel、dialog、menu、notification、tooltip 或 command
   --position      一句话说明对象在界面上的作用；所有交互对象必填，`arche check interaction` 要求非空
   --note          特殊状态、替代文本、回退、边界说明；可重复，整体替换
   --display-name  控件名称；除 Flow、System 等结构对象外的所有交互对象必填
@@ -166,7 +169,7 @@
 检查范围：
 
   `arche check interaction` 只校验结构与必填，不校验字段取值。这一份是全套帮助里
-  唯一的检查范围说明，类型页不再各写一份。
+  唯一的检查范围汇总；类型页只写本类型的宿主与字段，不再各写一份。
 
   - 校验：每种交互元素的必填字段（`display_name`、`position` 非空，加上该类型自己的
     必填项，例如 `label`、`text`、`options_description`、`columns`、`prompt_text`）；

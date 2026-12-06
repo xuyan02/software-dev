@@ -11,8 +11,7 @@ interaction-list
                           要表达不可选中必须写 `--selection none`
 
   宿主：
-    page、panel 或 dialog（设计约定：检查器只拦 menu/notification/tooltip 的宿主，
-    普通元素的宿主种类要自己确认）。
+    page、panel 或 dialog。
 
   写法：
     - 不写实际条目；多列结构化数据用 table。
