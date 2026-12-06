@@ -84,7 +84,8 @@ cargo test --workspace --locked
 或 `./scripts/check-all.sh`：门禁只有这一份定义。它依次执行上面三条、
 `scripts/check-deny-coverage-selftest.sh`（`check-deny-coverage.sh` 读取的 manifest 依赖写法回归）、
 `scripts/check-deny-coverage.sh`（每一层是否点名了它看不到的每个 member，声明见 `deny-layers.toml`）、
-`cargo deny check`（`licenses` / `advisories` / `multiple-versions` 策略，见 `deny.toml`）与
+`scripts/check-deny.sh`（它执行的是 `cargo deny check`：`licenses` / `advisories` /
+`multiple-versions` 策略，见 `deny.toml`）与
 `scripts/check-migrations.sh`（已应用的迁移不可变，见下），再对独立 workspace（见
 `docs/projects.md`）各跑一遍 fmt/clippy/test **与
 `cargo deny check`**——它们的依赖树不在根 `Cargo.lock` 里，根目录那次 deny 看不到它们；独立
@@ -102,6 +103,21 @@ workflow-editor SPA：它是 npm 包、需要 node 而不是 Rust 工具链，�
 `cargo deny` 的版本在 workflow 里钉住（`cargo-deny@0.22.3`），`scripts/bootstrap.sh` 也按同一个版本
 安装，本地与 CI 用的不是「碰巧相同的最新中国版」：`deny.toml` 的键按该版本校验，未知键是硬错误，所以
 升级时要与 workflow、`bootstrap.sh` 和 `deny.toml` 一起改，否则门禁会在仓库没有任何改动的那天变红。
+
+`cargo deny check` 判定所用的 advisory 数据库同样是钉住的，不是「运行那一刻的最新版」。唯一读取位置是
+`deny.toml` 的 `[advisories] db-path = ".cache/cargo-deny"`（已被 `.gitignore` 忽略）：根 workspace 与
+每个独立 workspace 共用这一份快照，路径由 `scripts/check-deny.sh` 在仓库根解析后传给 cargo-deny。
+`scripts/check-deny.sh` 是门禁里唯一的调用者，它只在快照缺失时联网 fetch（3 次、指数退避，逐次打印
+尝试次数），随后以 `--offline` 执行检查——快照在手时这一步不访问网络，结论只取决于树的内容。CI 用
+`actions/cache` 按固定 key 缓存该目录，只有缓存未命中才会走那条联网路径。
+
+刷新快照是独立动作，不是每次门禁的副作用：`scripts/check-deny.sh --refresh` 拉取一次，再 bump
+`.github/workflows/ci.yml` 里该缓存的 key，并删掉上一代条目（`gh cache delete
+cargo-deny-advisory-db-v1`，或在 Actions 缓存页面删除）——固定 key 让 CI 读的就是这棵树验证过的那份快照，
+删除旧条目则避免 `restore-keys` 把同一份旧快照又挂到新 key 下。`[advisories] maximum-db-staleness` 负责让
+长期没刷新的快照失败，而不是一直静悄悄用下去。失败时先看输出里的那一类：`advisory database unavailable: ...`（脚本退出码 3，含快照
+缺失、拉取失败或已过期）表示问题在数据库/网络/缓存，与这次改动无关；cargo-deny 自己打印的策略错误（如
+`error[rejected]`，退出码 4）才是这次改动需要处理的。
 
 ### 数据库迁移
 

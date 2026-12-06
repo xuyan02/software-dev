@@ -1,5 +1,9 @@
 target/
 **/target/
+# `cargo deny check`'s advisory-database snapshot (`[advisories] db-path` in
+# `deny.toml`): a fetched cache, not a file of this tree. Populated by
+# `scripts/check-deny.sh` (CI caches it with `actions/cache`), never committed.
+.cache/
 .env
 .env.local
 *.log
