@@ -1162,6 +1162,101 @@ async fn an_issue_cannot_be_created_in_the_retired_design_pool() {
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
 }
 
+/// The Issue page's severity form changes the stored value, and the API
+/// response carries the human-readable label next to the code.
+#[tokio::test]
+async fn issue_page_allows_changing_severity() {
+    let harness = harness().await;
+    let issue = body_json(
+        &harness.router,
+        json_request(
+            "POST",
+            "/api/v1/issues",
+            Some(&harness.admin_token),
+            Some(&harness.project_id),
+            json!({
+                "title": "严重度可编辑",
+                "description": "申请退款返回 500",
+                "kind": "bug",
+                "severity": "s2"
+            }),
+        ),
+    )
+    .await;
+    let issue_id = issue["id"].as_str().unwrap().to_string();
+    let version = issue["version"].as_u64().unwrap();
+
+    let request = Request::builder()
+        .method("POST")
+        .uri("/login")
+        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .body(Body::from("handle=admin&password=admin-password&next=%2F"))
+        .unwrap();
+    let (status, headers, _) = send(&harness.router, request).await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    let cookie = headers
+        .get(header::SET_COOKIE)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+
+    let request = Request::builder()
+        .method("POST")
+        .uri(format!("/issues/{issue_id}/severity"))
+        .header(header::COOKIE, &cookie)
+        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .body(Body::from(format!(
+            "severity=s4&expected_version={version}"
+        )))
+        .unwrap();
+    let (status, headers, _) = send(&harness.router, request).await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    assert_eq!(
+        headers.get(header::LOCATION).unwrap(),
+        format!("/issues/{issue_id}").as_str()
+    );
+
+    let issue = body_json(
+        &harness.router,
+        json_request(
+            "GET",
+            &format!("/api/v1/issues/{issue_id}"),
+            Some(&harness.admin_token),
+            Some(&harness.project_id),
+            json!({}),
+        ),
+    )
+    .await;
+    assert_eq!(issue["severity"], "s4", "{issue}");
+    assert_eq!(issue["severity_label"], "S4 · 轻微", "{issue}");
+
+    // The planner reads the pool through the list endpoint, so the label has
+    // to be there too, not only on `get`.
+    let listed = body_json(
+        &harness.router,
+        json_request(
+            "GET",
+            "/api/v1/issues?status=open",
+            Some(&harness.admin_token),
+            Some(&harness.project_id),
+            json!({}),
+        ),
+    )
+    .await;
+    let item = listed
+        .as_array()
+        .expect("the issue list is an array")
+        .iter()
+        .find(|issue| issue["id"] == issue_id.as_str())
+        .expect("the created issue is in the list");
+    assert_eq!(item["severity"], "s4", "{item}");
+    assert_eq!(item["severity_label"], "S4 · 轻微", "{item}");
+}
+
 #[tokio::test]
 async fn issue_triage_result_is_structured() {
     let harness = harness().await;

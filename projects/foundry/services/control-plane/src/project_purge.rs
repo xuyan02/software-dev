@@ -57,7 +57,7 @@ impl ProjectPurger {
             agent_logs,
             arche_ssh,
             git_ssh,
-            foundry_dir: foundry_shared::default_foundry_dir(),
+            foundry_dir: foundry_shared::data_dir(),
         }
     }
 

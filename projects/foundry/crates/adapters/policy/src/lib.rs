@@ -39,15 +39,18 @@ impl PolicyEngine for DemoPolicy {
     }
 }
 
-/// Agents route work through the pools, resolve it, and close resolved work.
+/// Agents route work through the pools, resolve it, and close verified work.
 /// Rejection and reopening a terminal issue stay human decisions.
 fn agent_issue_transition_allowed(from: IssueStatus, to: IssueStatus) -> bool {
     use IssueStatus::*;
     matches!(
         (from, to),
         (Open, Pooled | InProgress | Resolved | Duplicate)
-            | (Pooled, Pooled | InProgress | Resolved | Duplicate)
-            | (InProgress, Pooled | InProgress | Resolved | Duplicate)
+            | (Pooled, Pooled | InProgress | Resolved | Closed | Duplicate)
+            | (
+                InProgress,
+                Pooled | InProgress | Resolved | Closed | Duplicate
+            )
             | (Resolved, Closed)
     )
 }
@@ -113,6 +116,31 @@ mod tests {
                     Actor::agent("reviewer", "fixer"),
                     IssueStatus::Open,
                     IssueStatus::Rejected,
+                ))
+                .is_err()
+        );
+    }
+
+    /// The verifier checks the merged branch and closes the Issue itself. It
+    /// reaches `verify` while the Issue is still `pooled` (active binding), so
+    /// closing from there must be allowed; an untriaged `open` Issue may not.
+    #[test]
+    fn agent_can_close_a_verified_issue() {
+        for from in [IssueStatus::Pooled, IssueStatus::InProgress] {
+            DemoPolicy
+                .check(&issue_context(
+                    Actor::agent("verifier", "verifier"),
+                    from,
+                    IssueStatus::Closed,
+                ))
+                .unwrap_or_else(|error| panic!("{from:?} -> closed: {error:?}"));
+        }
+        assert!(
+            DemoPolicy
+                .check(&issue_context(
+                    Actor::agent("verifier", "verifier"),
+                    IssueStatus::Open,
+                    IssueStatus::Closed,
                 ))
                 .is_err()
         );

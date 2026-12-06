@@ -3,7 +3,7 @@
 use super::parse::*;
 use super::text::*;
 
-use foundry_app::{CommentIssue, CreateIssue, TransitionIssue};
+use foundry_app::{CommentIssue, CreateIssue, SetIssueSeverity, TransitionIssue};
 use foundry_domain::{
     Actor, IssueKind, IssuePool, IssueSeverity, IssueSource, IssueSourceKind, IssueStatus,
 };
@@ -317,6 +317,40 @@ impl IssueTransitionForm {
             resolution: optional_text(&self.resolution),
             duplicate_of,
             pool,
+        })
+    }
+}
+
+/// HTML form submission for changing an Issue's severity from its page.
+#[derive(Debug, Clone, Deserialize)]
+pub struct SetIssueSeverityForm {
+    #[serde(default)]
+    pub severity: String,
+    /// The version the page rendered. Submitting a stale form is a conflict
+    /// instead of silently overwriting a newer edit.
+    #[serde(default)]
+    pub expected_version: Option<u32>,
+}
+
+impl SetIssueSeverityForm {
+    pub fn into_command(
+        self,
+        project_id: uuid::Uuid,
+        id: uuid::Uuid,
+        actor: Actor,
+    ) -> Result<SetIssueSeverity, String> {
+        let severity = match self.severity.trim() {
+            "" => None,
+            value => {
+                Some(parse_issue_severity(value).ok_or_else(|| format!("未知的严重度 {value}"))?)
+            }
+        };
+        Ok(SetIssueSeverity {
+            project_id,
+            id,
+            actor,
+            severity,
+            expected_version: self.expected_version,
         })
     }
 }

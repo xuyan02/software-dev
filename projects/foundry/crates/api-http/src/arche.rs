@@ -44,8 +44,7 @@ pub struct ArcheAccess {
 
 impl ArcheAccess {
     pub fn new(root: impl Into<PathBuf>) -> Self {
-        let cache_root = foundry_shared::default_config_path()
-            .and_then(|path| path.parent().map(|dir| dir.join("source-cache")));
+        let cache_root = Some(foundry_shared::data_dir().join("source-cache"));
         Self {
             root: root.into(),
             cache_root,

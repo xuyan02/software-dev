@@ -212,6 +212,17 @@ editor_dir = "web/workflow-editor/dist"
 
 配置有两个来源、一份契约：`~/.foundry/foundry.toml`（开发机）与环境变量（容器），环境变量优先；文件不存在时全部使用内置默认值。每个文件键都有同名变量，完整清单见根目录 `foundry.toml.example`。配置文件可能含密码，建议放在权限为 700 的目录中并 `chmod 600`。未知键会导致启动失败。旧版本的 `project` / `project_name` 键会被接受但忽略，启动时打印警告，可以删除。
 
+运行时数据（agent workspaces、日志、Git 网关、run socket、Arche SSH 状态和 master key）默认都在 `~/.foundry`。设置
+`data_dir = "/other/disk/fornax"`（或 `FOUNDRY_DATA_DIR`）可以把它们整体移走，`foundry.toml` 本身仍留在
+`~/.foundry`。移动后还需同步系统级 SSH 路径：
+
+- Git SSH：重新执行 `deploy/git-ssh/install.sh <data_dir>/git`；
+- Arche SSH：把 `/etc/ssh/sshd_config.d/20-foundry-arche.conf` 的 authorized_keys 路径改为
+  `<data_dir>/arche-sshd/authorized_keys`；
+- design-space SSH：把 `/etc/ssh/sshd_config.d/10-foundry-ds.conf` 的路径改为
+  `<data_dir>/ds-sshd/authorized_keys`；
+- 最后 `sudo sshd -t && sudo systemctl reload ssh`。
+
 默认监听 `127.0.0.1:8080`。启动时自动执行 `migrations/`。
 
 引导规则：

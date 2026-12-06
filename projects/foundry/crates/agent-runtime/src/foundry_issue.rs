@@ -201,7 +201,7 @@ impl Tool for IssueCreateTool {
                     "title": { "type": "string" },
                     "description": { "type": "string" },
                     "kind": { "type": "string", "enum": ["feedback", "bug", "question", "idea", "task_request", "incident"] },
-                    "severity": { "type": "string", "enum": ["s1", "s2", "s3", "s4"] },
+                    "severity": { "type": "string", "enum": ["s1", "s2", "s3", "s4"], "description": "数字越小越严重：s1 致命，s2 严重，s3 一般，s4 轻微。Bug 必填。" },
                     "area": { "type": "string" },
                     "labels": { "type": "array", "items": { "type": "string" } },
                     "pool": { "type": "string", "enum": ["architecture_design", "detailed_design", "development", "interaction", "requirements", "tests", "visual"] },
@@ -250,7 +250,7 @@ impl Tool for IssueTransitionTool {
     fn definition(&self) -> ToolSpec {
         ToolSpec {
             name: "issue_transition".to_string(),
-            description: "Move an Issue to another status. Agents may start work or resolve an Issue; rejection, duplicate and closure are human dispositions."
+            description: "Move an Issue to another status. Agents may start, resolve, close or mark duplicates; rejection and reopening a terminal Issue stay human dispositions."
                 .to_string(),
             input_schema: json!({
                 "type": "object",

@@ -2799,6 +2799,37 @@ pub fn issue_page(ctx: &ConsoleContext, issue: &Issue, linked_tasks: &[IssueLink
             .join("\n")
     };
 
+    let severity_form = if ctx.can_contribute() {
+        let mut options: Vec<(&str, &str)> = Vec::new();
+        if issue.kind != foundry_domain::IssueKind::Bug {
+            options.push(("", "未设置"));
+        }
+        options.push(("s1", IssueSeverity::S1.label()));
+        options.push(("s2", IssueSeverity::S2.label()));
+        options.push(("s3", IssueSeverity::S3.label()));
+        options.push(("s4", IssueSeverity::S4.label()));
+        format!(
+            r#"<form method="post" action="/issues/{id}/severity" style="margin:12px 0">
+  {severity}
+  <input type="hidden" name="expected_version" value="{version}">
+  <div class="actions"><button type="submit">保存严重度</button></div>
+</form>"#,
+            id = issue.id,
+            version = issue.version,
+            severity = select_field(
+                "severity",
+                "严重度",
+                issue
+                    .severity
+                    .map(|severity| severity.as_str())
+                    .unwrap_or(""),
+                &options,
+            ),
+        )
+    } else {
+        String::new()
+    };
+
     let body = format!(
         r#"<p><a href="/issues">← 返回议题列表</a></p>
 <h1>{title}</h1>
@@ -2811,6 +2842,7 @@ pub fn issue_page(ctx: &ConsoleContext, issue: &Issue, linked_tasks: &[IssueLink
   <span>项目 ID <code>{project_id}</code></span>
   <span>ID <code>{id}</code></span>
 </div>
+{severity_form}
 <h2>描述</h2><div class="card markdown">{description}</div>
 {bug_details}
 {triage}
@@ -2844,6 +2876,7 @@ pub fn issue_page(ctx: &ConsoleContext, issue: &Issue, linked_tasks: &[IssueLink
         project_id = issue.project_id,
         id = issue.id,
         description = markdown_to_html(&issue.description),
+        severity_form = severity_form,
         bug_details = bug_details,
         triage = triage,
         linked_tasks = linked_tasks,
@@ -3064,10 +3097,10 @@ pub fn new_issue_page(
             &values.severity,
             &[
                 ("", "未设置"),
-                ("s1", "S1 · 致命"),
-                ("s2", "S2 · 严重"),
-                ("s3", "S3 · 一般"),
-                ("s4", "S4 · 轻微"),
+                ("s1", IssueSeverity::S1.label()),
+                ("s2", IssueSeverity::S2.label()),
+                ("s3", IssueSeverity::S3.label()),
+                ("s4", IssueSeverity::S4.label()),
             ],
         ),
         area = input_field("area", "影响范围 / 组件", &values.area, false),
@@ -6112,13 +6145,7 @@ fn issue_source_label(source: IssueSourceKind) -> &'static str {
 }
 
 fn issue_severity_label(severity: IssueSeverity) -> &'static str {
-    use IssueSeverity::*;
-    match severity {
-        S1 => "S1",
-        S2 => "S2",
-        S3 => "S3",
-        S4 => "S4",
-    }
+    severity.label()
 }
 
 fn input_field(name: &str, label: &str, value: &str, required: bool) -> String {
@@ -6748,6 +6775,51 @@ mod tests {
         assert!(html.contains(r#"<section class="anchor-block" data-anchor="k:root">"#));
         assert!(html.contains(r#"<li data-anchor="k:item">列表项</li>"#));
         assert!(html.ends_with("</section>"));
+    }
+
+    #[test]
+    fn issue_page_offers_a_severity_edit_form_with_text_labels() {
+        let owner = Account::new(
+            "owner".to_string(),
+            "Owner".to_string(),
+            AccountKind::Human,
+            AccountRole::Member,
+            None,
+            Some("hash".to_string()),
+        )
+        .unwrap();
+        let project =
+            Project::new("Project", None, "git@example.com:test/repo.git", owner.id).unwrap();
+        let ctx = ConsoleContext::new(&owner, std::slice::from_ref(&project), Some(&project));
+        let mut issue = Issue::new(
+            project.id,
+            "部分退款失败",
+            "申请退款返回 500",
+            IssueKind::Bug,
+            foundry_domain::IssueSource {
+                kind: IssueSourceKind::Support,
+                reference: None,
+            },
+            foundry_domain::Actor::human("owner"),
+        )
+        .unwrap();
+        issue.severity = Some(IssueSeverity::S2);
+
+        let html = issue_page(&ctx, &issue, &[]);
+        assert!(
+            html.contains(&format!(r#"action="/issues/{}/severity""#, issue.id)),
+            "the issue page has no severity form"
+        );
+        assert!(html.contains("S2 · 严重"));
+        assert!(html.contains("S4 · 轻微"));
+        assert!(
+            !html.contains(r#"<option value="">未设置</option>"#),
+            "a bug must not offer clearing its severity"
+        );
+        assert!(html.contains(&format!(
+            r#"name="expected_version" value="{}""#,
+            issue.version
+        )));
     }
 
     #[test]

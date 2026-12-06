@@ -18,6 +18,11 @@ pub struct Config {
     /// Postgres connection string. State is durable; the in-memory adapter is
     /// only used by tests.
     pub database_url: String,
+    /// Root for runtime data: agent workspaces, logs, the Git gateway, run
+    /// sockets and the SSH key material. It is the config file's directory
+    /// unless `data_dir` says otherwise, so an existing `~/.foundry` keeps
+    /// working unchanged.
+    pub data_dir: PathBuf,
     /// Initial account used to authorize the first-run setup flow. This is an
     /// authorization identity, not an account; it is never stored.
     pub bootstrap_handle: String,
@@ -74,6 +79,10 @@ pub struct Config {
     pub secure_cookies: bool,
     /// The file that was loaded, if any. `None` means defaults only.
     pub config_file: Option<PathBuf>,
+    /// Whether `arche_root` is still the default derived from `data_dir`. An
+    /// environment override of `FOUNDRY_DATA_DIR` moves it too; an explicit
+    /// `arche_root` (file or environment) stays where it was configured.
+    arche_root_from_data_dir: bool,
 }
 
 /// Flat TOML file. Every key is optional so the file can set only what it
@@ -97,6 +106,11 @@ struct ConfigFile {
     openai_api_key: Option<String>,
     openai_base_url: Option<String>,
     openai_model: Option<String>,
+    /// Root for runtime data: agent workspaces, logs, the Git gateway, run
+    /// sockets and the SSH key material. Defaults to the directory holding this
+    /// file (`~/.foundry`). `~/` is expanded; a relative path is resolved
+    /// against that directory.
+    data_dir: Option<String>,
     arche_root: Option<String>,
     arche_ssh_url: Option<String>,
     editor_dir: Option<String>,
@@ -248,8 +262,21 @@ impl Config {
         if let Some(value) = text("FOUNDRY_OPENAI_MODEL") {
             self.openai_model = Some(value);
         }
+        if let Some(value) = text("FOUNDRY_DATA_DIR") {
+            let base = self
+                .config_file
+                .as_deref()
+                .and_then(Path::parent)
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| PathBuf::from(CONFIG_DIR));
+            self.data_dir = resolve_data_dir(&value, &base);
+            if self.arche_root_from_data_dir {
+                self.arche_root = self.data_dir.join("arche");
+            }
+        }
         if let Some(value) = text("FOUNDRY_ARCHE_ROOT") {
             self.arche_root = PathBuf::from(value);
+            self.arche_root_from_data_dir = false;
         }
         if let Some(value) = text("FOUNDRY_ARCHE_SSH_URL") {
             self.arche_ssh_url = Some(value);
@@ -351,11 +378,16 @@ impl Config {
         let foundry_dir = default_config_path()
             .and_then(|path| path.parent().map(Path::to_path_buf))
             .unwrap_or_else(|| PathBuf::from(".foundry"));
-        let arche_root = file
+        let data_dir = file
+            .data_dir
+            .map(|value| resolve_data_dir(&value, &foundry_dir))
+            .unwrap_or_else(|| foundry_dir.clone());
+        let configured_arche_root = file
             .arche_root
             .map(|value| PathBuf::from(value.trim()))
-            .filter(|path| !path.as_os_str().is_empty())
-            .unwrap_or_else(|| foundry_dir.join("arche"));
+            .filter(|path| !path.as_os_str().is_empty());
+        let arche_root_from_data_dir = configured_arche_root.is_none();
+        let arche_root = configured_arche_root.unwrap_or_else(|| data_dir.join("arche"));
         let arche_ssh_url = file
             .arche_ssh_url
             .map(|value| value.trim().trim_end_matches('/').to_string())
@@ -364,6 +396,7 @@ impl Config {
         Ok(Self {
             addr,
             database_url,
+            data_dir,
             bootstrap_handle: file.bootstrap_handle.unwrap_or_else(|| "admin".to_string()),
             bootstrap_name: file
                 .bootstrap_name
@@ -391,6 +424,7 @@ impl Config {
             desktop_image,
             secure_cookies: file.secure_cookies.unwrap_or(false),
             config_file,
+            arche_root_from_data_dir,
         })
     }
 }
@@ -433,17 +467,77 @@ fn config_home(home: Option<OsString>) -> Option<PathBuf> {
     home.filter(|value| !value.is_empty()).map(PathBuf::from)
 }
 
+fn home_dir() -> Option<PathBuf> {
+    config_home(std::env::var_os("HOME"))
+}
+
+/// Expand `~/` against HOME and resolve a relative path against `base`.
+fn resolve_data_dir(value: &str, base: &Path) -> PathBuf {
+    let value = value.trim();
+    if value.is_empty() {
+        return base.to_path_buf();
+    }
+    if value == "~" {
+        return home_dir().unwrap_or_else(|| base.to_path_buf());
+    }
+    if let Some(rest) = value.strip_prefix("~/") {
+        return home_dir()
+            .map(|home| home.join(rest))
+            .unwrap_or_else(|| base.join(rest));
+    }
+    let path = PathBuf::from(value);
+    if path.is_absolute() {
+        path
+    } else {
+        base.join(path)
+    }
+}
+
 /// The per-user Foundry data directory: `~/.foundry`, falling back to
 /// `.foundry`.
+///
+/// This is where the config file lives. Runtime data goes to [`data_dir`].
 pub fn default_foundry_dir() -> PathBuf {
     default_config_path()
         .and_then(|path| path.parent().map(Path::to_path_buf))
         .unwrap_or_else(|| PathBuf::from(CONFIG_DIR))
 }
 
+/// The directory holding runtime data: `FOUNDRY_DATA_DIR`, then the
+/// `data_dir` key in `~/.foundry/foundry.toml`, then `~/.foundry` itself.
+///
+/// The control plane reads this from its [`Config`]; agentd and the console's
+/// source cache do not load the full config, so they resolve the same key
+/// here. A relative `data_dir` is resolved against the config file's
+/// directory, and `~/` is expanded.
+pub fn data_dir() -> PathBuf {
+    let base = default_foundry_dir();
+    if let Ok(value) = std::env::var("FOUNDRY_DATA_DIR") {
+        let value = value.trim();
+        if !value.is_empty() {
+            return resolve_data_dir(value, &base);
+        }
+    }
+    if let Some(path) = default_config_path()
+        && let Ok(text) = std::fs::read_to_string(&path)
+        && let Ok(file) = toml::from_str::<DataDirConfig>(&text)
+        && let Some(value) = file.data_dir
+    {
+        return resolve_data_dir(&value, &base);
+    }
+    base
+}
+
+/// Only the key [`data_dir`] needs, so an unrelated config error does not
+/// change where agentd writes.
+#[derive(Debug, Default, Deserialize)]
+struct DataDirConfig {
+    data_dir: Option<String>,
+}
+
 /// The persistent host directory mounted at `/home` in one agent's shell.
 pub fn default_agent_workspace_dir(agent_id: &str) -> PathBuf {
-    default_foundry_dir().join("workspaces").join(agent_id)
+    data_dir().join("workspaces").join(agent_id)
 }
 
 /// Create a directory readable and writable only by the current user.
@@ -484,11 +578,9 @@ impl AgentLogFiles {
         Self { dir: dir.into() }
     }
 
-    /// `~/.foundry/logs/agents`, falling back to `logs/agents`.
+    /// `<data_dir>/logs/agents`; `data_dir` defaults to `~/.foundry`.
     pub fn default_dir() -> PathBuf {
-        default_config_path()
-            .and_then(|path| path.parent().map(|dir| dir.join("logs").join("agents")))
-            .unwrap_or_else(|| PathBuf::from("logs").join("agents"))
+        data_dir().join("logs").join("agents")
     }
 
     pub fn path(&self, agent_id: &str) -> PathBuf {
@@ -914,6 +1006,60 @@ mod tests {
         // Keys nobody set keep the file/default values.
         assert_eq!(config.session_ttl_hours, 168);
         assert_eq!(config.desktop_image, "localhost/linux-capsule:1");
+    }
+
+    #[test]
+    fn data_dir_relocates_the_arche_default() {
+        let config = resolve(file(
+            r#"
+database_url = "postgres://foundry@localhost/foundry"
+data_dir = "/srv/foundry-data"
+"#,
+        ))
+        .unwrap();
+        assert_eq!(config.data_dir, PathBuf::from("/srv/foundry-data"));
+        assert_eq!(config.arche_root, PathBuf::from("/srv/foundry-data/arche"));
+    }
+
+    #[test]
+    fn an_explicit_arche_root_does_not_follow_data_dir() {
+        let config = resolve(file(
+            r#"
+database_url = "postgres://foundry@localhost/foundry"
+data_dir = "/srv/foundry-data"
+arche_root = "/srv/arche"
+"#,
+        ))
+        .unwrap();
+        assert_eq!(config.data_dir, PathBuf::from("/srv/foundry-data"));
+        assert_eq!(config.arche_root, PathBuf::from("/srv/arche"));
+    }
+
+    #[test]
+    fn the_environment_data_dir_moves_the_arche_default_too() {
+        let config = resolve_with_env(
+            file(r#"database_url = "postgres://foundry@localhost/foundry""#),
+            &[("FOUNDRY_DATA_DIR", "/mnt/foundry-data")],
+        )
+        .unwrap();
+        assert_eq!(config.data_dir, PathBuf::from("/mnt/foundry-data"));
+        assert_eq!(config.arche_root, PathBuf::from("/mnt/foundry-data/arche"));
+    }
+
+    #[test]
+    fn an_explicit_arche_root_stays_when_the_environment_moves_data_dir() {
+        let config = resolve_with_env(
+            file(
+                r#"
+database_url = "postgres://foundry@localhost/foundry"
+arche_root = "/srv/arche"
+"#,
+            ),
+            &[("FOUNDRY_DATA_DIR", "/mnt/foundry-data")],
+        )
+        .unwrap();
+        assert_eq!(config.data_dir, PathBuf::from("/mnt/foundry-data"));
+        assert_eq!(config.arche_root, PathBuf::from("/srv/arche"));
     }
 
     /// A key the file can set must also be settable from the environment: a

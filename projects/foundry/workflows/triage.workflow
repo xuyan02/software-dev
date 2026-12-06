@@ -1,13 +1,16 @@
 # Long-lived issue triage.
 #
 # The triage agent inspects the triage pool, performs the first analysis, and
-# currently has one disposition: move the Issue to the development pool.
+# moves every non-duplicate Issue to the development pool; nothing stays in the
+# triage pool. In `waiting` the waiter graph polls the batch every ten minutes;
+# the workflow only names the operation that leaves the stage.
 
 workflow triage {
   title "Issue triage"
   initial triage
 
   role classifier agent triage
+  role waiter agent triage
 
   stage triage {
     active classifier
@@ -22,12 +25,12 @@ workflow triage {
   }
 
   stage waiting {
-    active classifier
+    active waiter
 
     operation issue_arrived
-      "收到 Issue 事件"
-      "有新的 Issue 或 Issue 更新，开始分诊。"
-      by classifier
+      "发现待分诊 Issue"
+      "轮询发现新的待分诊 Issue，开始分诊。"
+      by waiter
     {
       enter("triage")
     }

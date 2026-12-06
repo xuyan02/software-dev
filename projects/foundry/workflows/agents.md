@@ -47,9 +47,14 @@ Behavior:
    with `code comments revision=<git_branch> state=open`.
 3. Call `task children` with `unfinished=true`; each child includes its
    `relations`, so exclude the Issues and comments already bound there.
-4. Plan by workload (about 1 person-day). Prefer Issues and comments with high
-   relatedness/overlap in one task; when needed, mix different kinds or
-   locations to make a full workload. Do not split mechanically per Issue.
+4. Plan by estimated code change: one task is about **800 changed lines**
+   (added + deleted, tests included, excluding `Cargo.lock`, generated files
+   and vendored code), with a **300-line floor**. Below that, keep merging
+   related Issues/comments. There is **no upper limit**, and a single Issue or
+   comment must stay whole in one task rather than being split across tasks.
+   Comment work usually groups 6–12 related comments per task. A high-risk
+   1–5 line fix may stay below the floor, but the description must say why. Do
+   not split mechanically into one task per Issue.
 5. Call `task create_child` **once** (`workflow=code_develop`). Use a short
    descriptive title, e.g. "Fix the manifest parsing in check-deny-coverage",
    "Align the memory adapter's duplicate-id semantics" or "Register the agentd

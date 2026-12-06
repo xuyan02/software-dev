@@ -56,6 +56,10 @@ pub fn router(state: AppState) -> Router {
         .route("/issues/{id}/state", get(routes::issue_state))
         .route("/issues/{id}/comments", post(routes::comment_issue_form))
         .route(
+            "/issues/{id}/severity",
+            post(routes::set_issue_severity_form),
+        )
+        .route(
             "/issues/{id}/transitions",
             post(routes::transition_issue_form),
         )

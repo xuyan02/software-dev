@@ -19,6 +19,7 @@ pub mod image;
 pub mod runtime;
 pub mod shell;
 pub mod skills;
+pub mod system_tool;
 pub mod tool;
 pub mod tool_shell;
 
@@ -38,5 +39,6 @@ pub use image::*;
 pub use runtime::*;
 pub use shell::*;
 pub use skills::*;
+pub use system_tool::SystemTool;
 pub use tool::*;
 pub use tool_shell::*;

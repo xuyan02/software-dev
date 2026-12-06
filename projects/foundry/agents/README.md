@@ -14,6 +14,7 @@ instructions come from the files.
 | Role | Graph | Capsule |
 | --- | --- | --- |
 | `triage:classifier` | `triage/classifier.graph` | — |
+| `triage:waiter` | `triage/waiter.graph` | — |
 | `development_iteration:planner` | `development_iteration/planner.graph` | — |
 | `code_develop:task_merge_request_creator` | `code_develop/task_merge_request_creator.graph` | — |
 | `code_develop:task_developer` | `code_develop/task_developer.graph` | `shell` |

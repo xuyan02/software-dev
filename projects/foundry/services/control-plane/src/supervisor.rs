@@ -490,7 +490,7 @@ impl AgentSupervisor {
         let Some(process_id) = process_id else {
             return self.start(id).await;
         };
-        let socket = foundry_shared::default_foundry_dir()
+        let socket = foundry_shared::data_dir()
             .join("run")
             .join(format!("agentd-{process_id}.sock"));
         if !socket.exists() {
@@ -554,7 +554,7 @@ impl AgentSupervisor {
             self.finish_agents(agents, false, "agentd exited").await;
         }
 
-        let runtime_dir = foundry_shared::default_foundry_dir().join("run");
+        let runtime_dir = foundry_shared::data_dir().join("run");
         foundry_shared::ensure_private_dir(&runtime_dir)
             .map_err(|error| format!("cannot create agentd run directory: {error}"))?;
         let socket = runtime_dir.join(format!("agentd-{process_id}.sock"));
@@ -577,6 +577,7 @@ impl AgentSupervisor {
         command
             .env("FOUNDRY_AGENTD_DATABASE_URL", &self.database_url)
             .env("FOUNDRY_AGENTD_API_KEY", &self.api_key)
+            .env("FOUNDRY_DATA_DIR", foundry_shared::data_dir())
             .arg("--foundry-url")
             .arg(&self.foundry_url)
             .arg("--control-socket")
@@ -959,6 +960,7 @@ mod tests {
         // The list itself and its membership checks live in `platform_agents`, next to the
         // templates that declare the roles; this only pins that `start` asks it.
         assert!(!role_needs_model("development_iteration:inspector"));
+        assert!(!role_needs_model("triage:waiter"));
         assert!(role_needs_model("code_develop:task_developer"));
         assert!(role_needs_model("triage:classifier"));
     }

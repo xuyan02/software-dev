@@ -1,4 +1,7 @@
 # triage:classifier
+#
+# Runs only in the `triage` stage. The `waiting` stage belongs to
+# `triage:waiter`, which polls without an LLM.
 
 import "../agent.lib"
 

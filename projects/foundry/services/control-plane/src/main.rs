@@ -64,6 +64,7 @@ async fn main() -> anyhow::Result<()> {
             None => tracing::info!("no config file found; using environment and defaults"),
         },
     }
+    tracing::info!(data_dir = %config.data_dir.display(), "using runtime data directory");
     if !config.secure_cookies {
         // The session cookie is the only identity a browser holds, and it is handed out
         // without `Secure`: anything that sees the request can replay it for up to
@@ -131,7 +132,7 @@ async fn main() -> anyhow::Result<()> {
     );
     let arche_ssh = Arc::new(
         arche_ssh::ArcheSsh::new(
-            &foundry_shared::default_foundry_dir(),
+            &config.data_dir,
             arche_ssh_base.clone(),
             config.arche_root.clone(),
             store.pool().clone(),
@@ -153,7 +154,7 @@ async fn main() -> anyhow::Result<()> {
     }
     let git_gateway_root = std::env::var("FOUNDRY_GIT_GATEWAY_ROOT")
         .map(PathBuf::from)
-        .unwrap_or_else(|_| foundry_shared::default_foundry_dir().join("git"));
+        .unwrap_or_else(|_| config.data_dir.join("git"));
     let git_ssh_base = format!("fornax@{}", arche::host_ip());
     tracing::info!(
         ssh = %git_ssh_base,
@@ -162,7 +163,7 @@ async fn main() -> anyhow::Result<()> {
     );
     let git_ssh = Arc::new(
         git_ssh::GitSsh::new(
-            &foundry_shared::default_foundry_dir(),
+            &config.data_dir,
             git_ssh_base,
             git_gateway_root.clone(),
             store.pool().clone(),
@@ -252,7 +253,9 @@ async fn main() -> anyhow::Result<()> {
     } else {
         config.addr.ip().to_string()
     };
-    let agent_logs = Arc::new(AgentLogFiles::new(AgentLogFiles::default_dir()));
+    let agent_logs = Arc::new(AgentLogFiles::new(
+        config.data_dir.join("logs").join("agents"),
+    ));
     let supervisor = supervisor::AgentSupervisor::new(
         Arc::clone(&store),
         config.database_url.clone(),

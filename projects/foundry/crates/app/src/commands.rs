@@ -171,3 +171,13 @@ pub struct TransitionIssue {
     pub duplicate_of: Option<uuid::Uuid>,
     pub pool: Option<IssuePool>,
 }
+
+/// Change how severe an Issue is after intake.
+#[derive(Debug, Clone)]
+pub struct SetIssueSeverity {
+    pub project_id: uuid::Uuid,
+    pub id: uuid::Uuid,
+    pub actor: Actor,
+    pub severity: Option<IssueSeverity>,
+    pub expected_version: Option<u32>,
+}

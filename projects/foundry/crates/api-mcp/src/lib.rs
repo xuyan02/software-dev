@@ -144,7 +144,7 @@ async fn call_tool(
                 )
                 .await
                 .map_err(|error| error.to_string())?;
-            serde_json::to_value(issue).map_err(|error| error.to_string())
+            issue.to_wire_value().map_err(|error| error.to_string())
         }
         "get_issue" => {
             let args: GetArgs =
@@ -153,7 +153,7 @@ async fn call_tool(
                 .get(caller.project_id, args.id)
                 .await
                 .map_err(|error| error.to_string())?;
-            serde_json::to_value(issue).map_err(|error| error.to_string())
+            issue.to_wire_value().map_err(|error| error.to_string())
         }
         "list_issues" => {
             let args: ListIssuesArgs =
@@ -184,12 +184,17 @@ async fn call_tool(
                 .map_err(|error| error.to_string())?;
             let truncated = items.len() > limit;
             let items = items.into_iter().take(limit).collect::<Vec<_>>();
+            let issues = items
+                .iter()
+                .map(|issue| issue.to_wire_value())
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|error| error.to_string())?;
             // The reply says whether the list it carries is the whole answer: a silently
             // shortened list makes a caller believe it has seen every matching issue.
             serde_json::to_value(serde_json::json!({
                 "returned": items.len(),
                 "truncated": truncated,
-                "issues": items,
+                "issues": issues,
             }))
             .map_err(|error| error.to_string())
         }
@@ -208,7 +213,7 @@ async fn call_tool(
                 })
                 .await
                 .map_err(|error| error.to_string())?;
-            serde_json::to_value(issue).map_err(|error| error.to_string())
+            issue.to_wire_value().map_err(|error| error.to_string())
         }
         "transition_issue" => {
             let args: IssueTransitionArgs =
@@ -227,7 +232,7 @@ async fn call_tool(
                 })
                 .await
                 .map_err(|error| error.to_string())?;
-            serde_json::to_value(issue).map_err(|error| error.to_string())
+            issue.to_wire_value().map_err(|error| error.to_string())
         }
         "list_workflows" => {
             let items = workflows
@@ -321,7 +326,7 @@ fn tool_definitions() -> Value {
                             "reference": { "type": "string" }
                         }
                     },
-                    "severity": { "type": "string", "enum": ["s1", "s2", "s3", "s4"] },
+                    "severity": { "type": "string", "enum": ["s1", "s2", "s3", "s4"], "description": "数字越小越严重：s1 致命，s2 严重，s3 一般，s4 轻微。Bug 必填。" },
                     "area": { "type": "string" },
                     "labels": { "type": "array", "items": { "type": "string" } },
                     "environment": { "type": "string" },

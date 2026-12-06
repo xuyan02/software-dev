@@ -117,7 +117,8 @@ Issue 是问题空间：反馈、缺陷、问题、想法、任务请求和事�
 
 `kind`：`feedback` / `bug` / `question` / `idea` / `task_request` / `incident`（默认 `feedback`）。
 `source.kind`：`internal` / `customer` / `support` / `monitoring` / `analytics` / `incident` / `other`（默认 `internal`）。
-`severity`：`s1` / `s2` / `s3` / `s4`。Bug 必填。
+`severity`：`s1` / `s2` / `s3` / `s4`。Bug 必填。数字越小越严重：`s1` 最严重，`s4` 最轻。
+响应在 `severity` 旁边额外带一个 `severity_label`（如 `"S2 · 严重"`），供控制台和智能体工具直接展示。
 
 ### 查询
 

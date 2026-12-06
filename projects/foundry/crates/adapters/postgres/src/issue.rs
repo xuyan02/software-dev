@@ -6,7 +6,29 @@ use foundry_app::{IssueFilter, IssueRepository, RepoError};
 use foundry_domain::{Actor, Issue, IssueComment};
 use serde_json::Value;
 use sqlx::{Postgres, Transaction};
+use time::OffsetDateTime;
 use uuid::Uuid;
+
+/// Build the aggregate from its stored body, with the version and timestamp
+/// columns as the authority.
+///
+/// The comment append updates `version`/`updated_at` columns and only the
+/// `comments` key in the body, without rewriting the whole snapshot. Reading
+/// the body alone therefore answered a stale `version`, and every transition
+/// issued from that read failed its compare-and-swap with
+/// `version_conflict: expected 2, current is 3` — which is why a verified issue
+/// could never reach `resolved`/`closed`.
+fn issue_from_row(
+    body: Value,
+    version: i32,
+    updated_at: OffsetDateTime,
+) -> Result<Issue, RepoError> {
+    let mut issue: Issue = from_json(body)?;
+    issue.version = u32::try_from(version)
+        .map_err(|_| RepoError::Backend(format!("negative issue version {version}")))?;
+    issue.updated_at = updated_at;
+    Ok(issue)
+}
 
 pub(crate) async fn insert_issue_row(
     tx: &mut Transaction<'_, Postgres>,
@@ -94,12 +116,14 @@ impl IssueRepository for PostgresStore {
     }
 
     async fn get(&self, id: Uuid) -> Result<Option<Issue>, RepoError> {
-        let body: Option<Value> = sqlx::query_scalar("select body from issues where id = $1")
-            .bind(id)
-            .fetch_optional(&self.pool)
-            .await
-            .map_err(backend)?;
-        body.map(from_json).transpose()
+        let row: Option<(Value, i32, OffsetDateTime)> =
+            sqlx::query_as("select body, version, updated_at from issues where id = $1")
+                .bind(id)
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(backend)?;
+        row.map(|(body, version, updated_at)| issue_from_row(body, version, updated_at))
+            .transpose()
     }
 
     async fn add_comment(
@@ -151,8 +175,8 @@ impl IssueRepository for PostgresStore {
         // `limit`/`offset` are part of the query, not a window applied to the answer: the
         // issue inbox of a long-lived project only grows, so "read every match and keep the
         // first fifty" was sized by the project's history rather than by the page.
-        let bodies: Vec<Value> = sqlx::query_scalar(
-            "select body from issues where project_id = $1 \
+        let rows: Vec<(Value, i32, OffsetDateTime)> = sqlx::query_as(
+            "select body, version, updated_at from issues where project_id = $1 \
              and ($2::text is null or status = $2) \
              and ($3::text is null or kind = $3) \
              and ($4::text is null or source_kind = $4) \
@@ -174,7 +198,9 @@ impl IssueRepository for PostgresStore {
         .fetch_all(&self.pool)
         .await
         .map_err(backend)?;
-        bodies.into_iter().map(from_json).collect()
+        rows.into_iter()
+            .map(|(body, version, updated_at)| issue_from_row(body, version, updated_at))
+            .collect()
     }
 }
 

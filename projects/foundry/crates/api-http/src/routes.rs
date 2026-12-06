@@ -9,11 +9,11 @@ use crate::dto::{
     LoginResponse, MemberRoleForm, MergeRequestCommentForm, MergeRequestOperationForm,
     NewAccountForm, NewInspectionForm, NewIssueForm, NewProjectForm, NewTriggerForm,
     NewWorkflowForm, PageQuery, ProjectUpdateForm, PublishWorkflowForm, RenameWorkflowForm,
-    RenameWorkflowRequest, SaveDraftRequest, SelectProjectForm, SetMemberIdentityRequest,
-    SetMemberRoleRequest, SetupAdminForm, SetupLoginForm, SpawnChildTasksRequest,
-    TaskCommentRequest, TaskListQuery, TaskOperationForm, TaskOperationRequest,
-    TransitionIssueRequest, TriageIssueRequest, UpdateAccountRequest, UpdateProjectRequest,
-    UpdateTriggerRequest, ValidateWorkflowRequest,
+    RenameWorkflowRequest, SaveDraftRequest, SelectProjectForm, SetIssueSeverityForm,
+    SetMemberIdentityRequest, SetMemberRoleRequest, SetupAdminForm, SetupLoginForm,
+    SpawnChildTasksRequest, TaskCommentRequest, TaskListQuery, TaskOperationForm,
+    TaskOperationRequest, TransitionIssueRequest, TriageIssueRequest, UpdateAccountRequest,
+    UpdateProjectRequest, UpdateTriggerRequest, ValidateWorkflowRequest,
 };
 use crate::error::workflow_error;
 use axum::Form;
@@ -2976,6 +2976,18 @@ pub async fn create_inspection(
     Ok((StatusCode::CREATED, Json(task)))
 }
 
+/// Serialize an Issue for the API, including the human-readable
+/// `severity_label` next to the stored code.
+fn issue_json(issue: &foundry_domain::Issue) -> Result<Value, ApiError> {
+    issue.to_wire_value().map_err(|error| {
+        ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "issue_serialize",
+            error.to_string(),
+        )
+    })
+}
+
 pub async fn create_issue(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -2987,7 +2999,7 @@ pub async fn create_issue(
         .issues
         .create(session.actor(), body.into_command(session.project.id))
         .await?;
-    Ok((StatusCode::CREATED, Json(issue)))
+    Ok((StatusCode::CREATED, Json(issue_json(&issue)?)))
 }
 
 pub async fn issue_triage_batch(
@@ -3010,11 +3022,15 @@ pub async fn issue_triage_batch(
     let pending = issues
         .iter()
         .filter(|issue| issue.status == foundry_domain::IssueStatus::Open && issue.triage.is_none())
-        .cloned()
-        .collect::<Vec<_>>();
+        .map(issue_json)
+        .collect::<Result<Vec<_>, _>>()?;
+    let open_issues = issues
+        .iter()
+        .map(issue_json)
+        .collect::<Result<Vec<_>, _>>()?;
     Ok(Json(json!({
         "pending": pending,
-        "open_issues": issues,
+        "open_issues": open_issues,
     })))
 }
 
@@ -3022,9 +3038,10 @@ pub async fn get_issue(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path(id): Path<Uuid>,
-) -> Result<Json<foundry_domain::Issue>, ApiError> {
+) -> Result<Json<Value>, ApiError> {
     let session = auth::api_session(&state, &headers).await?;
-    Ok(Json(state.issues.get(session.project.id, id).await?))
+    let issue = state.issues.get(session.project.id, id).await?;
+    Ok(Json(issue_json(&issue)?))
 }
 
 /// How many issues `GET /api/v1/issues` returns when the caller does not ask for a size.
@@ -3117,13 +3134,7 @@ pub async fn list_issues(
     for issue in issues {
         let in_process =
             bound.contains(&issue.id) && issue.status == foundry_domain::IssueStatus::Pooled;
-        let mut value = serde_json::to_value(&issue).map_err(|error| {
-            ApiError::new(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "issue_serialize",
-                error.to_string(),
-            )
-        })?;
+        let mut value = issue_json(&issue)?;
         if in_process {
             value["status"] = json!("in_process");
         }
@@ -3144,15 +3155,14 @@ pub async fn comment_issue(
     headers: HeaderMap,
     Path(id): Path<Uuid>,
     Json(body): Json<CommentIssueRequest>,
-) -> Result<Json<foundry_domain::Issue>, ApiError> {
+) -> Result<Json<Value>, ApiError> {
     let session = auth::api_session(&state, &headers).await?;
     require_contribute(&session)?;
-    Ok(Json(
-        state
-            .issues
-            .comment(body.into_command(session.project.id, id, session.actor()))
-            .await?,
-    ))
+    let issue = state
+        .issues
+        .comment(body.into_command(session.project.id, id, session.actor()))
+        .await?;
+    Ok(Json(issue_json(&issue)?))
 }
 
 pub async fn transition_issue(
@@ -3160,7 +3170,7 @@ pub async fn transition_issue(
     headers: HeaderMap,
     Path(id): Path<Uuid>,
     Json(body): Json<TransitionIssueRequest>,
-) -> Result<Json<foundry_domain::Issue>, ApiError> {
+) -> Result<Json<Value>, ApiError> {
     let session = auth::api_session(&state, &headers).await?;
     let agent_may_advance = session.account.kind == foundry_domain::AccountKind::Agent
         && session.project.member(session.account.id).is_some();
@@ -3171,12 +3181,11 @@ pub async fn transition_issue(
             "only a project maintainer, administrator or project agent can transition issues",
         ));
     }
-    Ok(Json(
-        state
-            .issues
-            .transition(body.into_command(session.project.id, id, session.actor()))
-            .await?,
-    ))
+    let issue = state
+        .issues
+        .transition(body.into_command(session.project.id, id, session.actor()))
+        .await?;
+    Ok(Json(issue_json(&issue)?))
 }
 
 pub async fn triage_issue(
@@ -3184,15 +3193,14 @@ pub async fn triage_issue(
     headers: HeaderMap,
     Path(id): Path<Uuid>,
     Json(body): Json<TriageIssueRequest>,
-) -> Result<Json<foundry_domain::Issue>, ApiError> {
+) -> Result<Json<Value>, ApiError> {
     let session = auth::api_session(&state, &headers).await?;
     require_contribute(&session)?;
-    Ok(Json(
-        state
-            .issues
-            .set_triage(session.actor(), session.project.id, id, body.into_triage())
-            .await?,
-    ))
+    let issue = state
+        .issues
+        .set_triage(session.actor(), session.project.id, id, body.into_triage())
+        .await?;
+    Ok(Json(issue_json(&issue)?))
 }
 
 pub async fn new_issue_form(State(state): State<AppState>, headers: HeaderMap) -> Response {
@@ -3341,6 +3349,29 @@ pub async fn comment_issue_form(
         .comment(form.into_command(session.project.id, id, session.actor()))
         .await
     {
+        Ok(_) => Redirect::to(&format!("/issues/{id}")).into_response(),
+        Err(error) => auth::web_error(error),
+    }
+}
+
+pub async fn set_issue_severity_form(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+    Form(form): Form<SetIssueSeverityForm>,
+) -> Response {
+    let session = match auth::web_session(&state, &headers).await {
+        Ok(session) => session,
+        Err(response) => return response,
+    };
+    if !session.can_contribute() {
+        return auth::web_forbidden("当前项目角色不允许修改议题严重度。");
+    }
+    let command = match form.into_command(session.project.id, id, session.actor()) {
+        Ok(command) => command,
+        Err(message) => return (StatusCode::UNPROCESSABLE_ENTITY, message).into_response(),
+    };
+    match state.issues.set_severity(command).await {
         Ok(_) => Redirect::to(&format!("/issues/{id}")).into_response(),
         Err(error) => auth::web_error(error),
     }
@@ -3847,7 +3878,7 @@ pub async fn task_relations(
             .get(session.project.id, relation.issue_id)
             .await
         {
-            issues.push(json!({ "relation": relation, "issue": issue }));
+            issues.push(json!({ "relation": relation, "issue": issue_json(&issue)? }));
         }
     }
     let mut comments = Vec::new();

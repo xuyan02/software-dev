@@ -1,4 +1,4 @@
-use crate::commands::{CommentIssue, CreateIssue, TransitionIssue};
+use crate::commands::{CommentIssue, CreateIssue, SetIssueSeverity, TransitionIssue};
 use crate::error::ServiceError;
 use crate::ports::{
     Action, ActionContext, EventSink, IssueFilter, IssueRepository, PolicyEngine, Resource,
@@ -173,6 +173,25 @@ where
         Ok(issue)
     }
 
+    pub async fn set_severity(&self, command: SetIssueSeverity) -> Result<Issue, ServiceError> {
+        let mut issue = self.get(command.project_id, command.id).await?;
+        check_version(&issue, command.expected_version)?;
+        let actor = command.actor;
+        self.policy.check(&ActionContext {
+            actor: actor.clone(),
+            action: Action::TriageIssue,
+            resource: Resource::Issue(command.id),
+        })?;
+        let previous_version = issue.version;
+        issue
+            .set_severity(command.severity)
+            .map_err(|error| ServiceError::Validation(error.to_string()))?;
+        self.repository.save(&issue, previous_version).await?;
+        self.emit(DomainEventKind::IssueUpdated, &issue, actor)
+            .await?;
+        Ok(issue)
+    }
+
     pub async fn transition(&self, command: TransitionIssue) -> Result<Issue, ServiceError> {
         let mut issue = self.get(command.project_id, command.id).await?;
         let from = issue.status;
@@ -277,6 +296,7 @@ pub trait IssueUseCases: Send + Sync {
         id: Uuid,
         triage: IssueTriage,
     ) -> Result<Issue, ServiceError>;
+    async fn set_severity(&self, command: SetIssueSeverity) -> Result<Issue, ServiceError>;
     async fn transition(&self, command: TransitionIssue) -> Result<Issue, ServiceError>;
 }
 
@@ -315,6 +335,10 @@ where
         triage: IssueTriage,
     ) -> Result<Issue, ServiceError> {
         IssueService::set_triage(self, actor, project_id, id, triage).await
+    }
+
+    async fn set_severity(&self, command: SetIssueSeverity) -> Result<Issue, ServiceError> {
+        IssueService::set_severity(self, command).await
     }
 
     async fn transition(&self, command: TransitionIssue) -> Result<Issue, ServiceError> {

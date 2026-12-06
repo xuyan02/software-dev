@@ -16,7 +16,7 @@ use foundry_agent_runtime::{
     AgentRunRequest, AgentRuntime, CodeTool, DevelopmentPoolBatchTool, FoundryClient,
     GitMergeRequestTool, IssueCommentTool, IssueCreateTool, IssueGetTool, IssueListTool,
     IssueTransitionTool, IssueTriageBatchTool, IssueTriageResultTool, MergeRequestTool,
-    ProjectTool, ReadImageTool, Shell, ShellOutput, ShellTool, TaskAddLinkTool,
+    ProjectTool, ReadImageTool, Shell, ShellOutput, ShellTool, SystemTool, TaskAddLinkTool,
     TaskAllowedOperationsTool, TaskChildrenTool, TaskCommentTool, TaskCreateFollowUpTool,
     TaskGetTool, TaskHistoryTool, TaskLinksListTool, TaskOperationTool, TaskSpawnChildrenTool,
     TaskTool, Tool, ToolError, ToolRegistry,
@@ -1657,6 +1657,7 @@ fn build_tools(
     };
     let mut registrations: Vec<Arc<dyn Tool>> = vec![
         Arc::new(ProjectTool::new(Arc::clone(client))),
+        Arc::new(SystemTool::new()),
         Arc::new(task),
         Arc::new(TaskGetTool::new(Arc::clone(client))),
         Arc::new(TaskAllowedOperationsTool::new(Arc::clone(client))),

@@ -9,7 +9,8 @@ use std::sync::Arc;
 ///
 /// They have to start when the operator has not configured a model key yet,
 /// because their graphs are deterministic.
-pub(crate) const ROLES_WITHOUT_MODEL: &[&str] = &["development_iteration:inspector"];
+pub(crate) const ROLES_WITHOUT_MODEL: &[&str] =
+    &["development_iteration:inspector", "triage:waiter"];
 
 pub fn role_needs_model(role: &str) -> bool {
     !ROLES_WITHOUT_MODEL.contains(&role)

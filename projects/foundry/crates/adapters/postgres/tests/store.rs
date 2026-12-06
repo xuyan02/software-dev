@@ -180,6 +180,54 @@ async fn aggregates_round_trip_with_optimistic_concurrency() {
     assert_eq!(bugs[0].id, issue.id);
 }
 
+/// Appending a comment bumps the `version` column and only the `comments` key
+/// in the body. `get` must answer the column version; answering the stale body
+/// one made every transition issued from that read fail its compare-and-swap
+/// (`version_conflict: expected 2, current is 3`), so verified issues never
+/// reached `resolved`/`closed`.
+#[tokio::test]
+async fn a_comment_does_not_leave_get_answering_a_stale_version() {
+    let Some(store) = test_store().await else {
+        eprintln!("TEST_DATABASE_URL is unset; skipping Postgres integration test");
+        return;
+    };
+    let owner = account("issue-comment-version");
+    AccountRepository::insert(&store, &owner, &[])
+        .await
+        .unwrap();
+    let project = Project::new(
+        format!("Comment version project {}", suffix()),
+        None,
+        "git@example.com:test/repo.git",
+        owner.id,
+    )
+    .unwrap();
+    ProjectRepository::insert(&store, &project).await.unwrap();
+    let issue = issue(project.id, "评论后版本一致");
+    IssueRepository::insert(&store, &issue).await.unwrap();
+
+    let comment = IssueComment {
+        id: Uuid::now_v7(),
+        author: Actor::human("reviewer"),
+        body: "已复现".to_string(),
+        internal: false,
+        created_at: OffsetDateTime::now_utc(),
+    };
+    IssueRepository::add_comment(&store, issue.id, &comment, issue.version, &[])
+        .await
+        .unwrap();
+
+    let loaded = IssueRepository::get(&store, issue.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        loaded.version, 2,
+        "get answered the stale body version after a comment append"
+    );
+    assert_eq!(loaded.comments.len(), 1);
+}
+
 #[tokio::test]
 async fn events_are_written() {
     let Some(store) = test_store().await else {

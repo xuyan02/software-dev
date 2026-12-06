@@ -133,6 +133,7 @@ openai_model = "deepseek-chat"
 |---|---|---|
 | `addr` | `127.0.0.1:8080` | 监听地址 |
 | `database_url` | 无（必填） | Postgres 连接串，如 `postgres://foundry:foundry@localhost:5432/foundry` |
+| `data_dir` | `~/.foundry` | 运行时数据根目录：agent workspaces、logs、Git 网关、run socket、Arche SSH 状态与 master key。`arche_root` 未显式配置时默认为 `<data_dir>/arche`。支持 `~/` 和相对路径（相对配置文件目录） |
 | `bootstrap_handle` | `admin` | 初始化登录的初始账号；不是系统账户 |
 | `bootstrap_name` | `Administrator` | 新建管理员表单预填的显示名 |
 | `bootstrap_password` | 无 | 与初始账号配对的初始密码；账户表为空时必填，用于登录 `/setup`；不是管理员密码，账户表非空后忽略 |
@@ -141,7 +142,7 @@ openai_model = "deepseek-chat"
 | `openai_api_key` | 无 | 平台智能体模型 key；不落库 |
 | `openai_base_url` | 平台默认 `http://127.0.0.1:11434/v1` | 平台智能体模型 base URL |
 | `openai_model` | 平台默认 `qwen2.5-coder` | 平台智能体模型名 |
-| `arche_root` | `~/.foundry/arche` | Arche 仓库集合根目录；每个项目一个仓库 |
+| `arche_root` | `<data_dir>/arche` | Arche 仓库集合根目录；每个项目一个仓库 |
 | `arche_ssh_url` | `ssh://foundry-arche@<宿主 IP>` | 智能体访问 Arche 设计空间的 SSH 地址；宿主需安装 `projects/arche/deploy/` 的 forced command |
 | `editor_dir` | `web/workflow-editor/dist` | 流程编辑器的构建产物目录 |
 | `github_app_id` | 无 | GitHub App ID；用于签发短期仓库 token |

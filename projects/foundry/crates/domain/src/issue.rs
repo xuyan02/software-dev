@@ -70,8 +70,13 @@ impl IssueStatus {
         use IssueStatus::*;
         match self {
             Open => &[Pooled, InProgress, Resolved, Rejected, Duplicate],
-            Pooled => &[Pooled, InProgress, Open, Resolved, Rejected, Duplicate],
-            InProgress => &[Pooled, Resolved, Rejected],
+            // Closing from Pooled/InProgress is the verifier's path: it checks the
+            // merged branch and disposes of the Issue without a separate human
+            // confirmation step.
+            Pooled => &[
+                Pooled, InProgress, Open, Resolved, Closed, Rejected, Duplicate,
+            ],
+            InProgress => &[Pooled, Resolved, Closed, Rejected],
             Resolved => &[Closed, InProgress],
             Closed => &[Open],
             Rejected => &[Open],
@@ -181,6 +186,20 @@ impl IssueSeverity {
             Self::S2 => "s2",
             Self::S3 => "s3",
             Self::S4 => "s4",
+        }
+    }
+
+    /// The human-readable form consoles and agent tool output show.
+    ///
+    /// The code alone does not say the direction: S1 is the most severe and
+    /// S4 the least, so a reader who sees only `s2` cannot tell whether a
+    /// larger number is worse.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::S1 => "S1 · 致命",
+            Self::S2 => "S2 · 严重",
+            Self::S3 => "S3 · 一般",
+            Self::S4 => "S4 · 轻微",
         }
     }
 }
@@ -439,6 +458,20 @@ impl Issue {
         Ok(issue)
     }
 
+    /// The JSON form the HTTP API and the MCP tools return.
+    ///
+    /// It carries `severity_label` next to the stored `severity` code: the code
+    /// alone (`s1`..`s4`) does not say whether a larger number is worse, and
+    /// agents read this JSON rather than the console.
+    pub fn to_wire_value(&self) -> Result<serde_json::Value, serde_json::Error> {
+        let mut value = serde_json::to_value(self)?;
+        value["severity_label"] = self
+            .severity
+            .map(|severity| serde_json::Value::String(severity.label().to_string()))
+            .unwrap_or(serde_json::Value::Null);
+        Ok(value)
+    }
+
     pub fn validate(&self) -> Result<(), IssueValidationError> {
         let mut errors = Vec::new();
         if self.project_id.is_nil() {
@@ -584,6 +617,24 @@ impl Issue {
         Ok(())
     }
 
+    /// Change the severity after intake.
+    ///
+    /// A bug must keep a severity: clearing it is refused for the same reason
+    /// creation requires one. Every other kind may have none.
+    pub fn set_severity(
+        &mut self,
+        severity: Option<IssueSeverity>,
+    ) -> Result<(), IssueValidationError> {
+        if severity.is_none() && self.kind == IssueKind::Bug {
+            return Err(IssueValidationError(vec![
+                "bug issues require a severity".to_string(),
+            ]));
+        }
+        self.severity = severity;
+        self.touch();
+        Ok(())
+    }
+
     fn touch(&mut self) {
         self.version = self.version.saturating_add(1);
         self.updated_at = OffsetDateTime::now_utc();
@@ -607,6 +658,49 @@ mod tests {
             Actor::human("support-1"),
         )
         .unwrap()
+    }
+
+    /// The API and MCP tools return `severity_label` next to the code: `s2`
+    /// alone does not say whether a larger number is more or less severe.
+    #[test]
+    fn the_wire_form_carries_a_readable_severity_label() {
+        let mut issue = issue();
+        issue.severity = Some(IssueSeverity::S2);
+        let value = issue.to_wire_value().unwrap();
+        assert_eq!(value["severity"], "s2");
+        assert_eq!(value["severity_label"], "S2 · 严重");
+
+        issue.severity = None;
+        let value = issue.to_wire_value().unwrap();
+        assert!(value["severity_label"].is_null());
+    }
+
+    /// Severity is editable after intake, but a bug cannot lose it: that is
+    /// the same rule creation applies, and a refused write leaves the version
+    /// alone so a stale page is not forced to reload.
+    #[test]
+    fn severity_can_change_but_a_bug_cannot_lose_it() {
+        let mut issue = issue();
+        issue.set_severity(Some(IssueSeverity::S3)).unwrap();
+        assert_eq!(issue.severity, Some(IssueSeverity::S3));
+
+        let version = issue.version;
+        assert!(issue.set_severity(None).is_err());
+        assert_eq!(issue.severity, Some(IssueSeverity::S3));
+        assert_eq!(issue.version, version);
+
+        issue.kind = IssueKind::Feedback;
+        issue.set_severity(None).unwrap();
+        assert_eq!(issue.severity, None);
+    }
+
+    /// The verifier closes an Issue whose task just merged, while it is still
+    /// `pooled`; an untriaged `open` Issue cannot skip the pool.
+    #[test]
+    fn an_issue_can_be_closed_from_pooled_or_in_progress() {
+        assert!(IssueStatus::Pooled.can_transition_to(IssueStatus::Closed));
+        assert!(IssueStatus::InProgress.can_transition_to(IssueStatus::Closed));
+        assert!(!IssueStatus::Open.can_transition_to(IssueStatus::Closed));
     }
 
     #[test]

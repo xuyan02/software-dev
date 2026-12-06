@@ -17,6 +17,12 @@
 addr = "127.0.0.1:8080"                  # FOUNDRY_ADDR
 database_url = "postgres://foundry:foundry@localhost:5432/foundry"  # DATABASE_URL (upstream name, intentionally no FOUNDRY_ prefix)
 
+# Root for runtime data: agent workspaces, logs, the Git gateway, run sockets,
+# the Arche SSH state and its master key. Defaults to the directory holding this
+# file (`~/.foundry`), so leaving it unset keeps the old layout. `~/` is
+# expanded; a relative path is resolved against this file's directory.
+# data_dir = "~/disk/fornax"                          # FOUNDRY_DATA_DIR
+
 # The three `bootstrap_*` values are read verbatim from both sources: the file
 # value is used as written and the environment variable is not trimmed, so the
 # same value gives the same result either way. (A password file read into
