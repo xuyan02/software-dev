@@ -378,11 +378,11 @@ fn run_stdio_with(
                 }
             };
             // The merge and its answer are one step, and it is HTTP's `PUT comments` step
-            // ([`crate::answers::comments_import_with`]): the merged table is what is
-            // answered, so the bound it has to fit and the room it needs are asked of
-            // `local + incoming` before the store is written - a `413` or `503` line here is a
-            // command that wrote nothing and may be sent again, instead of one whose bytes
-            // landed and whose answer could never be given.
+            // ([`crate::answers::comments_import_with`]): the merged table is what is answered, so
+            // a store that is already past the bound and a command the process has no room for are
+            // refused before the store is written - a `413` or `503` line here is a command that
+            // wrote nothing and may be sent again, instead of one whose bytes landed and whose
+            // answer could never be given.
             match comments_import_with(&repo, &bytes, answers, comment_answer) {
                 Ok(answer) => write_comment_store(output, answer)?,
                 // A merge can fail on what the client sent (a table this version cannot read)
@@ -722,7 +722,7 @@ mod tests {
     }
 
     /// A comment store travels whole, so the answer to `COMMENTS <len>` is the merged table and
-    /// is bounded like one - but what may be answered is decided before the store is written,
+    /// is bounded like one - and a store that cannot be answered is not written for the command,
     /// the way HTTP's `PUT comments` decides it ([`crate::answers::comments_import_with`]).
     /// Writing first meant a table past the bound (and a store only ever grows) was merged on
     /// every attempt and then refused, so every later sync of that repository failed after its
@@ -779,11 +779,17 @@ mod tests {
             "a comment import answered 503 was written anyway"
         );
 
-        // The same judgement under a bound a test can fill: the merged table would not fit one
-        // answer, so it is `413` - and the store is the one that was here before the command.
+        // The same judgement under a bound a test can fill: this store is already larger than one
+        // answer of that size may carry, so it is `413` whatever the command holds - and the store
+        // is the one that was here before the command.
         let room = Arc::new(HeldBytes::new(MAX_IN_FLIGHT_ANSWERS));
-        let answered =
-            String::from_utf8(stdio_session_bound_to(&app, &script, &room, before.len())).unwrap();
+        let answered = String::from_utf8(stdio_session_bound_to(
+            &app,
+            &script,
+            &room,
+            before.len() - 1,
+        ))
+        .unwrap();
         let lines: Vec<&str> = answered.lines().collect();
         assert_eq!(lines.len(), 2, "{answered:?}");
         assert!(

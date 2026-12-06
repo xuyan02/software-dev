@@ -290,9 +290,10 @@ pub(crate) fn comments_with(
 /// `PUT /<repo>/comments` and stdio's `COMMENTS <len>`: merge the table a request carries into
 /// this repository's store, and answer with the merged one.
 ///
-/// The answer is the merged table, so it is bounded like one ([`comments_answer`]) - but what
-/// may be answered is decided **before** the store is written: [`CommentsAnswer::TooLarge`] and
-/// [`CommentsAnswer::Busy`] are requests that wrote nothing and may be sent again (design.md
+/// The answer is the merged table, so it is bounded like one ([`comments_answer`]) - and the
+/// store is not written for a request that can be seen to have no answer: a store already past
+/// [`MAX_ANSWER_BODY`] is refused (`413`) before the merge, and a request the process has no room
+/// for is refused (`503`) before it, so both wrote nothing and may be sent again (design.md
 /// §14.3 puts `503` at exactly that, and a client retries it unaltered). Writing first made the
 /// opposite true: a table that had grown past [`MAX_ANSWER_BODY`] - and a comment store only
 /// ever grows - was merged into the repository and then answered `413`, so every comment sync of
@@ -311,11 +312,25 @@ pub(crate) fn comments_import(
 
 /// [`comments_import`] under a bound the caller chooses, so a test can fill one.
 ///
-/// The bound is asked of `local + incoming`: a merge holds one record per comment either end
-/// has, and one record is written once, so a table larger than the local one and this request's
-/// together is one no merge can produce. The process's room for answers is taken for that same
-/// upper bound before the write, and narrowed to what the merge actually produced before the
-/// answer travels ([`HeldBytesCount::give_back`]).
+/// How large the merged table will be is not known before the merge, and `local + incoming` is
+/// only an upper bound on it: one record per comment either end has, each written once. Judging
+/// the answer by that bound refused requests whose answer would have fitted - a store that
+/// already holds the incoming comments merges to the table it is, and that is the common case,
+/// because a comment store travels whole (a `fetch`, and a push whose answer is written back,
+/// send back everything the other end already has) - so it is not what is judged here. The bound
+/// is asked of the store and of the merge instead:
+///
+/// - a store that is already past `bound` is refused before anything is written: `GET comments`
+///   refuses that table as it is, and a merge can only add to it, so no request could leave this
+///   repository with a table it can answer;
+/// - the room for the upper bound is claimed before the merge, so a [`CommentsAnswer::Busy`] is a
+///   request that wrote nothing; it is narrowed to what the merge produced before the answer
+///   travels ([`HeldBytesCount::give_back`]);
+/// - the merged table is then judged by its own length, so a table that fits is answered however
+///   large the two tables were together. The one `413` that follows a write is the merge that
+///   itself carried the store past `bound` - a comment this end did not have - and that is the
+///   one case the merge cannot be judged on in advance: the store is read, merged and answered
+///   through the only merge `arche-core` offers, which writes as it merges.
 pub(crate) fn comments_import_with(
     repo: &Repository,
     body: &[u8],
@@ -323,25 +338,30 @@ pub(crate) fn comments_import_with(
     bound: usize,
 ) -> Result<CommentsAnswer> {
     let local = repo.export_comments()?;
-    let most = local.len() + body.len();
-    if most > bound {
+    if local.len() > bound {
+        // The table this store holds cannot be answered at all, and a merge only adds to it:
+        // refused before the room is asked for and before a byte is written, so a client cannot
+        // grow a store past what it could ever read back.
         return Ok(CommentsAnswer::TooLarge);
     }
+    // What the merge may hold, counted before those bytes exist: a request the process has no
+    // room for is answered `503` with this repository's store untouched.
+    let most = local.len() + body.len();
     let mut held = answers.watch();
     if !held.count(most) {
         return Ok(CommentsAnswer::Busy);
     }
     let merged = repo.import_comments(body, false)?;
+    if merged.len() > bound {
+        // The merge itself carried the store past the bound, so the table that is written is one
+        // no answer may carry. Nothing is answered, and the room counted above comes back with
+        // `held`; that table is the one every later answer refuses, and this is the only `413`
+        // that is answered after a write.
+        return Ok(CommentsAnswer::TooLarge);
+    }
     // The estimate above is what the merge may hold, and the answer holds what it did: the
     // room is narrowed to the bytes that travel, and not kept at the estimate.
     held.give_back(most.saturating_sub(merged.len()));
-    if merged.len() > bound {
-        // A comment another writer added between the export above and the merge is the one
-        // table the estimate cannot cover. The merge wrote what it made either way, and that
-        // table is the one every later answer refuses; what this request can still do is not
-        // answer with bytes past the bound.
-        return Ok(CommentsAnswer::TooLarge);
-    }
     Ok(CommentsAnswer::Body(AnswerBody::held(merged, held)))
 }
 

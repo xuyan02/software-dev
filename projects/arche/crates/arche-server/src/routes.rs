@@ -905,12 +905,14 @@ mod tests {
         );
     }
 
-    /// A comment store travels whole, so the answer to a `PUT /<repo>/comments` is the
-    /// merged table and is bounded like one - but what may be answered is decided before the
-    /// store is written. `413`/`503` used to be answered after `import_comments` had merged
-    /// and written the request's table, so a table past `MAX_ANSWER_BODY` (and a store only
-    /// ever grows) was written on every attempt and answered `413` for ever after, and a
-    /// `503` - which a client retries unaltered - was a request that had already merged.
+    /// A comment store travels whole, so the answer to a `PUT /<repo>/comments` is the merged
+    /// table and is bounded like one - and a store that cannot be answered is not written for the
+    /// request that asks. `413`/`503` used to be answered after `import_comments` had merged and
+    /// written the request's table, so a table past `MAX_ANSWER_BODY` (and a store only ever
+    /// grows) was written on every attempt and answered `413` for ever after, and a `503` - which
+    /// a client retries unaltered - was a request that had already merged. A store already past
+    /// the bound, and a request the process has no room for, are both still refused with the
+    /// store untouched ([`comments_import_with`]).
     #[test]
     fn a_comment_import_that_cannot_be_answered_writes_nothing() {
         let root = TempDir::new().unwrap();
@@ -962,11 +964,11 @@ mod tests {
             "a comment import answered 503 was written anyway"
         );
 
-        // The same judgement under a bound a test can fill: the merged table would not fit
-        // one answer, so it is `413` - and the store is the one that was here before the
-        // request, not one the refusal left behind.
+        // The same judgement under a bound a test can fill: this store is already larger than
+        // one answer of that size may carry, so it is `413` whatever the request holds - and the
+        // store is the one that was here before the request, not one the refusal left behind.
         let room = Arc::new(HeldBytes::new(MAX_IN_FLIGHT_ANSWERS));
-        let refused = comments_import_with(&repo, &incoming, &room, before.len()).unwrap();
+        let refused = comments_import_with(&repo, &incoming, &room, before.len() - 1).unwrap();
         assert!(
             matches!(&refused, CommentsAnswer::TooLarge),
             "a comment store past the answer bound was not refused"
@@ -1011,6 +1013,117 @@ mod tests {
         assert!(
             whole_room_again.count(MAX_IN_FLIGHT_ANSWERS),
             "the room the answer took was not given back"
+        );
+    }
+
+    /// A comment store travels whole, so a client sends the comments the store already holds back
+    /// as well as the ones it added: the merged table is then the table that was here, and it has
+    /// to fit because *it* does - not because the two tables together did. Judged by
+    /// `local + incoming`, a `fetch` that sent its own table back to a store of the same size was
+    /// answered `413` although the merged table was the stored one and `GET comments` answered it;
+    /// nothing was written either (a subset changes nothing), so no retry could ever succeed.
+    #[test]
+    fn a_comment_import_the_store_already_holds_is_answered_with_the_table_it_is() {
+        let root = TempDir::new().unwrap();
+        let repo = Repository::init(root.path().join("app")).unwrap();
+        repo.create_technical_system("app").unwrap();
+        repo.add_all().unwrap();
+        repo.commit_index("init", true).unwrap();
+        repo.comment_add("technical/app", "a comment the store carries")
+            .unwrap();
+        let table = repo.export_comments().unwrap();
+        let repositories = Repositories::new(
+            root.path().to_path_buf(),
+            Arc::new(PushSessions::with_idle(Duration::from_secs(60))),
+            Arc::from([String::from("main")]),
+        );
+
+        // The bound is the table's own size: this answer fits it exactly, and the two tables
+        // together do not - which is the state a client that sends back everything it has is in.
+        let room = Arc::new(HeldBytes::new(MAX_IN_FLIGHT_ANSWERS));
+        let answered = comments_import_with(&repo, &table, &room, table.len()).unwrap();
+        let CommentsAnswer::Body(body) = answered else {
+            panic!("a comment import the store already holds was not answered");
+        };
+        assert_eq!(
+            body.as_bytes(),
+            table.as_slice(),
+            "the answer to a comment import that changed nothing is not the table it is"
+        );
+        assert_eq!(
+            repo.export_comments().unwrap(),
+            table,
+            "a comment import that changed nothing was written"
+        );
+
+        // The same request through the route a client sends, so the judgement the transports
+        // share is the one the request is answered under.
+        let Answer::Body(body) = answer(
+            &repositories,
+            &Ask {
+                method: "PUT",
+                path: "/app/comments",
+                body: &table,
+                admin: true,
+                answers: &room,
+            },
+        )
+        .unwrap() else {
+            panic!("a comment import the store already holds was not answered");
+        };
+        assert_eq!(body.as_bytes(), table.as_slice());
+        assert_eq!(repo.export_comments().unwrap(), table);
+    }
+
+    /// The one `413` a comment import answers after a write: the merge itself carried the store
+    /// past the bound, because the request holds a comment this repository did not have. The
+    /// store is read, merged and answered through the one merge `arche-core` offers, which writes
+    /// as it merges, so that table is written and then refused - the case is recorded here so the
+    /// trade-off is a decision and not an accident ([`comments_import_with`]).
+    #[test]
+    fn a_comment_import_that_carries_the_store_past_the_bound_is_written_and_refused() {
+        let root = TempDir::new().unwrap();
+        let repo = Repository::init(root.path().join("app")).unwrap();
+        repo.create_technical_system("app").unwrap();
+        repo.add_all().unwrap();
+        repo.commit_index("init", true).unwrap();
+        repo.comment_add("technical/app", "a comment this store carries")
+            .unwrap();
+        let before = repo.export_comments().unwrap();
+
+        let other = Repository::init(root.path().join("other")).unwrap();
+        other.create_technical_system("app").unwrap();
+        other.add_all().unwrap();
+        other.commit_index("init", true).unwrap();
+        other
+            .comment_add("technical/app", "a comment only the other store carries")
+            .unwrap();
+        let incoming = other.export_comments().unwrap();
+
+        // A bound the store fits and the merged table does not: the merge is what goes over it.
+        let room = Arc::new(HeldBytes::new(MAX_IN_FLIGHT_ANSWERS));
+        let refused = comments_import_with(&repo, &incoming, &room, before.len()).unwrap();
+        assert!(
+            matches!(&refused, CommentsAnswer::TooLarge),
+            "a merge that carried the store past the answer bound was answered with it"
+        );
+        assert_ne!(
+            repo.export_comments().unwrap(),
+            before,
+            "the merge this branch names is one that wrote"
+        );
+        assert_eq!(
+            repo.comment_list(None, arche_core::CommentFilter::default())
+                .unwrap()
+                .len(),
+            2,
+            "the request's comment was not merged into the store"
+        );
+        // The room the doomed answer was counted at comes back with it.
+        let mut whole_room_again = room.watch();
+        assert!(
+            whole_room_again.count(MAX_IN_FLIGHT_ANSWERS),
+            "the room the refused answer took was not given back"
         );
     }
 }
