@@ -190,7 +190,8 @@ is_member() {
 # `projects/foundry/crates/agent-runtime` inherits with `image_lib.workspace = true`, so the
 # root's renames are read and applied to inherited names - the alias is not the package Cargo
 # resolves; and the root's `sqlx` is an inline table whose `features` array spans lines, the one
-# shape where a line-at-a-time reader would take the continuation lines for dependency keys.
+# shape in this repository where a dependency's value spans lines, so a reader that does not
+# carry the row to its closing line loses a pair written there.
 # Spaces inside a header and `package = ...` inside a table body are those same two header and
 # rename mechanisms, read explicitly.
 #
@@ -368,7 +369,7 @@ dep_reader_awk="$(cat <<'AWK'
     # the continuation lines belong to it, and a `package = "..."` or a `workspace = true` among
     # them still says where the edge goes (`], workspace = true }` is one line Cargo accepts, the
     # `workspace = true` pair simply arrives after the array closes). Read as rows of their own
-    # they would invent dependencies called `package`, `path`, `version`, ...
+    # they would be skipped, and a pair written on the closing line would be lost.
     function flush_row() {
       if (row_key != "") emit_row(row_key, (row_pkg != "" ? row_pkg : row_key), row_inherit)
       row_key = ""
