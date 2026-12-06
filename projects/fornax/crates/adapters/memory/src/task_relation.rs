@@ -1,13 +1,12 @@
 //! In-memory Issue/Task and comment/Task relations.
 
 use crate::InMemoryStore;
-use async_trait::async_trait;
 use fornax_app::{RepoError, TaskRelationRepository};
 use fornax_domain::{CodeCommentTaskRelation, IssueTaskRelation};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-#[async_trait]
+#[async_trait::async_trait]
 impl TaskRelationRepository for InMemoryStore {
     async fn bind_issue(
         &self,

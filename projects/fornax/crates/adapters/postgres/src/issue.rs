@@ -8,6 +8,13 @@ use serde_json::Value;
 use sqlx::{Postgres, Transaction};
 use uuid::Uuid;
 
+/// Write the Issue aggregate snapshot and replace the issue's `issue_comments` projection.
+///
+/// The insert of the `issues` row is followed by `sync_comments`, which deletes every existing
+/// `issue_comments` row of this issue and inserts the snapshot's comments again. A caller that
+/// only wants to append a comment uses `IssueRepository::add_comment` (one row); callers of this
+/// function pass the whole aggregate and get the same project-on-write as Postgres does inside
+/// one transaction.
 pub(crate) async fn insert_issue_row(
     tx: &mut Transaction<'_, Postgres>,
     issue: &Issue,

@@ -12,7 +12,11 @@
 //! * events are written in one transaction. They are not yet atomic with the
 //!   aggregate write, because the repository and event sink are separate ports;
 //!   the aggregate change commits first.
-//! * every list/get path is project-scoped; there is no cross-project query.
+//! * the project-domain aggregates (issue, task, project, quality, trigger, code comment,
+//!   arche merge request) have project-scoped list/get paths. Agent- and account-level lists
+//!   are intentionally global queries: `agents.rs` answers `list_agent_definitions`,
+//!   `list_agent_bindings`, `list_agent_processes` and `dispatcher_agent` across projects,
+//!   because the management plane and the dispatcher work on the whole installation.
 
 use fornax_app::RepoError;
 use fornax_domain::{AccountKind, AccountRole, AccountStatus, Actor, Project, ProjectMember};

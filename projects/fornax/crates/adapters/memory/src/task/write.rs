@@ -11,10 +11,12 @@
 //! project cannot interleave. Reverse it anywhere and the pair deadlocks instead of reporting an
 //! error, and only under concurrency.
 //!
-//! The callers are `InMemoryStore::insert_task`, `ProjectRepository::insert_with_root` and
-//! `MergeRequestRepository::insert_with_task` (both hold the two locks themselves and go through
-//! `write_task`), and the writers of the tables that point at a task - they take
-//! `lock_project_tasks` or their own `projects` read guard and check the task row inside it.
+//! The three callers all take the two locks themselves and go through `write_task` in this
+//! order: `InMemoryStore::insert_task` and `MergeRequestRepository::insert_with_task` use
+//! `lock_project_tasks` (a `projects` read lock), while `ProjectRepository::insert_with_root`
+//! uses `lock_project_write_tasks` because it stores the project row too. The writers of the
+//! tables that point at a task take `lock_project_tasks` or their own `projects` read guard and
+//! check the task row inside it.
 
 use super::store::MemoryTasks;
 use crate::InMemoryStore;
@@ -24,16 +26,16 @@ use std::collections::HashMap;
 use std::sync::{RwLockReadGuard, RwLockWriteGuard};
 use uuid::Uuid;
 
-/// The `projects` rows a task write re-checks against.
-pub(crate) type ProjectRows<'a> = RwLockReadGuard<'a, HashMap<Uuid, Project>>;
+/// The `projects` rows a task write re-checks against, read.
+pub(crate) type ProjectReadRows<'a> = RwLockReadGuard<'a, HashMap<Uuid, Project>>;
 /// The same rows, held for writing by a call that stores the project row itself.
 pub(crate) type ProjectWriteRows<'a> = RwLockWriteGuard<'a, HashMap<Uuid, Project>>;
-/// The `tasks` rows a task write stores into.
-pub(crate) type TaskRows<'a> = RwLockWriteGuard<'a, MemoryTasks>;
+/// The `tasks` rows a task write stores into, written.
+pub(crate) type TaskWriteRows<'a> = RwLockWriteGuard<'a, MemoryTasks>;
 
 impl InMemoryStore {
     /// Take the `projects` -> `tasks` lock pair, the crate's one lock order for a task write.
-    pub(crate) fn lock_project_tasks(&self) -> (ProjectRows<'_>, TaskRows<'_>) {
+    pub(crate) fn lock_project_tasks(&self) -> (ProjectReadRows<'_>, TaskWriteRows<'_>) {
         let projects = self.projects.read().expect("lock poisoned");
         let tasks = self.tasks.write().expect("lock poisoned");
         (projects, tasks)
@@ -42,7 +44,7 @@ impl InMemoryStore {
     /// The same pair for a caller that also stores the project row
     /// (`ProjectRepository::insert_with_root`): the project goes in under its own write lock, and
     /// the task is re-checked against the rows that lock now holds.
-    pub(crate) fn lock_project_write_tasks(&self) -> (ProjectWriteRows<'_>, TaskRows<'_>) {
+    pub(crate) fn lock_project_write_tasks(&self) -> (ProjectWriteRows<'_>, TaskWriteRows<'_>) {
         let projects = self.projects.write().expect("lock poisoned");
         let tasks = self.tasks.write().expect("lock poisoned");
         (projects, tasks)

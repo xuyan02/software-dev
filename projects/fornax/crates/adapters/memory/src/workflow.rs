@@ -7,7 +7,6 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
-use async_trait::async_trait;
 use fornax_app::{
     DraftSaveOutcome, PublishOutcome, RepoError, WorkflowCatalog, WorkflowDefinitionRow,
     WorkflowLookup, WorkflowRepository, WorkflowVersionRow,
@@ -63,8 +62,21 @@ fn latest_in(
     }
 }
 
+/// The catalog row of one definition: its latest published version and draft revision.
+fn row(workflows: &MemoryWorkflows, id: &WorkflowId) -> Option<WorkflowDefinitionRow> {
+    let definition = workflows.definitions.get(id)?.clone();
+    Some(WorkflowDefinitionRow {
+        latest_version: workflows
+            .versions
+            .get(id)
+            .and_then(|versions| versions.keys().next_back().copied()),
+        draft_revision: workflows.drafts.get(id).map(|draft| draft.revision),
+        definition,
+    })
+}
+
 impl InMemoryStore {
-    /// Register the nine platform workflows at version 1.
+    /// Register the embedded builtin catalog at version 1.
     ///
     /// Existing platform definitions are kept; unlike the Postgres seeder this
     /// does not verify that an existing v1 still matches the embedded body,
@@ -108,20 +120,6 @@ impl InMemoryStore {
         Ok(())
     }
 
-    fn row(&self, workflows: &MemoryWorkflows, id: &WorkflowId) -> Option<WorkflowDefinitionRow> {
-        let definition = workflows.definitions.get(id)?.clone();
-        Some(WorkflowDefinitionRow {
-            latest_version: workflows
-                .versions
-                .get(id)
-                .and_then(|versions| versions.keys().next_back().copied()),
-            draft_revision: workflows.drafts.get(id).map(|draft| draft.revision),
-            definition,
-        })
-    }
-}
-
-impl InMemoryStore {
     /// Exact published version, for synchronous callers such as the Task
     /// dispatcher.
     pub(crate) fn pinned_workflow(
@@ -149,7 +147,7 @@ impl InMemoryStore {
     }
 }
 
-#[async_trait]
+#[async_trait::async_trait]
 impl WorkflowCatalog for InMemoryStore {
     async fn pinned(
         &self,
@@ -239,7 +237,7 @@ fn owner_rank(owner: &WorkflowOwner) -> u8 {
     }
 }
 
-#[async_trait]
+#[async_trait::async_trait]
 impl WorkflowRepository for InMemoryStore {
     async fn insert_definition(
         &self,
@@ -286,7 +284,7 @@ impl WorkflowRepository for InMemoryStore {
         id: &WorkflowId,
     ) -> Result<Option<WorkflowDefinitionRow>, RepoError> {
         let workflows = self.workflows.read().expect("lock poisoned");
-        Ok(self.row(&workflows, id))
+        Ok(row(&workflows, id))
     }
 
     async fn list_definitions(
@@ -308,7 +306,7 @@ impl WorkflowRepository for InMemoryStore {
                 }
                 Some(owner) => is_admin || owner == account_id,
             })
-            .filter_map(|definition| self.row(&workflows, &definition.id))
+            .filter_map(|definition| row(&workflows, &definition.id))
             .collect();
         rows.sort_by(|a, b| {
             a.definition
@@ -567,7 +565,8 @@ mod tests {
         .unwrap()
     }
 
-    async fn insert(store: &InMemoryStore, id: &str, owner: Option<Uuid>, publish: bool) {
+    /// Write one workflow definition plus a draft, and publish version 1 when `publish`.
+    async fn insert_workflow(store: &InMemoryStore, id: &str, owner: Option<Uuid>, publish: bool) {
         let now = OffsetDateTime::now_utc();
         let id = WorkflowId::new(id);
         store
@@ -599,22 +598,22 @@ mod tests {
         }
     }
 
-    /// The platform catalog plus one published workflow per account and one
-    /// unpublished account workflow.
-    async fn store() -> (InMemoryStore, Uuid, Uuid) {
+    /// A store seeded with the platform catalog plus one published workflow per account and one
+    /// unpublished account workflow; also answers the two account ids.
+    async fn seeded_store() -> (InMemoryStore, Uuid, Uuid) {
         let store = InMemoryStore::new();
         store.seed_builtin_workflows().unwrap();
         let alice = Uuid::now_v7();
         let bob = Uuid::now_v7();
-        insert(&store, "alice_flow", Some(alice), true).await;
-        insert(&store, "bob_flow", Some(bob), true).await;
-        insert(&store, "alice_draft", Some(alice), false).await;
+        insert_workflow(&store, "alice_flow", Some(alice), true).await;
+        insert_workflow(&store, "bob_flow", Some(bob), true).await;
+        insert_workflow(&store, "alice_draft", Some(alice), false).await;
         (store, alice, bob)
     }
 
     #[tokio::test]
     async fn latest_visible_scopes_account_definitions() {
-        let (store, alice, bob) = store().await;
+        let (store, alice, bob) = seeded_store().await;
         let alice_flow = WorkflowId::new("alice_flow");
         assert_eq!(
             store
@@ -655,7 +654,7 @@ mod tests {
 
     #[tokio::test]
     async fn root_candidates_only_offer_platform_and_owned_published_workflows() {
-        let (store, alice, _) = store().await;
+        let (store, alice, _) = seeded_store().await;
         let candidates = store.root_candidates(alice).await.unwrap();
         let ids: Vec<&str> = candidates.iter().map(|option| option.id.as_str()).collect();
         assert_eq!(ids, vec!["software_development"]);
@@ -664,8 +663,8 @@ mod tests {
 
     #[tokio::test]
     async fn child_resolution_uses_the_parent_owner_scope() {
-        let (store, alice, _) = store().await;
-        insert(&store, "alice_parent", Some(alice), true).await;
+        let (store, alice, _) = seeded_store().await;
+        insert_workflow(&store, "alice_parent", Some(alice), true).await;
         assert_eq!(
             store.child_version(
                 &WorkflowId::new("alice_parent"),

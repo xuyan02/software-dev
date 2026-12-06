@@ -2,7 +2,7 @@
 
 use crate::InMemoryStore;
 use fornax_app::{QualityRepository, RepoError};
-use fornax_domain::{MAX_STORED_LEVEL, ProjectQuality, ProjectQualityHistory, QualityStage};
+use fornax_domain::{ProjectQuality, ProjectQualityHistory, QualityStage};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
@@ -81,11 +81,11 @@ impl InMemoryStore {
         evidence: &str,
         only_raise: bool,
     ) -> Result<ProjectQuality, RepoError> {
-        if level > MAX_STORED_LEVEL {
-            return Err(RepoError::Invalid(format!(
-                "quality level {level} is outside 0..=4"
-            )));
-        }
+        // The range check is the domain's: `ProjectQuality::set_level` refuses a level above
+        // `MAX_STORED_LEVEL` with the same `Err(String)` -> `RepoError::Invalid` below, so this
+        // path does not keep a second copy of the bound or its message (which said `0..=4` and
+        // would have gone stale with the constant).
+        //
         // The project row, the grade and the history entry are one write: the check used to be
         // a temporary read guard that was dropped at the end of the `if`, and `quality` was
         // taken after it, so a `ProjectRepository::delete` landing in between left a grade and

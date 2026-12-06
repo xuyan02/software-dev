@@ -499,12 +499,11 @@ impl PostgresStore {
         Ok(())
     }
 
-    /// Every Ready task with at least one active agent role.
+    /// The ids of every in-progress task, oldest first (`created_at`).
     ///
-    /// Ready tasks plus started tasks with a role that has no usable binding.
-    /// Existing agent assignments and human actors are included so the
-    /// dispatcher can skip them.
-    /// In-progress tasks whose transitions should be re-evaluated at startup.
+    /// The dispatcher asks for this at startup to re-evaluate the transitions of the tasks that
+    /// were running when the process stopped. It is not the Ready-task view of
+    /// `list_ready_tasks`: pending tasks and their role bindings are not part of this answer.
     pub async fn in_progress_task_ids(&self) -> Result<Vec<Uuid>, RepoError> {
         sqlx::query_scalar("select id from tasks where state = 'in_progress' order by created_at")
             .fetch_all(&self.pool)
@@ -697,12 +696,14 @@ impl PostgresStore {
                 // workflow id for the built-in definitions; for an account-owned workflow it
                 // was a key nothing ever matched, so an assigned agent never showed up here
                 // and the role stayed "unbound" forever.
-                let role_key = format!("{workflow}:{}", role.name);
+                // `{workflow}:{role}` - the assignment-side format, different from the bare
+                // role name `task_actors.role_key` stores (see `assign_task`).
+                let assignment_role = format!("{workflow}:{}", role.name);
                 let (agent, actor, candidates) = match role.kind {
                     RoleKind::Agent => {
                         let agent = assignments
                             .iter()
-                            .find(|(_, assigned_role, ..)| assigned_role == &role_key)
+                            .find(|(_, assigned_role, ..)| assigned_role == &assignment_role)
                             .map(
                                 |(_, _, agent_definition_id, name, enabled)| AssignedAgentView {
                                     agent_definition_id: *agent_definition_id,
@@ -891,11 +892,13 @@ impl PostgresStore {
         // The assigned agent account becomes a task actor for the role. Only
         // roles active in the current stage start active; later-stage roles are
         // bound now but activated when their stage is entered.
-        let role_key = role.split_once(':').map(|(_, role)| role).unwrap_or(role);
+        // The assignment key is `{workflow}:{role}`; `task_actors.role_key` stores the bare
+        // role name, so the actor-side local is named apart from `assignment_role`.
+        let actor_role_key = role.split_once(':').map(|(_, role)| role).unwrap_or(role);
         let active = PostgresStore::current_stage_roles(&mut tx, task_id)
             .await?
             .iter()
-            .any(|role| role == role_key);
+            .any(|role| role == actor_role_key);
         if let Some(account_id) = account_id {
             // A task role has exactly one actor (`task_actors_one_per_role`,
             // 0059). Reassigning the role has to retire the previous account's
@@ -908,7 +911,7 @@ impl PostgresStore {
                  where task_id = $1 and role_key = $2 and account_id <> $3",
             )
             .bind(task_id)
-            .bind(role_key)
+            .bind(actor_role_key)
             .bind(account_id)
             .execute(&mut *tx)
             .await
@@ -916,7 +919,7 @@ impl PostgresStore {
             crate::task::insert_task_actor(
                 &mut tx,
                 task_id,
-                role_key,
+                actor_role_key,
                 account_id,
                 active,
                 None,

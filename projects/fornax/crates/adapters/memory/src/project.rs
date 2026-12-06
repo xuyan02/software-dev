@@ -64,6 +64,21 @@ impl ProjectRepository for InMemoryStore {
             .cloned())
     }
 
+    /// Delete a project row and every row scoped to it, in one critical section.
+    ///
+    /// The order of the write locks taken below is this crate's lock-order baseline:
+    /// `projects` first, then, in the order a write path that already holds `projects` takes
+    /// them, `tasks`, `task_relations`, `issues`, `merge_requests`, the `git_*` review tables,
+    /// `quality`, `quality_history`, `triggers` and `trigger_runs`. Every other per-project
+    /// write takes its own lock after `projects` in that same relative order (see
+    /// `task::write`, `quality.rs` and `trigger.rs`), so a delete and a write of one project
+    /// serialize instead of deadlocking - and a deadlock here only shows under concurrency.
+    ///
+    /// A new store whose rows belong to a project is appended at the position its write path
+    /// takes it: after `projects`, and before any lock the write path holds while it writes
+    /// this one. A store that has no write path ordering against the others can go last, as
+    /// long as it is still after `projects`; reversing any pair is what turns the
+    /// serialization into a deadlock.
     async fn delete(&self, id: Uuid, expected_version: u32) -> Result<(), RepoError> {
         let mut projects = self.projects.write().expect("lock poisoned");
         let stored = projects.get(&id).ok_or(RepoError::NotFound)?;
@@ -319,6 +334,32 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(both.len(), 1);
+    }
+
+    /// A duplicate project id is a conflict, like every other duplicate primary key in the crate.
+    ///
+    /// The account module used to assert this too, under a test about handles: `projects.id` is a
+    /// primary key in Postgres and its 23505 is `RepoError::Duplicate` here as well, but the rule
+    /// belongs to this aggregate.
+    #[tokio::test]
+    async fn a_duplicate_project_id_is_rejected() {
+        let store = InMemoryStore::new();
+        let owner = Account::new(
+            "alice",
+            "Alice",
+            AccountKind::Human,
+            AccountRole::Member,
+            None,
+            Some("hash".to_string()),
+        )
+        .unwrap();
+        let project =
+            Project::new("Fornax", None, "git@example.com:test/repo.git", owner.id).unwrap();
+        ProjectRepository::insert(&store, &project).await.unwrap();
+        assert!(matches!(
+            ProjectRepository::insert(&store, &project).await,
+            Err(RepoError::Duplicate(_))
+        ));
     }
 }
 

@@ -4,8 +4,8 @@ use async_trait::async_trait;
 use fornax_adapter_memory::{InMemoryEventSink, InMemoryStore, InMemoryTaskDispatcher};
 use fornax_app::{
     AccountService, ArcheGateway, ArcheGatewayError, CreateAccount, CreateArcheMergeRequest,
-    CreateProject, MergeRequestRepository, MergeRequestService, ProjectService, TaskActorRow,
-    TaskRepository, TaskService, TaskViewer, WorkflowCatalog,
+    CreateProject, MergeRequestRepository, MergeRequestService, ProjectService, ServiceError,
+    TaskActorRow, TaskRepository, TaskService, TaskViewer, WorkflowCatalog,
 };
 use fornax_domain::{
     AccountKind, AccountRole, MergeRequestChange, MergeRequestChangeStatus, MergeRequestDiff,
@@ -166,7 +166,7 @@ async fn harness_with_skip(skip_human_review: bool) -> Harness {
         Arc::clone(&events),
         Arc::clone(&catalog),
         dispatcher.clone(),
-        Arc::new(TestArcheRepos),
+        Arc::new(TestArcheProvisioner),
     ));
     let mut project = projects
         .create(
@@ -226,10 +226,11 @@ async fn harness_with_skip(skip_human_review: bool) -> Harness {
     }
 }
 
-struct TestArcheRepos;
+/// The test's `ArcheProvisioner`: it answers a URL per repository and deletes nothing.
+struct TestArcheProvisioner;
 
 #[async_trait]
-impl fornax_app::ArcheProvisioner for TestArcheRepos {
+impl fornax_app::ArcheProvisioner for TestArcheProvisioner {
     async fn create_arche(
         &self,
         repo: &str,
@@ -387,7 +388,9 @@ async fn merge_refuses_a_source_branch_with_comments() {
         .merge(&harness.project, view.merge_request.id, harness.reviewer.id)
         .await
         .unwrap_err();
-    assert!(error.to_string().contains("设计评论"), "{error}");
+    // Refusals are pinned by their class: the message is the user-facing Chinese text, which
+    // may be reworded without changing the behaviour this test guards.
+    assert!(matches!(error, ServiceError::MergeConflict(_)), "{error}");
     assert_eq!(harness.gateway.target.lock().unwrap().as_str(), TARGET);
 
     harness.gateway.comments.store(0, Ordering::SeqCst);
@@ -428,10 +431,7 @@ async fn merge_rejects_design_content_changed_after_approval() {
         .merge(&harness.project, view.merge_request.id, harness.reviewer.id)
         .await
         .unwrap_err();
-    assert!(
-        error.to_string().contains("审批后设计内容发生变化"),
-        "{error}"
-    );
+    assert!(matches!(error, ServiceError::MergeConflict(_)), "{error}");
     assert_eq!(harness.gateway.target.lock().unwrap().as_str(), TARGET);
 }
 
@@ -501,7 +501,7 @@ async fn merge_refuses_a_source_branch_that_moved_after_the_request_was_refreshe
         .merge(&harness.project, view.merge_request.id, harness.reviewer.id)
         .await
         .unwrap_err();
-    assert!(error.to_string().contains("刷新"), "{error}");
+    assert!(matches!(error, ServiceError::MergeConflict(_)), "{error}");
     assert_eq!(harness.gateway.target.lock().unwrap().as_str(), TARGET);
 }
 
@@ -514,7 +514,7 @@ async fn protected_design_branches_cannot_be_deleted() {
             .delete_branch(&harness.project, branch)
             .await
             .unwrap_err();
-        assert!(error.to_string().contains("受保护分支"), "{error}");
+        assert!(matches!(error, ServiceError::Forbidden(_)), "{error}");
     }
     harness
         .service

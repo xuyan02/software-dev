@@ -20,7 +20,10 @@ pub const REVIEW_SCAN_LIMIT: i64 = 200;
 
 impl PostgresStore {
     /// Arche-writing tasks waiting for human approval without an MR.
-    /// Returns `(task_id, project_id, workflow, acceptor_id)`.
+    ///
+    /// Returns `(task_id, project_id, workflow, acceptor_id)`. `limit` is clamped to
+    /// `1..=REVIEW_SCAN_LIMIT`, so `0` answers one row and a larger value answers at most
+    /// `REVIEW_SCAN_LIMIT` rows.
     pub async fn arche_human_review_tasks(
         &self,
         limit: i64,
@@ -43,7 +46,11 @@ impl PostgresStore {
     }
 
     /// Pending arche merge requests whose project skips approvals.
-    /// Returns the owner account that will stand in as the reviewer.
+    ///
+    /// Returns `(project_id, merge_request_id, reviewer_account_id)`, where the reviewer is the
+    /// project owner that stands in for a human approval. `limit` is clamped to
+    /// `1..=REVIEW_SCAN_LIMIT`, so `0` answers one row and a larger value answers at most
+    /// `REVIEW_SCAN_LIMIT` rows.
     pub async fn pending_auto_design_merges(
         &self,
         limit: i64,

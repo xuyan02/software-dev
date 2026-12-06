@@ -94,7 +94,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let author_id: String = row.try_get("author_id")?;
         let created_at: OffsetDateTime = row.try_get("created_at")?;
         let body: String = row.try_get("body")?;
-        let preview: String = body.chars().take(80).collect();
+        let preview: String = body.chars().take(COMMENT_PREVIEW_CHARS).collect();
         println!("{issue_id} {id} {author_kind}/{author_id} {created_at}: {preview}");
     }
 
@@ -140,6 +140,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     Ok(())
 }
+
+/// How many characters of a comment body one line of the `issue comments` section prints.
+///
+/// The preview is meant to be read in one terminal line; printing the whole body would push the
+/// other rows off the screen, and a comment may hold arbitrarily long text.
+const COMMENT_PREVIEW_CHARS: usize = 80;
 
 /// Upper bound on the rows one section prints.
 ///

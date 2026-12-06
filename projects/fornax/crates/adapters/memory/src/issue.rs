@@ -81,6 +81,11 @@ impl IssueRepository for InMemoryStore {
         }
         issue.comments.push(comment.clone());
         issue.version += 1;
+        // The comment's own timestamp, not "now": the append is the write that produced the
+        // comment, so the issue's `updated_at` tracks the entity the caller created and a
+        // replay of the same comment (same timestamp) leaves the same row. The stored row is
+        // the caller's data, the way `save` keeps the issue's `updated_at` rather than
+        // stamping a new one.
         issue.updated_at = comment.created_at;
         drop(issues);
         drop(projects);
@@ -157,8 +162,7 @@ mod tests {
     }
 
     #[tokio::test]
-
-    async fn issue_save_rejects_stale_version() {
+    async fn a_stale_version_is_refused_by_save() {
         let store = InMemoryStore::new();
         let project = project();
         ProjectRepository::insert(&store, &project).await.unwrap();
@@ -181,7 +185,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn issue_list_filters_and_sorts_newest_first() {
+    async fn a_list_filters_by_kind_and_sorts_newest_first() {
         let store = InMemoryStore::new();
         let project = project();
         ProjectRepository::insert(&store, &project).await.unwrap();
@@ -206,7 +210,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn issue_list_filters_by_pool() {
+    async fn a_list_filters_by_pool() {
         let store = InMemoryStore::new();
         let project = project();
         ProjectRepository::insert(&store, &project).await.unwrap();
@@ -342,7 +346,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn issue_list_honours_limit_and_offset() {
+    async fn a_list_honours_limit_and_offset() {
         let store = InMemoryStore::new();
         let project = project();
         ProjectRepository::insert(&store, &project).await.unwrap();

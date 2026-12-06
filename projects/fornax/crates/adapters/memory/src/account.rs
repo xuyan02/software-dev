@@ -37,6 +37,12 @@ impl AccountRepository for InMemoryStore {
         events: &[DomainEvent],
     ) -> Result<(), RepoError> {
         let mut accounts = self.accounts.write().expect("lock poisoned");
+        // The handle is compared exactly here while `insert` compares it
+        // case-insensitively and `get_by_handle` lower-cases the needle: every handle is
+        // stored lower-case and trimmed (`Account::new`), so for rows written through this
+        // store the two comparisons name the same set. A save may take a handle the caller
+        // assembled outside `Account::new`, and the exact comparison refuses only the row
+        // that is literally the same string.
         if accounts
             .values()
             .any(|stored| stored.id != account.id && stored.handle == account.handle)
@@ -141,8 +147,7 @@ impl AccountRepository for InMemoryStore {
 mod tests {
     use super::*;
     use crate::InMemoryStore;
-    use fornax_app::ProjectRepository;
-    use fornax_domain::{Account, AccountKind, AccountRole, Project};
+    use fornax_domain::{Account, AccountKind, AccountRole};
 
     #[tokio::test]
     async fn a_write_records_the_events_it_was_given_and_a_refused_write_records_none() {
@@ -198,7 +203,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn duplicate_handles_and_project_ids_are_rejected() {
+    async fn a_duplicate_handle_is_rejected() {
         let store = InMemoryStore::new();
         let first = Account::new(
             "alice",
@@ -224,15 +229,6 @@ mod tests {
         .unwrap();
         assert!(matches!(
             AccountRepository::insert(&store, &duplicate, &[]).await,
-            Err(RepoError::Duplicate(_))
-        ));
-
-        let project =
-            Project::new("Fornax", None, "git@example.com:test/repo.git", first.id).unwrap();
-        ProjectRepository::insert(&store, &project).await.unwrap();
-        let duplicate_project = project.clone();
-        assert!(matches!(
-            ProjectRepository::insert(&store, &duplicate_project).await,
             Err(RepoError::Duplicate(_))
         ));
     }

@@ -5,8 +5,9 @@ use crate::InMemoryStore;
 use fornax_app::{RepoError, TaskCommand, TaskDispatchError};
 use fornax_domain::{
     Account, AccountKind, Actor, ChildState, DomainEvent, DomainEventKind, Issue, IssueKind,
-    IssuePool, IssueSource, IssueSourceKind, IssueStatus, TaskActorDAO, TaskAggregate, TaskDAO,
-    TaskEvent, TaskIssueCreate, TaskMutation, TaskState, TransitionEvidence,
+    IssuePool, IssueSource, IssueSourceKind, IssueStatus, IssueTaskRelation, TaskActorDAO,
+    TaskAggregate, TaskDAO, TaskError, TaskEvent, TaskIssueCreate, TaskMutation, TaskState,
+    TransitionEvidence, apply,
 };
 use serde_json::json;
 use std::sync::{Arc, Weak};
@@ -57,27 +58,27 @@ impl InMemoryStore {
         // row, event or cursor advance behind, and so the store lock is released before the
         // event loop runs (workflow calls may await). The copy used to be the whole store, so
         // one partition cost every task, comment and event of the process.
-        let (mut state, mut aggregate, snapshot_high) = {
-            let stored = self.tasks.read().expect("lock poisoned");
-            let state = stored
+        let (mut view, mut aggregate, snapshot_high) = {
+            let state = self.tasks.read().expect("lock poisoned");
+            let view = state
                 .partition_view(task_id)
                 .ok_or(TaskDispatchError::NotFound(task_id))?;
-            let aggregate = state
+            let aggregate = view
                 .aggregate(task_id)
                 .ok_or(TaskDispatchError::NotFound(task_id))?;
             // Read here, before this partition appends anything: the highest sequence number
-            // the live store held at copy time. Taken from `state` later it would also count
+            // the live store held at copy time. Taken from `view` later it would also count
             // the events of this partition, which pushes the boundary past the triggers other
             // writers appended while this one was running.
-            let snapshot_high = stored.highest_seq();
-            (state, aggregate, snapshot_high)
+            let snapshot_high = state.highest_seq();
+            (view, aggregate, snapshot_high)
         };
         // Everything this partition appends is recorded so the write-back below can copy just
         // that, instead of assigning the whole copy over the live store. The view numbers its
         // appends above the live store's last number, which is this boundary.
-        let events_base = state.seq_base();
+        let events_base = view.seq_base();
         // (Issue, task id it is bound to by an issue_task_relation)
-        let mut new_issues: Vec<(fornax_domain::Issue, Uuid)> = Vec::new();
+        let mut new_issues: Vec<(Issue, Uuid)> = Vec::new();
         // The tasks this partition creates. Recorded from the mutations instead of being
         // inferred from the snapshot at write-back time: the snapshot is the whole store, so
         // "in the snapshot, not in the live store" also holds the tasks another writer deleted
@@ -85,12 +86,12 @@ impl InMemoryStore {
         let mut created: Vec<Uuid> = Vec::new();
 
         if let Some(command) = command {
-            self.apply_command(&mut state, &mut aggregate, command)?;
+            self.apply_command(&mut view, &mut aggregate, command)?;
         }
 
-        let mut last_seq = state.cursors.get(&task_id).copied().unwrap_or(0);
+        let mut last_seq = view.cursors.get(&task_id).copied().unwrap_or(0);
         loop {
-            let pending = state.pending(task_id, last_seq);
+            let pending = view.pending(task_id, last_seq);
             if pending.is_empty() {
                 break;
             }
@@ -108,7 +109,7 @@ impl InMemoryStore {
                 // the children the mutation created, so the ones the task already had are
                 // kept here and put back by `absorb` below.
                 let carried_children = aggregate.children.clone();
-                let mut mutation = fornax_domain::apply(
+                let mut mutation = apply(
                     &*workflow,
                     aggregate,
                     trigger,
@@ -133,7 +134,7 @@ impl InMemoryStore {
                         created.push(child.task.id);
                     }
                 }
-                state.persist(&mutation);
+                view.persist(&mutation);
                 if !mutation.issues.is_empty() {
                     // Collected, not written: a rejected event later in this batch must leave
                     // no issue or link behind, and a retry would otherwise add another copy.
@@ -146,11 +147,11 @@ impl InMemoryStore {
                 last_seq = seq;
             }
         }
-        state.cursors.insert(task_id, last_seq);
-        let appended: Vec<(u64, DomainEvent)> = state.appended_above(events_base);
+        view.cursors.insert(task_id, last_seq);
+        let appended: Vec<(u64, DomainEvent)> = view.appended_above(events_base);
         // The task, the children it created, the events it appended and the issues it asked for
         // are written back; anything else in the live store (a comment, a freshly bound actor,
-        // the `dispatch_requested` event of another task) is left untouched. Assigning `state`
+        // the `dispatch_requested` event of another task) is left untouched. Assigning `view`
         // back wholesale rolled those writes away.
         //
         // The issues and links belong to the same write: `delete_project` takes the project
@@ -160,8 +161,8 @@ impl InMemoryStore {
         // cannot have that state at all (`task_id references tasks(id) on delete cascade`,
         // `project_id` foreign key), so the check that keeps the two adapters equal has to
         // run before the first of these rows is written, not after them.
-        let mut store = self.tasks.write().expect("lock poisoned");
-        if !store.tasks.contains_key(&task_id) {
+        let mut state = self.tasks.write().expect("lock poisoned");
+        if !state.tasks.contains_key(&task_id) {
             return Ok(());
         }
         // Relations are inserted first: they are the only step here that can
@@ -178,7 +179,7 @@ impl InMemoryStore {
                 {
                     return Err(RepoError::Duplicate(format!("issue {}", issue.id)).into());
                 }
-                relations.push(fornax_domain::IssueTaskRelation {
+                relations.push(IssueTaskRelation {
                     id: Uuid::now_v7(),
                     issue_id: issue.id,
                     task_id: *task_id,
@@ -221,8 +222,8 @@ impl InMemoryStore {
                 }
             }
         }
-        store.merge_partition(
-            &state,
+        state.merge_partition(
+            &view,
             &PartitionWrite {
                 task_id,
                 snapshot_high,
@@ -456,9 +457,9 @@ fn absorb(carried: Vec<ChildState>, mutation: TaskMutation) -> TaskAggregate {
     }
 }
 
-fn task_error(error: fornax_domain::TaskError) -> TaskDispatchError {
+fn task_error(error: TaskError) -> TaskDispatchError {
     match error {
-        fornax_domain::TaskError::Unauthorized(message) => TaskDispatchError::Forbidden(message),
+        TaskError::Unauthorized(message) => TaskDispatchError::Forbidden(message),
         other => TaskDispatchError::Rejected(other.to_string()),
     }
 }

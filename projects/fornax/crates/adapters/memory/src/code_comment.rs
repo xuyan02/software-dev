@@ -14,7 +14,6 @@
 //! stored here either.
 
 use crate::InMemoryStore;
-use async_trait::async_trait;
 use fornax_app::CodeCommentRepository;
 use fornax_app::RepoError;
 use fornax_domain::{
@@ -24,7 +23,7 @@ use fornax_domain::{
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-#[async_trait]
+#[async_trait::async_trait]
 impl CodeCommentRepository for InMemoryStore {
     async fn insert_comment(&self, comment: &CodeCommentDAO) -> Result<(), RepoError> {
         // The rows this one points at are foreign keys in Postgres
@@ -215,6 +214,12 @@ impl CodeCommentRepository for InMemoryStore {
         let comment = comments.get_mut(&id).ok_or(RepoError::NotFound)?;
         comment.state = state;
         comment.updated_at = at;
+        // The cleanup is asymmetric on purpose: `open` clears only the resolved columns,
+        // while `closed_by`/`closed_at` stay as they are. Postgres' `save_state` updates the
+        // same four columns with `case when $2 = 'open' then null else resolved_by end` and
+        // `case when $2 = 'closed' then $3 else closed_by end`, so a reopen there also keeps
+        // the last close - the audit columns keep the most recent resolve or close, not only
+        // the value that matches the current state.
         match state {
             CodeCommentState::Resolved => {
                 comment.resolved_by = Some(actor_id);
