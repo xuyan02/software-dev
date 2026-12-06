@@ -78,11 +78,10 @@ impl MemoryTasks {
         dependencies: &[Uuid],
         events: &[DomainEvent],
     ) -> Result<(), RepoError> {
+        // `tasks.id` is a primary key in Postgres, where the duplicate is SQLSTATE 23505 and
+        // `map_write_error` turns it into `RepoError::Duplicate` (409, not 500).
         if self.tasks.contains_key(&task.id) {
-            return Err(RepoError::Backend(format!(
-                "task {} already exists",
-                task.id
-            )));
+            return Err(RepoError::Duplicate(format!("task {}", task.id)));
         }
         self.put_task(task.clone());
         if !dependencies.is_empty() {

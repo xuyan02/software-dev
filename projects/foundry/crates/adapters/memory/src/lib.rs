@@ -13,10 +13,30 @@
 //! The store is one type over one struct of rows, and each aggregate's
 //! repository is its own module, the way the Postgres adapter's are: `task`,
 //! `issue`, `project`, `account`, `session`, `quality`, `trigger`, `workflow`,
-//! `task_link`, `merge_request`, `git_merge_request`, and `page` for the shared
-//! `limit`/`offset` window. A module owns the rules
+//! `task_link`, `merge_request`, `git_merge_request`, `code_comment`, `file_quality`, and
+//! `page` for the shared `limit`/`offset` window. A module owns the rules
 //! of its aggregate - which rows a write re-checks and in which lock order - so
 //! changing one aggregate is not read through the others.
+//!
+//! The duplicate-key error class is the Postgres adapter's as well: a write that
+//! stores an id another row already holds is `RepoError::Duplicate` (Postgres maps SQLSTATE
+//! 23505 to it, and the service layer answers 409), never `RepoError::Backend`. The one
+//! write that replaces its own row is `git_merge_request::save_diff`: its delete-and-insert
+//! accepts a replay of the same id for the same request, like the Postgres adapter's, and
+//! answers `Ok(())` for it (see that note). In the
+//! write paths that re-check a foreign key (see each module's own note: `issue`,
+//! `merge_request`, `git_merge_request::insert`/`insert_thread`/`insert_check`/`save_diff`,
+//! `code_comment`, `file_quality`) a row that is not there is refused the way the foreign key
+//! would, as `RepoError::NotFound`, and a value the schema's `check` refuses is
+//! `RepoError::Invalid` (`file_quality_scores.level`). The writes whose trait answers
+//! `bool` keep their own contract instead: `git_merge_request::add_comment` answers
+//! `Ok(false)` for a thread that is gone or not open, and `insert_thread` answers
+//! `RepoError::Invalid` when the comment and the thread it names disagree, rather than the
+//! `NotFound` a foreign key would give. `RepoError::NotFound` and `RepoError::Invalid` are
+//! not yet the Postgres adapter's answers: a foreign-key violation is 23503 and a check
+//! violation 23514, neither of which `map_write_error` maps, so Postgres answers
+//! `Backend` (500) where this adapter answers 404/409. Issue
+//! 01a247c8-589d-75f5-aa88-10d6c829d5b4 tracks the 23503/23514 mapping that aligns the two.
 
 use foundry_domain::{Account, Issue, Project, ProjectQuality, ProjectQualityHistory, Session};
 use std::collections::HashMap;
