@@ -52,7 +52,7 @@ impl CommentStore {
         let now = now();
         self.update(|comments| {
             let comment = Comment {
-                id: next_id(comments),
+                id: next_id(comments)?,
                 branch: branch.to_owned(),
                 target: target.to_owned(),
                 body: body.to_owned(),
@@ -221,7 +221,7 @@ impl CommentStore {
     pub fn merge(&self, bytes: &[u8], remote_authoritative: bool) -> Result<Vec<u8>> {
         let incoming = decode_comments(bytes)?;
         let (current, before) = self.load_bytes()?;
-        let (merged, changed) = merge_comments(current, &incoming, remote_authoritative);
+        let (merged, changed) = merge_comments(current, &incoming, remote_authoritative)?;
         if !changed {
             // The table the merge produced is the one the file already holds, so the bytes
             // that were read are its answer: encoding it again is the whole table, and the
@@ -232,7 +232,7 @@ impl CommentStore {
         drop(merged);
         self.update(|comments| {
             let (merged, _) =
-                merge_comments(std::mem::take(comments), &incoming, remote_authoritative);
+                merge_comments(std::mem::take(comments), &incoming, remote_authoritative)?;
             *comments = merged;
             Ok(encode_comments(comments))
         })
@@ -308,7 +308,7 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
-    use crate::comment::fixtures::store;
+    use crate::comment::fixtures::{comment, store};
 
     /// A merge that changes nothing publishes nothing: no writer lock is taken (so a
     /// read-only checkout can import a store it already has), and the file is not
@@ -440,5 +440,30 @@ mod tests {
                 .any(|comment| comment.id == meanwhile.id && comment.body == "during the push"),
             "the answer dropped a comment added while the push was in flight: {comments:?}"
         );
+    }
+
+    /// An id is read out of the table verbatim, so the largest one there is can be in
+    /// it - another end wrote it, or the file is damaged. A new comment cannot be
+    /// numbered after it: the answer is an error, not a panic (debug) or a wrap to
+    /// zero (release), and the table the failed add read stays as it was.
+    #[test]
+    fn an_add_after_the_last_id_reports_the_exhausted_space_instead_of_panicking() {
+        let temp = TempDir::new().unwrap();
+        let store = store(&temp);
+        let last = comment(u64::MAX, "last", false);
+        store.save(std::slice::from_ref(&last)).unwrap();
+
+        let error = store
+            .add("main", "technical/app", "next", "reviewer")
+            .unwrap_err();
+        let error = format!("{error:#}");
+        assert!(
+            error.contains(&u64::MAX.to_string()),
+            "the add did not report the exhausted id space: {error}"
+        );
+
+        let comments = store.load().unwrap();
+        assert_eq!(comments.len(), 1, "{comments:?}");
+        assert_eq!(comments[0].id, u64::MAX);
     }
 }

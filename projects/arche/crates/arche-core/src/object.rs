@@ -1109,9 +1109,12 @@ pub struct RequirementStory {
     frequency: u8,
     narrative: ObjectHash, // DocumentParagraphList: the detailed story narrative
     requirement: Vec<String>, // each item names the user need it satisfies
-    supporters: Vec<SymbolHash>, // Vec<RequirementUser qname>: users other than the protagonist
+    // Vec<RequirementUser qname>: the users helping the protagonist. The protagonist
+    // should not be among them; a story that names them there is a data error
+    // `arche check` reports, and it is stored as written so the check can see it.
+    supporters: Vec<SymbolHash>,
     functions: Vec<SymbolHash>, // Vec<RequirementFunction qname>: every function used
-    protagonist: SymbolHash, // RequirementUser qname: whose need the story serves
+    protagonist: SymbolHash,    // RequirementUser qname: whose need the story serves
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

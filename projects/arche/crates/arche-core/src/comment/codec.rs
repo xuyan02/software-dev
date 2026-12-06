@@ -76,11 +76,15 @@ pub(super) fn decode_comments_at(bytes: &[u8], read_at: i64) -> Result<Vec<Comme
              {OLDEST_COMMENT_VERSION} to {COMMENT_VERSION})"
         );
     }
-    // Smallest possible encoded comment: the fixed-size fields alone (id,
-    // resolved, both timestamps, deleted). The comment store file is local, but
-    // a damaged file must still fail the read instead of reserving memory for a
-    // count the remaining bytes cannot hold.
-    let count = reader.bounded_count(26)?;
+    // A count is never a capacity: the records of a store come from whichever
+    // release wrote it last - and a store is also what another end sends
+    // (`CommentStore::merge`) - so a damaged or hostile table has to fail the read
+    // instead of reserving memory for records the remaining bytes cannot hold. The
+    // bound is the smallest record *this version* can encode
+    // ([`smallest_record`]): every text field writes its four-byte length even
+    // when empty, so the fixed fields alone would understate a record's size and
+    // let a count through that the bytes cannot satisfy.
+    let count = reader.bounded_count(smallest_record(version))?;
     let mut comments = Vec::with_capacity(count);
     for _ in 0..count {
         let id = reader.u64()?;
@@ -137,6 +141,32 @@ pub(super) fn decode_comments_at(bytes: &[u8], read_at: i64) -> Result<Vec<Comme
         .into_iter()
         .map(|comment| comment.sanitized(read_at))
         .collect())
+}
+
+/// The smallest record `version` can encode: every field the version has, with every
+/// text empty.
+///
+/// [`Writer::text`] writes its four-byte length even for an empty string, so the
+/// fixed-size fields alone are smaller than any record of the version. A count read
+/// from the table is bounded by this length ([`Reader::bounded_count`]); the numbers
+/// it gives (45 for v3, 49 for v4, 50 for v5 and 54 for v6) are pinned by a test.
+fn smallest_record(version: u8) -> usize {
+    // id, then the five text fields every version has (target, body, conclusion,
+    // resolved_by, created_by), the resolved flag and both timestamps.
+    let mut length = 8 + 5 * 4 + 1 + 8 + 8;
+    if version >= 4 {
+        // branch
+        length += 4;
+    }
+    if version >= 5 {
+        // deleted
+        length += 1;
+    }
+    if version >= 6 {
+        // updated_by
+        length += 4;
+    }
+    length
 }
 
 /// A timestamp a comment claims, read as a claim about a time.
@@ -419,10 +449,76 @@ mod tests {
         elsewhere.conclusion = "已修复".to_owned();
         elsewhere.resolved_by = "agent".to_owned();
         elsewhere.updated_at = read_later[0].updated_at + 1;
-        let (merged, _) = merge_comments(read_later, std::slice::from_ref(&elsewhere), true);
+        let (merged, _) =
+            merge_comments(read_later, std::slice::from_ref(&elsewhere), true).unwrap();
         assert!(
             merged[0].resolved,
             "a state written later lost to a stamp pinned at the ceiling: {merged:?}"
         );
+    }
+
+    /// The count gate is only as strong as the record length it is given: the fixed
+    /// fields alone (26 bytes) fit no version's smallest record, because every text
+    /// field writes its four-byte length even when it is empty. The numbers below are
+    /// the gate's whole meaning, so they are written out rather than derived in the
+    /// test from the implementation.
+    #[test]
+    fn the_smallest_record_of_each_version_bounds_the_count() {
+        assert_eq!(
+            [45, 49, 50, 54],
+            [
+                smallest_record(3),
+                smallest_record(4),
+                smallest_record(5),
+                smallest_record(6),
+            ]
+        );
+    }
+
+    /// A count that the remaining bytes cannot hold fails the read before it is used
+    /// as a capacity: a damaged file, a hand-built payload and another end's table
+    /// are all inputs this reader has to reject instead of reserving memory for
+    /// records that cannot exist. Three records are claimed where the bytes can hold
+    /// two - a count the old 26-byte bound let through, so this test failed on the
+    /// implementation this gate replaced (it read the first two records and only then
+    /// reported `unexpected end of record`).
+    #[test]
+    fn a_count_beyond_the_records_the_remaining_bytes_hold_fails_the_read() {
+        for version in OLDEST_COMMENT_VERSION..=COMMENT_VERSION {
+            let smallest = smallest_record(version);
+            let mut writer = Writer::new();
+            writer.raw(COMMENT_MAGIC);
+            writer.u8(version);
+            writer.u32(3);
+            let room_for_two = vec![0u8; smallest * 2];
+            writer.raw(&room_for_two);
+
+            let err = decode_comments_at(&writer.finish(), 1000).unwrap_err();
+            let err = format!("{err:#}");
+            assert!(
+                err.contains("exceeds") && err.contains("bytes that are left"),
+                "v{version} reserved memory for a count its bytes cannot hold: {err}"
+            );
+        }
+    }
+
+    /// The gate is a bound, not a ban: a table whose count is what its bytes hold is
+    /// still read, including one whose records are as small as the bound.
+    #[test]
+    fn a_count_the_remaining_bytes_can_hold_is_still_read() {
+        for version in OLDEST_COMMENT_VERSION..=COMMENT_VERSION {
+            let mut writer = Writer::new();
+            writer.raw(COMMENT_MAGIC);
+            writer.u8(version);
+            writer.u32(1);
+            let smallest = vec![0u8; smallest_record(version)];
+            writer.raw(&smallest);
+
+            let comments = decode_comments_at(&writer.finish(), 1000).unwrap_or_else(|err| {
+                panic!("a minimal v{version} record failed to read: {err:#}")
+            });
+            assert_eq!(comments.len(), 1, "v{version}");
+            assert_eq!(comments[0].id, 0, "v{version}");
+        }
     }
 }
