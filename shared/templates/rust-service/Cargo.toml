@@ -1,7 +1,7 @@
 [package]
 # `scripts/new-project.sh` copies this manifest into a new project and rewrites the package
 # name below. The placeholder is a valid snake case package name, so the template is linted
-# in the root workspace (`cargo clippy --workspace --all-targets -- -D warnings`) exactly
+# in the root workspace (`cargo clippy --workspace --all-targets --locked -- -D warnings`) exactly
 # like the project generated from it - no `[lints.rust]` exemption, nothing to strip.
 name = "__project__"
 version.workspace = true

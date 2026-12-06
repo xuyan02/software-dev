@@ -6,8 +6,7 @@ yanked = "warn"
 version = 2
 # This allow list is explicit, not "whatever the tree needs": every entry in it is a
 # decision, and a crate that starts declaring a license the list does not name fails the
-# check until that license is added here with its own justification. `MPL-2.0` is absent
-# because no crate in the tree declared it when this list was written.
+# check until that license is added here with its own justification.
 allow = [
     "MIT",
     "Apache-2.0",

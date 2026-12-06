@@ -42,7 +42,8 @@
 #
 # `__project__` is the new-project template (`shared/templates/rust-service`): a member that
 # depends on nothing else, so every layer names it like any other member.
-# `scripts/new-project.sh` appends the same shape of entry for each project it generates.
+# `scripts/new-project.sh` writes the new package name in as the first entry of every list,
+# so the lists below are not kept in alphabetical order once a project has been generated.
 layers = [
   { name = "foundry-domain", deny = [
       { name = "__project__" },

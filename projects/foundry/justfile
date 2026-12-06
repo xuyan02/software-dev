@@ -7,7 +7,7 @@ fmt:
 
 # No recipe that answers a check rewrites the tree; `fmt` is the one exception, it formats in place.
 # `fmt-check` verifies formatting instead of applying it, and `lint`/`test` read `Cargo.lock` with
-# `--locked` (same flags as `scripts/check-all.sh:24-31`), so a member whose manifest gained a
+# `--locked` (the same flags its clippy and test steps pass), so a member whose manifest gained a
 # dependency without the regenerated lock fails instead of being "fixed" by the run that was meant
 # to check it.
 fmt-check:
