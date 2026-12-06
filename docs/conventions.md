@@ -29,7 +29,7 @@
 
 - 共享依赖版本写在根 `[workspace.dependencies]`，成员 crate 用 `.workspace = true`。
 - 根 `rust-toolchain.toml` 固定工具链；`rustfmt.toml`、`clippy.toml`、`deny.toml`（cargo-deny 的 `licenses` / `advisories` / `multiple-versions` 策略）、`deny-layers.toml`（各层依赖方向）也在根目录。
-- 采用六边形架构：`domain` 是最内层，只依赖 `domain` 自己（按规则需要可以使用 I/O、async 运行时或 Web 框架，见 ADR 0001 的 2026-11-29 修订）；`app` 定义用例和端口，只依赖 `domain`；`adapters` 实现端口；`api-*` 是入站适配器。依赖方向以 `deny-layers.toml` 为权威声明：`scripts/check-deny-coverage.sh` 只保证该声明与 `cargo metadata` 报出的 workspace 内依赖图一致（缺项、多余的条目、层点名自己都失败），因此改依赖方向必须显式改这份声明，diff 里会带上策略改动；方向本身是否合规由评审判定，不是门禁的一步（`cargo-deny` 的 `[bans]` 只能全 workspace 禁用某个 crate，表达不了「某层不得依赖某包」）。
+- 采用六边形架构：`domain` 是最内层，只依赖 `domain` 自己（按规则需要可以使用 I/O、async 运行时或 Web 框架，见 ADR 0001 的 2026-11-29 修订）；`app` 定义用例和端口，只依赖 `domain`；`adapters` 实现端口；`api-*` 是入站适配器。依赖方向以 `deny-layers.toml` 为权威声明：`scripts/check-deny-coverage.sh` 只保证该声明与它从各成员 manifest 读出的 workspace 内依赖图一致（缺项、多余的条目、层点名自己都失败），因此改依赖方向必须显式改这份声明，diff 里会带上策略改动；方向本身是否合规由评审判定，不是门禁的一步（`cargo-deny` 的 `[bans]` 只能全 workspace 禁用某个 crate，表达不了「某层不得依赖某包」）。
 - 所有公开 API 的 DTO 与领域类型分离，避免把持久化或传输格式泄漏进 domain。
 - 错误用 `thiserror` 定义，边界层再转成用户可见的错误。
 
@@ -54,10 +54,12 @@ cargo 悄悄改写。所以生成完成后直接 `scripts/check-all.sh` 就是�
 形态，而不是等下一次 `scripts/check-all.sh` 在根 `Cargo.toml` 上报错。同一规则由
 `scripts/check-deny-coverage.sh` 在门禁里复核：`deny-layers.toml` 的每一层都必须点名它看不到的每个
 member（层能到达的 member 不能点名），点名的名字必须是 member，也不能是该层自己；member 之间的可达性
-取自 `cargo metadata --no-deps` 里各成员声明的依赖（含 dev/build、各 target 与可选依赖），改名
-（`gl = { package = "graph-lang" }`，包括从 `[workspace.dependencies]` 继承的改名）按真实包名计入——
-手写解析 manifest 会漏掉这些合法写法，规则就有一个门禁看不见的洞。读这份 JSON 需要 `python3`
-（CI 的 ubuntu runner 自带，`scripts/bootstrap.sh` 会检查）。
+是各成员 manifest 里 workspace 内依赖（含 dev/build、各 target 与可选依赖）的传递闭包，改名
+（`gl = { package = "graph-lang" }`，包括从 `[workspace.dependencies]` 继承的改名）按真实包名计入。
+脚本头部逐条列出它读哪些依赖写法；`scripts/check-deny-coverage-selftest.sh`（同一道门禁）为它覆盖的
+每种写法各钉一个 fixture，并在每种写法上都验证「层漏点名它看不到的 member」会失败，所以这些写法被漏读
+时门禁会变红，而不是留下一个看不见的洞。清单上有、fixture 覆盖之外的写法仍是未钉住的，那份代价写在脚本
+头部：改动读取器的人要同时补 fixture。
 `deny.toml` 本身只放 cargo-deny 能接受的策略（`licenses` / `advisories` / `multiple-versions`）。
 
 ## 分支与提交
@@ -79,10 +81,12 @@ cargo test --workspace --locked
 （`clippy`/`test` 带 `--locked`：依赖或成员变了而 `Cargo.lock` 没更新时门禁失败，不会用「CI 顺手改写
 锁」的方式让这次变绿；`cargo fmt` 不解析依赖，没有这个参数。）
 
-或 `./scripts/check-all.sh`：门禁只有这一份定义。它依次执行上面三条、`scripts/check-deny-coverage.sh`
-（每一层是否点名了它看不到的每个 member）、`cargo deny check`（`licenses` / `advisories` /
-`multiple-versions` 策略，见 `deny.toml`）与 `scripts/check-migrations.sh`（已应用的迁移不可变，见下），
-再对独立 workspace（见 `docs/projects.md`）各跑一遍 fmt/clippy/test **与
+或 `./scripts/check-all.sh`：门禁只有这一份定义。它依次执行上面三条、
+`scripts/check-deny-coverage-selftest.sh`（`check-deny-coverage.sh` 读取的 manifest 依赖写法回归）、
+`scripts/check-deny-coverage.sh`（每一层是否点名了它看不到的每个 member，声明见 `deny-layers.toml`）、
+`cargo deny check`（`licenses` / `advisories` / `multiple-versions` 策略，见 `deny.toml`）与
+`scripts/check-migrations.sh`（已应用的迁移不可变，见下），再对独立 workspace（见
+`docs/projects.md`）各跑一遍 fmt/clippy/test **与
 `cargo deny check`**——它们的依赖树不在根 `Cargo.lock` 里，根目录那次 deny 看不到它们；独立
 workspace 的清单也只在这个脚本里。CI 的 `check` 作业就是 `scripts/check-all.sh`（不再有单独列一遍
 命令的 `standalone` 作业），因此「加一条门禁」或「提升一个 workspace」只改脚本一处。另一处例外是

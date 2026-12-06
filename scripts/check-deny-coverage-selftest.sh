@@ -8,19 +8,33 @@
 # cannot read is an edge the layer lists are never compared against - the gate stays green while a
 # reversed edge passes.
 #
-# One fixture per shape, each independent, so a failure names the shape that broke instead of a
-# link in a chain: `plain` writes the edge as `dep.workspace = true`, `target` writes it inside
-# `[target.'cfg(unix)'.dependencies]`, and `table` writes it as `[dependencies.dep]`. Each fixture
-# is a three-member workspace whose `app` depends on `dep` and cannot reach `other`, and each is
-# run twice, with `app` always denying `other`: `other` is unreachable, and a layer must name every
-# member it cannot reach, so it stays denied; naming a member the layer *can* reach is an error as
-# well, so a reader that invents an edge to `other` fails too:
+# One fixture per shape it covers, each independent, so a failure names the shape that broke
+# instead of a link in a chain. The shapes pinned here are the ones this repository writes today:
+# `plain` writes the edge as `dep.workspace = true`, `target` writes it inside
+# `[target.'cfg(unix)'.dependencies]`, `table` writes it as `[dependencies.dep]`, `rename` writes
+# it as `dep_alias = { package = "dep", path = "../dep" }`, and `rename-inherited` writes
+# `dep_alias.workspace = true` while the root renames `dep_alias` to `dep` under
+# `[workspace.dependencies]`. A shape on the reader's list without a fixture is not pinned: a
+# reader change for such a shape needs its own case here, or the change can lose that shape
+# silently.
 #
-#   - `dep` denied by `app` -> exit 1 and `layer app denies dep` (the edge was read, and the
-#     layer list was compared against it);
-#   - `dep` not denied       -> exit 0 (the same edge is not reported as a missing entry either).
+# Each fixture is a four-member workspace whose `app` depends on `dep` and cannot reach `other`
+# or `spare`. Every shape is run three times against the same fixture, with only the layer list
+# changing, so each run says something about the reader and something about the rule:
 #
-# A reader that loses the shape fails both runs: the edge is then not read at all.
+#   - `app` denies `other` and `spare` and does not name `dep` -> exit 0. The edge was read, and
+#     every member the layer cannot reach is named.
+#   - `app` also denies `dep`, which it reaches -> exit 1 and `expected_reachable`: the layer list
+#     was compared against the edge.
+#   - `app` names `other` but omits `spare`, which it cannot reach -> exit 1 and `expected_missing`.
+#     This is the missing-entry half of the rule - it is what keeps a reversed edge into the layer
+#     reported - so it is pinned too: a check that dropped it would still pass the two runs above.
+#
+# A reader that loses the shape fails all three runs: the edge is then not read, so the first run
+# reports `dep` as a member the layer denies but cannot reach, and the other two never see the
+# edge either. The two expected sentences below are the only copy of the check's wording in this
+# file: they are named once and used by every shape, so a wording change is one edit here instead
+# of one per case.
 #
 # The fixtures are temporary directories with hand-written manifests: no dependency is resolved,
 # no lock file is read. This script and the check it runs need `bash`, `awk`, `sort`, `mktemp`,
@@ -31,15 +45,20 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 CHECK="$ROOT/scripts/check-deny-coverage.sh"
 
+# The two sentences the check prints for the failures pinned below; every shape's case uses them.
+expected_reachable="layer app denies dep, which it depends on"
+expected_missing="layer app has no entry for workspace member spare"
+
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 
-# A three-member workspace: `app` depends on `dep` in the shape named by `$2`, and `other` is a
-# member nothing reaches. The members are listed one per line because the check reads them from
-# the `members = [ ... ]` lines.
+# A four-member workspace: `app` depends on `dep` in the shape named by `$2`, and `other` and
+# `spare` are members nothing reaches. The members are listed one per line because the check reads
+# them from the `members = [ ... ]` lines. The root renames `dep_alias` to `dep` so the
+# `rename-inherited` shape has a rename to inherit.
 fixture() {
   local dir="$1" shape="$2"
-  mkdir -p "$dir/app" "$dir/dep" "$dir/other"
+  mkdir -p "$dir/app" "$dir/dep" "$dir/other" "$dir/spare"
   cat >"$dir/Cargo.toml" <<'EOF'
 [workspace]
 resolver = "3"
@@ -48,10 +67,12 @@ members = [
     "app",
     "dep",
     "other",
+    "spare",
 ]
 
 [workspace.dependencies]
 dep = { path = "dep" }
+dep_alias = { package = "dep", path = "dep" }
 EOF
   cat >"$dir/dep/Cargo.toml" <<'EOF'
 [package]
@@ -63,12 +84,19 @@ EOF
 name = "other"
 version = "0.0.0"
 EOF
+  cat >"$dir/spare/Cargo.toml" <<'EOF'
+[package]
+name = "spare"
+version = "0.0.0"
+EOF
   {
     printf '[package]\nname = "app"\nversion = "0.0.0"\n\n'
     case "$shape" in
       plain) printf '[dependencies]\ndep.workspace = true\n' ;;
       target) printf "[target.'cfg(unix)'.dependencies]\ndep.workspace = true\n" ;;
       table) printf '[dependencies.dep]\nworkspace = true\n' ;;
+      rename) printf '[dependencies]\ndep_alias = { package = "dep", path = "../dep" }\n' ;;
+      rename-inherited) printf '[dependencies]\ndep_alias.workspace = true\n' ;;
       *)
         echo "FAIL: unknown shape: $shape" >&2
         return 1
@@ -77,29 +105,40 @@ EOF
   } >"$dir/app/Cargo.toml"
 }
 
-# The layer lists for one run: `app` is the only layer, it always denies `other` (which it cannot
-# reach), and it denies `dep` when `$2` is `yes`.
+# The layer lists for one run, written in the shape `deny-layers.toml` uses (one layer per line).
+# `app` is the only layer and `$2` selects what it denies: `in-step` names both members it cannot
+# reach, `other` and `spare`; `reachable` also names `dep`, which it reaches; `missing` names
+# `other` but omits `spare`, which it cannot reach.
 fixture_deny() {
-  local file="$1" deny_dep="$2"
+  local file="$1" mode="$2"
   {
-    echo "crates = ["
+    echo "layers = ["
     echo '  { name = "app", deny = ['
     echo '      { name = "other" },'
-    if [[ "$deny_dep" == yes ]]; then
-      echo '      { name = "dep" },'
-    fi
+    case "$mode" in
+      in-step) echo '      { name = "spare" },' ;;
+      reachable)
+        echo '      { name = "spare" },'
+        echo '      { name = "dep" },'
+        ;;
+      missing) ;;
+      *)
+        echo "FAIL: unknown deny mode: $mode" >&2
+        return 1
+        ;;
+    esac
     echo '  ] },'
     echo "]"
   } >"$file"
 }
 
 # One run of the check against `$1`, expected to exit `$3` and to print `$4` as a substring of its
-# output when that is not empty. `$2` says whether the fixture's `app` denies `dep`, and `$5` names
-# the case in the failure message.
+# output when that is not empty. `$2` is the fixture's deny mode, and `$5` names the case in the
+# failure message.
 check_case() {
-  local dir="$1" deny_dep="$2" want_rc="$3" want_text="$4" label="$5"
+  local dir="$1" mode="$2" want_rc="$3" want_text="$4" label="$5"
   local out rc=0
-  fixture_deny "$dir/deny.toml" "$deny_dep"
+  fixture_deny "$dir/deny-layers.toml" "$mode"
   out="$("$CHECK" "$dir" 2>&1)" || rc=$?
   if [[ "$rc" -ne "$want_rc" ]]; then
     echo "FAIL: $label: expected exit $want_rc, got $rc" >&2
@@ -115,17 +154,19 @@ check_case() {
 }
 
 status=0
-for shape in plain target table; do
+for shape in plain target table rename rename-inherited; do
   fixture "$tmp/$shape" "$shape"
-  check_case "$tmp/$shape" no 0 "" \
-    "$shape: the edge is read and not denied" || status=1
-  check_case "$tmp/$shape" yes 1 "layer app denies dep, which it depends on" \
-    "$shape: the edge is compared against the layer list" || status=1
+  check_case "$tmp/$shape" in-step 0 "" \
+    "$shape: the edge is read and the layer is in step" || status=1
+  check_case "$tmp/$shape" reachable 1 "$expected_reachable" \
+    "$shape: naming a member the layer reaches fails" || status=1
+  check_case "$tmp/$shape" missing 1 "$expected_missing" \
+    "$shape: omitting a member the layer cannot reach fails" || status=1
 done
 
 if (( status != 0 )); then
-  echo "error: scripts/check-deny-coverage.sh no longer reads the shapes this self-test pins" >&2
+  echo "error: scripts/check-deny-coverage.sh no longer reads the shapes this self-test pins, or no longer fails on a missing entry" >&2
   exit 1
 fi
 
-echo "scripts/check-deny-coverage.sh: plain, target-table and table-form dependencies are read"
+echo "scripts/check-deny-coverage.sh: plain, target-table, table-form and both rename shapes are read; a missing entry fails"

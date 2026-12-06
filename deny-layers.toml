@@ -18,12 +18,16 @@
 #
 # Without these entries the build accepts the reversed edge: cargo resolves a `path`
 # dependency in either direction, so the wrong one compiles and nothing else notices,
-# and the rule lives here. The coverage check keeps this declaration in step with the
-# graph cargo reports for the members (`cargo metadata --no-deps`), not with one spelling
-# of a dependency line: renames, the `[target.…]` tables and a rename inherited from
-# `[workspace.dependencies]` all count. An edge that contradicts a list fails that check
-# until this file is edited on purpose, so the declaration edit is part of the diff;
-# whether the new direction is acceptable is the review's call (ADR 0001 decision 2).
+# and the rule lives here. The coverage check keeps this declaration in step with the graph
+# it reads from the member manifests - the transitive closure of the workspace-internal
+# dependencies, not one spelling of a dependency line: renames, the `[target.…]` tables and a
+# rename inherited from `[workspace.dependencies]` all count. The shapes the reader follows are
+# enumerated in its header (`scripts/check-deny-coverage.sh`), and
+# `scripts/check-deny-coverage-selftest.sh` pins one fixture per shape it covers - a shape on that
+# list without a fixture is unpinned, and the cost of that is stated in the header. An edge that
+# contradicts a list fails that check until this file is edited on purpose, so the declaration
+# edit is part of the diff; whether the new direction is acceptable is the review's call
+# (ADR 0001 decision 2).
 #
 # Every layer below declares a decision for every other member of the root `Cargo.toml`: it
 # names the members it cannot see, and leaves unlisted the ones it can. A layer that lists
