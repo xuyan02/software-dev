@@ -11,12 +11,14 @@
 //! Postgres. See the `TaskDispatcher` contract in `fornax-app`.
 //!
 //! The store is one type over one struct of rows, and each aggregate's
-//! repository is its own module, the way the Postgres adapter's are: `task`,
-//! `issue`, `project`, `account`, `session`, `quality`, `trigger`, `workflow`,
-//! `task_relation`, `merge_request`, `git_merge_request`, `code_comment`, `file_quality`, and
-//! `page` for the shared `limit`/`offset` window. A module owns the rules
-//! of its aggregate - which rows a write re-checks and in which lock order - so
-//! changing one aggregate is not read through the others.
+//! repository is its own module, the way the Postgres adapter's are: `account`,
+//! `code_comment`, `file_quality`, `git_merge_request`, `issue`, `merge_request`,
+//! `project`, `quality`, `session`, `task`, `task_relation`, `trigger` and
+//! `workflow`. `admin` is the managed-agent surface and `events` the event sink -
+//! neither holds persisted state - and `page` holds the shared `limit`/`offset`
+//! window. A module owns the rules of its aggregate - which rows a write
+//! re-checks and in which lock order - so changing one aggregate is not read
+//! through the others.
 //!
 //! The duplicate-key error class is the Postgres adapter's as well: a write that
 //! stores an id another row already holds is `RepoError::Duplicate` (Postgres maps SQLSTATE
@@ -48,7 +50,12 @@
 //! adapters rather than `Duplicate`, because the Postgres dispatcher pre-checks the same pair
 //! and the unique index is only the concurrent race guard (see `task::partition`).
 
-use fornax_domain::{Account, Issue, Project, ProjectQuality, ProjectQualityHistory, Session};
+use fornax_domain::{
+    Account, ArcheMergeRequestDAO, CodeCommentDAO, CodeCommentReplyDAO, CodeCommentTaskRelation,
+    DomainEvent, GitMergeRequestCheckDAO, GitMergeRequestDAO, GitMergeRequestDiffDAO,
+    GitReviewCommentDAO, GitReviewThreadDAO, Issue, IssueTaskRelation, Project, ProjectQuality,
+    ProjectQualityHistory, Session, Trigger, TriggerRun,
+};
 use std::collections::HashMap;
 use std::sync::{RwLock, Weak};
 use uuid::Uuid;
@@ -94,21 +101,19 @@ pub struct InMemoryStore {
     session_tokens: RwLock<HashMap<String, Uuid>>,
     pub(crate) tasks: RwLock<MemoryTasks>,
     pub(crate) workflows: RwLock<MemoryWorkflows>,
-    pub(crate) issue_task_relations: RwLock<Vec<fornax_domain::IssueTaskRelation>>,
-    pub(crate) code_comment_task_relations: RwLock<Vec<fornax_domain::CodeCommentTaskRelation>>,
-    pub(crate) merge_requests: RwLock<HashMap<Uuid, fornax_domain::ArcheMergeRequestDAO>>,
-    pub(crate) git_merge_requests: RwLock<HashMap<Uuid, fornax_domain::GitMergeRequestDAO>>,
-    pub(crate) git_review_threads: RwLock<HashMap<Uuid, fornax_domain::GitReviewThreadDAO>>,
-    pub(crate) git_review_comments: RwLock<HashMap<Uuid, fornax_domain::GitReviewCommentDAO>>,
-    pub(crate) git_merge_request_checks:
-        RwLock<HashMap<Uuid, fornax_domain::GitMergeRequestCheckDAO>>,
-    pub(crate) git_merge_request_diffs:
-        RwLock<HashMap<Uuid, fornax_domain::GitMergeRequestDiffDAO>>,
-    pub(crate) code_comments: RwLock<HashMap<Uuid, fornax_domain::CodeCommentDAO>>,
-    pub(crate) code_comment_replies: RwLock<HashMap<Uuid, fornax_domain::CodeCommentReplyDAO>>,
+    pub(crate) issue_task_relations: RwLock<Vec<IssueTaskRelation>>,
+    pub(crate) code_comment_task_relations: RwLock<Vec<CodeCommentTaskRelation>>,
+    pub(crate) merge_requests: RwLock<HashMap<Uuid, ArcheMergeRequestDAO>>,
+    pub(crate) git_merge_requests: RwLock<HashMap<Uuid, GitMergeRequestDAO>>,
+    pub(crate) git_review_threads: RwLock<HashMap<Uuid, GitReviewThreadDAO>>,
+    pub(crate) git_review_comments: RwLock<HashMap<Uuid, GitReviewCommentDAO>>,
+    pub(crate) git_merge_request_checks: RwLock<HashMap<Uuid, GitMergeRequestCheckDAO>>,
+    pub(crate) git_merge_request_diffs: RwLock<HashMap<Uuid, GitMergeRequestDiffDAO>>,
+    pub(crate) code_comments: RwLock<HashMap<Uuid, CodeCommentDAO>>,
+    pub(crate) code_comment_replies: RwLock<HashMap<Uuid, CodeCommentReplyDAO>>,
     pub(crate) file_quality_scores: RwLock<HashMap<(Uuid, String, u8), u8>>,
-    pub(crate) triggers: RwLock<Vec<fornax_domain::Trigger>>,
-    pub(crate) trigger_runs: RwLock<Vec<fornax_domain::TriggerRun>>,
+    pub(crate) triggers: RwLock<Vec<Trigger>>,
+    pub(crate) trigger_runs: RwLock<Vec<TriggerRun>>,
     quality: RwLock<HashMap<Uuid, ProjectQuality>>,
     quality_history: RwLock<Vec<ProjectQualityHistory>>,
     /// One lock per task, taken for the whole "read the aggregate, apply the events, write
@@ -134,7 +139,7 @@ pub struct InMemoryStore {
     /// test that wants to read what a write recorded. Task events are not here: they belong to
     /// the aggregate's operation history (`MemoryTasks::events`) because the dispatcher
     /// replays them.
-    write_events: RwLock<Vec<fornax_domain::DomainEvent>>,
+    write_events: RwLock<Vec<DomainEvent>>,
 }
 
 impl InMemoryStore {
@@ -163,12 +168,12 @@ impl InMemoryStore {
     }
 
     /// The events the aggregate writes recorded, in the order the writes happened.
-    pub fn write_events(&self) -> Vec<fornax_domain::DomainEvent> {
+    pub fn write_events(&self) -> Vec<DomainEvent> {
         self.write_events.read().expect("lock poisoned").clone()
     }
 
     /// Record the events of a write that already stored its rows.
-    pub(crate) fn append_write_events(&self, events: &[fornax_domain::DomainEvent]) {
+    pub(crate) fn append_write_events(&self, events: &[DomainEvent]) {
         if events.is_empty() {
             return;
         }

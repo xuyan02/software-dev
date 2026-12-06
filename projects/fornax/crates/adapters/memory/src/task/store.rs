@@ -116,11 +116,15 @@ impl MemoryTasks {
         Ok(())
     }
 
-    /// Store a task row and keep the indexes that key off it in step.
+    /// Store a task row and keep the two indexes this method owns in step: `by_project` and
+    /// `children`.
     ///
     /// Every write of a task row goes through here - `insert`, `persist`, `merge_partition` -
-    /// because a row stored without its `by_project`/`children`/`parents` entries is a row the
-    /// project delete, the partition view and `aggregate` cannot find.
+    /// because a row stored without its `by_project`/`children` entries is a row the project
+    /// delete and the partition view cannot find. `dependencies` is not maintained here: the
+    /// callers that have dependencies write it themselves (`insert`, `persist`,
+    /// `merge_partition`), so a new write path that only calls `put_task` has to add that index
+    /// too or `is_ready`/`aggregate` will not see the dependency.
     fn put_task(&mut self, task: TaskDAO) {
         if let Some(previous) = self.tasks.insert(task.id, task.clone()) {
             if previous.project_id != task.project_id

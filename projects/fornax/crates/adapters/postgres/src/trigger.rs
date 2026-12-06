@@ -64,7 +64,7 @@ impl TriggerRepository for PostgresStore {
         .bind(trigger.enabled)
         .bind(&trigger.title_template)
         .bind(&trigger.description_template)
-        .bind(serde_json::to_value(&trigger.created_by).map_err(backend)?)
+        .bind(serde_json::to_value(&trigger.created_by).map_err(display_backend)?)
         .bind(trigger.created_by_id)
         .bind(trigger.next_run_at)
         .bind(trigger.last_run_at)
@@ -126,7 +126,7 @@ impl TriggerRepository for PostgresStore {
         .bind(id)
         .fetch_optional(&self.pool)
         .await
-        .map_err(backend)?;
+        .map_err(display_backend)?;
         row.map(trigger_from_row).transpose()
     }
 
@@ -140,7 +140,7 @@ impl TriggerRepository for PostgresStore {
         .bind(project_id)
         .fetch_all(&self.pool)
         .await
-        .map_err(backend)?;
+        .map_err(display_backend)?;
         rows.into_iter().map(trigger_from_row).collect()
     }
 
@@ -178,7 +178,7 @@ impl TriggerRepository for PostgresStore {
         .bind(now)
         .fetch_all(&self.pool)
         .await
-        .map_err(backend)?;
+        .map_err(display_backend)?;
         rows.into_iter().map(trigger_from_row).collect()
     }
 
@@ -191,7 +191,7 @@ impl TriggerRepository for PostgresStore {
         .bind(run.trigger_id)
         .bind(run.task_id)
         .bind(run.reason.as_str())
-        .bind(serde_json::to_value(&run.triggered_by).map_err(backend)?)
+        .bind(serde_json::to_value(&run.triggered_by).map_err(display_backend)?)
         .bind(run.created_at)
         .execute(&self.pool)
         .await
@@ -215,7 +215,7 @@ impl TriggerRepository for PostgresStore {
         .bind(RUN_HISTORY_LIMIT)
         .fetch_all(&self.pool)
         .await
-        .map_err(backend)?;
+        .map_err(display_backend)?;
         rows.into_iter().map(run_from_row).collect()
     }
 
@@ -234,7 +234,7 @@ impl TriggerRepository for PostgresStore {
         .bind(trigger_id)
         .fetch_optional(&self.pool)
         .await
-        .map_err(backend)?;
+        .map_err(display_backend)?;
         row.map(run_from_row).transpose()
     }
 
@@ -251,7 +251,7 @@ impl TriggerRepository for PostgresStore {
         .bind(trigger_id)
         .fetch_one(&self.pool)
         .await
-        .map_err(backend)?;
+        .map_err(display_backend)?;
         Ok(active)
     }
 }
@@ -268,7 +268,7 @@ fn trigger_from_row(row: TriggerRow) -> Result<Trigger, RepoError> {
         enabled: row.enabled,
         title_template: row.title_template,
         description_template: row.description_template,
-        created_by: serde_json::from_value::<Actor>(row.created_by).map_err(backend)?,
+        created_by: serde_json::from_value::<Actor>(row.created_by).map_err(display_backend)?,
         created_by_id: row.created_by_id,
         next_run_at: row.next_run_at,
         last_run_at: row.last_run_at,
@@ -286,11 +286,18 @@ fn run_from_row(row: RunRow) -> Result<TriggerRun, RepoError> {
         reason: TriggerRunReason::parse(&row.reason).ok_or_else(|| {
             RepoError::Backend(format!("unknown trigger run reason {}", row.reason))
         })?,
-        triggered_by: serde_json::from_value::<Actor>(row.triggered_by).map_err(backend)?,
+        triggered_by: serde_json::from_value::<Actor>(row.triggered_by).map_err(display_backend)?,
         created_at: row.created_at,
     })
 }
 
-fn backend(error: impl std::fmt::Display) -> RepoError {
+/// Map any failure this module does not classify itself (a sqlx error, a `serde_json`
+/// conversion or a missing enum value) to `Backend`.
+///
+/// This is not the crate's `backend(error: sqlx::Error)`: it never maps `RowNotFound` to
+/// `NotFound` - the module's only `fetch_one` is a `select exists(...)` that always returns one
+/// row, and every other read uses `fetch_optional` and answers a missing row itself - and it
+/// takes any `Display` so the serde/parse failures above can go through it.
+fn display_backend(error: impl std::fmt::Display) -> RepoError {
     RepoError::Backend(error.to_string())
 }

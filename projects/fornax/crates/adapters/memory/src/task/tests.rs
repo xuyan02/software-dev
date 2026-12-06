@@ -353,8 +353,7 @@ async fn a_concurrent_trigger_is_not_skipped_by_the_cursor_of_a_running_partitio
 
     let (mut partition, snapshot_high) = {
         let state = store.tasks.read().expect("lock poisoned");
-        let snapshot_high = state.events.last().map(|(seq, _)| *seq).unwrap_or_default();
-        (state.clone(), snapshot_high)
+        (state.clone(), state.highest_seq())
     };
     // The partition applies the trigger and appends an event of its own.
     let events_before = partition.events.len();
@@ -485,13 +484,9 @@ async fn a_partition_merge_does_not_resurrect_a_concurrently_deleted_task() {
         state.insert(&other, &[], &[]).unwrap();
     }
 
-    let mut partition = store.tasks.read().expect("lock poisoned").clone();
     // No event was appended yet, so the clone-time boundary is 0.
-    let snapshot_high = partition
-        .events
-        .last()
-        .map(|(seq, _)| *seq)
-        .unwrap_or_default();
+    let mut partition = store.tasks.read().expect("lock poisoned").clone();
+    let snapshot_high = partition.highest_seq();
     // The partition applies a mutation that creates a child.
     let child = running_task(project_id, Some(parent.id), "code_develop", "work");
     let events_before = partition.events.len();

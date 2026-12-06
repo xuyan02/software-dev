@@ -1,14 +1,13 @@
 //! In-memory per-file quality scores.
 
 use crate::InMemoryStore;
-use async_trait::async_trait;
 use fornax_app::{FileQualityScoreRepository, RepoError};
 use fornax_domain::{
     FILE_QUALITY_AWARD_POINTS, FILE_QUALITY_LEVELS, FILE_QUALITY_MAX_POINTS, FileQualityScoreDAO,
 };
 use uuid::Uuid;
 
-#[async_trait]
+#[async_trait::async_trait]
 impl FileQualityScoreRepository for InMemoryStore {
     async fn file_quality_scores(
         &self,
@@ -43,6 +42,12 @@ impl FileQualityScoreRepository for InMemoryStore {
         Ok(scores)
     }
 
+    /// Award the points of one level to each blob, adding to the score already stored.
+    ///
+    /// A score is keyed by `(project_id, blob_sha, level)` - the level is part of the key, so
+    /// the same blob at two levels is two rows, and awarding a level again adds
+    /// `FILE_QUALITY_AWARD_POINTS` to that row. The sum is capped at `FILE_QUALITY_MAX_POINTS`,
+    /// so repeated awards stop at the cap instead of growing without bound.
     async fn award_file_quality_scores(
         &self,
         project_id: Uuid,
@@ -91,6 +96,11 @@ impl FileQualityScoreRepository for InMemoryStore {
         Ok(())
     }
 
+    /// Drop the scores of `project_id` whose blob is not in `blob_shas`.
+    ///
+    /// The scope is that single project: a row of another project is never touched, even when
+    /// its blob is absent from the list - the call is the cleanup after one project's files
+    /// changed, not a global sweep.
     async fn retain_file_quality_scores(
         &self,
         project_id: Uuid,

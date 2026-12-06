@@ -50,6 +50,12 @@ impl SessionRepository for InMemoryStore {
                     session.token_hash
                 )));
             }
+            // `session_tokens` is the unique index `token_hash -> session.id`, so the old
+            // hash is only removed while it still points at this session: removing it
+            // unconditionally would drop the login index of whichever session owns that hash.
+            // No path here lets the old hash belong to another session (a hash is refused at
+            // `insert` and at the conflict check above), so the guard is defensive - it keeps
+            // the removal keyed on the index contract rather than on that unreachability.
             if tokens.get(&previous_token) == Some(&session.id) {
                 tokens.remove(&previous_token);
             }

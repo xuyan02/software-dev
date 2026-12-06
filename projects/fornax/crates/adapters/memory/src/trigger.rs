@@ -1,14 +1,13 @@
 //! In-memory project triggers.
 
-use async_trait::async_trait;
 use fornax_app::{RepoError, TaskRepository, TriggerRepository};
-use fornax_domain::{TaskState, Trigger, TriggerRun};
+use fornax_domain::{TaskState, Trigger, TriggerRun, TriggerSchedule};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::InMemoryStore;
 
-#[async_trait]
+#[async_trait::async_trait]
 impl TriggerRepository for InMemoryStore {
     async fn insert(&self, trigger: &Trigger) -> Result<(), RepoError> {
         // A trigger names its project (`migrations/0052_triggers.sql`:
@@ -100,8 +99,14 @@ impl TriggerRepository for InMemoryStore {
             .expect("lock poisoned")
             .iter()
             .filter(|trigger| {
+                // The schedule's persisted string is parsed by the type that owns it, so
+                // "manual" is not spelled a second time here; an unparseable schedule is not
+                // `Manual` and stays due, as the literal comparison did.
                 trigger.enabled
-                    && trigger.schedule != "manual"
+                    && !matches!(
+                        TriggerSchedule::parse(&trigger.schedule),
+                        Ok(TriggerSchedule::Manual)
+                    )
                     && trigger.next_run_at.is_some_and(|next| next <= now)
             })
             .cloned()
@@ -144,8 +149,7 @@ impl TriggerRepository for InMemoryStore {
         project_id: Uuid,
         trigger_id: Uuid,
     ) -> Result<Option<TriggerRun>, RepoError> {
-        let mut runs = self.runs(project_id, trigger_id).await?;
-        Ok(runs.drain(..).next())
+        Ok(self.runs(project_id, trigger_id).await?.into_iter().next())
     }
 
     async fn runs(&self, project_id: Uuid, trigger_id: Uuid) -> Result<Vec<TriggerRun>, RepoError> {
@@ -185,9 +189,11 @@ impl TriggerRepository for InMemoryStore {
             .filter(|run| run.trigger_id == trigger_id)
             .map(|run| run.task_id)
             .collect::<Vec<_>>();
-        // A trigger runs many times over its life and every run leaves a task behind, so the
-        // same task can only be asked about once; without this the check made one `get` per
-        // historical run.
+        // The scheduler creates a fresh task for every run (`TriggerService` calls
+        // `tasks.create_task` and then records that id), so today every historical run has its
+        // own task id and this dedup removes nothing: it is defensive against a retry path that
+        // records a second run for a task id already recorded, and it keeps the number of
+        // `get`s tied to the distinct tasks rather than the number of runs.
         task_ids.sort_unstable();
         task_ids.dedup();
         for task_id in task_ids {

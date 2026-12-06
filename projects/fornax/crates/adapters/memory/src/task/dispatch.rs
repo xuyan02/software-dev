@@ -1,7 +1,6 @@
 //! The in-memory `TaskDispatcher`: what a tick wakes, and which partitions it advances.
 
 use crate::InMemoryStore;
-use async_trait::async_trait;
 use fornax_app::{TaskCommand, TaskDispatchError, TaskDispatcher};
 use fornax_domain::{Actor, DomainEvent, DomainEventKind, TaskState};
 use serde_json::json;
@@ -9,7 +8,36 @@ use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 use uuid::Uuid;
 
-#[async_trait]
+/// The in-memory `TaskDispatcher`: it wakes the Ready tasks of the store it was built over and
+/// runs one partition of a task at a time.
+///
+/// Two differences from the Postgres dispatcher matter to a caller. `skip_human_review` is not
+/// implemented: a task that lands in `human_review` stays there (see the crate documentation),
+/// where the Postgres dispatcher auto-approves it. And the `woken` set is kept per process, so a
+/// restart may append another `DispatchRequested` for a task this process had already woken - a
+/// workflow has to tolerate that replay (see the `TaskDispatcher` contract in `fornax-app`).
+///
+/// `new` takes an `Arc` to the store the rest of the process writes: the dispatcher reads and
+/// appends through that one store, and its `woken` set only covers the tasks woken through this
+/// instance, so every dispatcher of one process has to share the same store.
+pub struct InMemoryTaskDispatcher {
+    store: Arc<InMemoryStore>,
+    /// Ready tasks already woken by this process.
+    woken: Mutex<HashSet<Uuid>>,
+}
+
+impl InMemoryTaskDispatcher {
+    /// Build a dispatcher over `store`, the store the other repositories and dispatchers of
+    /// this process use.
+    pub fn new(store: Arc<InMemoryStore>) -> Self {
+        Self {
+            store,
+            woken: Mutex::new(HashSet::new()),
+        }
+    }
+}
+
+#[async_trait::async_trait]
 impl TaskDispatcher for InMemoryTaskDispatcher {
     async fn process(
         &self,
@@ -92,20 +120,7 @@ impl TaskDispatcher for InMemoryTaskDispatcher {
     }
 }
 
-pub struct InMemoryTaskDispatcher {
-    store: Arc<InMemoryStore>,
-    /// Ready tasks already woken by this process.
-    woken: Mutex<HashSet<Uuid>>,
-}
-
 impl InMemoryTaskDispatcher {
-    pub fn new(store: Arc<InMemoryStore>) -> Self {
-        Self {
-            store,
-            woken: Mutex::new(HashSet::new()),
-        }
-    }
-
     /// Append `DispatchRequested` for the ids that still need it, and report which ones got one.
     ///
     /// `dispatch_ready` picks the ids under the read lock and releases it before they are

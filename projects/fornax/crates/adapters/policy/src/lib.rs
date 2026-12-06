@@ -3,8 +3,14 @@
 //! `DemoPolicy` encodes the MVP separation of duties:
 //!
 //! * humans may do anything the domain state machine allows;
-//! * agents may receive, classify, pool, work and close issues, but may not
-//!   reject a product-level issue or reopen a terminal issue;
+//! * agents may create, comment on and triage issues (`CreateIssue`, `CommentIssue`,
+//!   `TriageIssue`), and may move an issue along the transitions
+//!   [`agent_issue_transition_allowed`] lists - forward to `Pooled`, `InProgress`, `Resolved` or
+//!   `Duplicate`, and `Resolved` -> `Closed` - but may not reject an issue or reopen a resolved
+//!   one. There is no product-level issue in this model: `ActionContext` carries only the actor,
+//!   the action and the resource (`Resource::Issue(Uuid)` has no kind or level), so a rule about
+//!   issue kinds is not visible to this policy and, if one is needed, is enforced by the caller
+//!   that can see the issue;
 //! * the system itself may not initiate user-facing changes.
 //!
 //! Replace it with an OPA/Cedar client when the policy outgrows code.
@@ -39,8 +45,12 @@ impl PolicyEngine for DemoPolicy {
     }
 }
 
-/// Agents route work through the pools, resolve it, and close resolved work.
-/// Rejection and reopening a terminal issue stay human decisions.
+/// The `(from, to)` pairs an agent may use: `Open`, `Pooled` and `InProgress` may move to
+/// `Pooled`, `InProgress`, `Resolved` or `Duplicate`, and `Resolved` may move to `Closed`.
+///
+/// Everything else is a human decision: `Rejected` at any point, and the reopen
+/// `Resolved` -> `InProgress` (the domain allows it for humans, see
+/// `crates/domain/src/issue.rs`), as well as any move out of `Closed` or `Duplicate`.
 fn agent_issue_transition_allowed(from: IssueStatus, to: IssueStatus) -> bool {
     use IssueStatus::*;
     matches!(

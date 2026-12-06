@@ -1,13 +1,15 @@
 //! `TaskRepository` for `InMemoryStore`: the projections the use cases read.
 
 use crate::InMemoryStore;
-use async_trait::async_trait;
 use fornax_app::{
     RepoError, TaskActorRow, TaskCommentRow, TaskDependencyRow, TaskFilter, TaskListRow,
     TaskRepository,
 };
-use fornax_domain::{DomainEvent, TaskCommentDAO, TaskDAO, TaskOperation, TaskState};
+use fornax_domain::{Account, DomainEvent, TaskCommentDAO, TaskDAO, TaskOperation, TaskState};
+use std::collections::HashMap;
 use uuid::Uuid;
+
+use super::store::MemoryTasks;
 
 /// A `limit`/`offset` as a count, closed over the whole `i64` domain a caller can hand in.
 ///
@@ -19,7 +21,11 @@ fn as_count(value: i64) -> usize {
     usize::try_from(value.max(0)).unwrap_or(usize::MAX)
 }
 
-#[async_trait]
+/// The page size `TaskRepository::list` binds when `TaskFilter::limit` is `None`: the same 100
+/// the Postgres adapter's `list` defaults to (`postgres/src/task.rs`).
+const DEFAULT_LIST_LIMIT: i64 = 100;
+
+#[async_trait::async_trait]
 impl TaskRepository for InMemoryStore {
     async fn insert(
         &self,
@@ -118,7 +124,7 @@ impl TaskRepository for InMemoryStore {
             })
             .collect();
         rows.sort_by_key(|row| row.task.created_at);
-        rows.truncate(filter.limit.unwrap_or(100).max(0) as usize);
+        rows.truncate(as_count(filter.limit.unwrap_or(DEFAULT_LIST_LIMIT)));
         Ok(rows)
     }
 
@@ -144,68 +150,19 @@ impl TaskRepository for InMemoryStore {
     async fn actors(&self, task_id: Uuid) -> Result<Vec<TaskActorRow>, RepoError> {
         let state = self.tasks.read().expect("lock poisoned");
         let accounts = self.accounts.read().expect("lock poisoned");
-        let mut rows: Vec<TaskActorRow> = state
-            .actors
-            .get(&task_id)
-            .into_iter()
-            .flatten()
-            .map(|actor| TaskActorRow {
-                role_key: actor.role_key.clone(),
-                account_id: actor.account_id,
-                display_name: accounts
-                    .get(&actor.account_id)
-                    .map(|account| account.display_name.clone())
-                    .unwrap_or_default(),
-                agent_definition_id: None,
-                active: actor.active,
-                work: actor.work.clone(),
-            })
-            .collect();
-        rows.sort_by(|left, right| {
-            right
-                .active
-                .cmp(&left.active)
-                .then_with(|| left.role_key.cmp(&right.role_key))
-                .then_with(|| left.display_name.cmp(&right.display_name))
-        });
-        Ok(rows)
+        Ok(Self::actor_rows(&state, &accounts, task_id))
     }
 
     async fn actors_many(
         &self,
         ids: &[Uuid],
-    ) -> Result<std::collections::HashMap<Uuid, Vec<TaskActorRow>>, RepoError> {
-        // One read lock for the whole page: `actors` per row took two locks per task and
-        // rebuilt the same sorted vector for every task that shares its actors' role keys.
+    ) -> Result<HashMap<Uuid, Vec<TaskActorRow>>, RepoError> {
+        // One read lock for the whole page: `actors` per row took two locks per task.
         let state = self.tasks.read().expect("lock poisoned");
         let accounts = self.accounts.read().expect("lock poisoned");
-        let mut grouped = std::collections::HashMap::with_capacity(ids.len());
+        let mut grouped = HashMap::with_capacity(ids.len());
         for task_id in ids {
-            let mut rows: Vec<TaskActorRow> = state
-                .actors
-                .get(task_id)
-                .into_iter()
-                .flatten()
-                .map(|actor| TaskActorRow {
-                    role_key: actor.role_key.clone(),
-                    account_id: actor.account_id,
-                    display_name: accounts
-                        .get(&actor.account_id)
-                        .map(|account| account.display_name.clone())
-                        .unwrap_or_default(),
-                    agent_definition_id: None,
-                    active: actor.active,
-                    work: actor.work.clone(),
-                })
-                .collect();
-            rows.sort_by(|left, right| {
-                right
-                    .active
-                    .cmp(&left.active)
-                    .then_with(|| left.role_key.cmp(&right.role_key))
-                    .then_with(|| left.display_name.cmp(&right.display_name))
-            });
-            grouped.insert(*task_id, rows);
+            grouped.insert(*task_id, Self::actor_rows(&state, &accounts, *task_id));
         }
         Ok(grouped)
     }
@@ -397,5 +354,45 @@ impl TaskRepository for InMemoryStore {
         rows.insert(at, comment.clone());
         state.comment_ids.insert(comment.id, comment.task_id);
         Ok(())
+    }
+}
+
+impl InMemoryStore {
+    /// The `TaskActorRow`s of one task, projected and sorted the way `actors` and `actors_many`
+    /// both answer with.
+    ///
+    /// One function because a page and a detail view of one task have to agree field for field
+    /// and in the same order (`a_page_of_actors_is_answered_for_the_whole_page_at_once`); the
+    /// projection used to be written twice, once per method.
+    fn actor_rows(
+        state: &MemoryTasks,
+        accounts: &HashMap<Uuid, Account>,
+        task_id: Uuid,
+    ) -> Vec<TaskActorRow> {
+        let mut rows: Vec<TaskActorRow> = state
+            .actors
+            .get(&task_id)
+            .into_iter()
+            .flatten()
+            .map(|actor| TaskActorRow {
+                role_key: actor.role_key.clone(),
+                account_id: actor.account_id,
+                display_name: accounts
+                    .get(&actor.account_id)
+                    .map(|account| account.display_name.clone())
+                    .unwrap_or_default(),
+                agent_definition_id: None,
+                active: actor.active,
+                work: actor.work.clone(),
+            })
+            .collect();
+        rows.sort_by(|left, right| {
+            right
+                .active
+                .cmp(&left.active)
+                .then_with(|| left.role_key.cmp(&right.role_key))
+                .then_with(|| left.display_name.cmp(&right.display_name))
+        });
+        rows
     }
 }

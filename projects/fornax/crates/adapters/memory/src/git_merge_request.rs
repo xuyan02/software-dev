@@ -21,7 +21,6 @@
 //! is the read-then-write order of the Postgres adapter, which never reaches the insert.
 
 use crate::InMemoryStore;
-use async_trait::async_trait;
 use fornax_app::{GitMergeRequestRepository, RepoError};
 use fornax_domain::{
     GitMergeRequestCheckDAO, GitMergeRequestDAO, GitMergeRequestDiffDAO,
@@ -31,7 +30,7 @@ use fornax_domain::{
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-#[async_trait]
+#[async_trait::async_trait]
 impl GitMergeRequestRepository for InMemoryStore {
     async fn insert(&self, merge_request: &GitMergeRequestDAO) -> Result<(), RepoError> {
         // The rows this one points at are re-checked under the same critical section that

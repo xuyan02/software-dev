@@ -1,13 +1,12 @@
 //! In-memory persistence for arche merge requests.
 
 use crate::InMemoryStore;
-use async_trait::async_trait;
 use fornax_app::{MergeRequestHead, MergeRequestRepository, RepoError};
 use fornax_domain::{ArcheMergeRequestDAO, DomainEvent, TaskActorDAO, TaskDAO};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-#[async_trait]
+#[async_trait::async_trait]
 impl MergeRequestRepository for InMemoryStore {
     async fn insert_with_task(
         &self,
@@ -21,15 +20,11 @@ impl MergeRequestRepository for InMemoryStore {
         // actors. Those locks are taken in the `projects` -> `tasks` -> `merge_requests` order
         // `ProjectRepository::delete` takes its locks in, before the first row is written.
         //
-        // These used to be two critical sections: the task and its actors were written under
-        // `projects.read()` + `tasks.write()`, both guards released with the block, and only
-        // then was `merge_requests` taken. A `DELETE /projects/{id}` in between removed the
-        // task (and found no request to remove) and the project, and the insert below stored a
-        // request whose `project_id` and `task_id` were both gone - `get`/`find_for_task`/`list`
-        // all need a live project id, and `delete` never runs twice, so nothing could reach the
-        // row again. Postgres writes task, actors and request in one transaction behind the
-        // `project_id`/`task_id` foreign keys of `migrations/0048_design_space_merge_requests.sql`
-        // (renamed to `arche_merge_requests` in 0074) and has no such state.
+        // The task, its actors and the request are one critical section because a
+        // `DELETE /projects/{id}` landing between two of them would remove the project and the
+        // task and leave a request that `get`/`find_for_task`/`list` can no longer reach.
+        // Postgres writes the three in one transaction behind the foreign keys of
+        // `migrations/0048_design_space_merge_requests.sql` (renamed in 0074).
         //
         // The other two rules of the request row in `0048` - `created_by uuid not null
         // references accounts (id)` and `check (source_branch <> target_branch)` - are checked
@@ -62,6 +57,7 @@ impl MergeRequestRepository for InMemoryStore {
         // tasks it depends on have to be there (`tasks.project_id references projects
         // (id)`), and it is written in the `projects` -> `tasks` order
         // `ProjectRepository::delete` takes the same two locks in.
+        //
         // The request names a project of its own; it is checked before the first row is
         // written, so a rejected call still leaves the store as it found it.
         if !projects.contains_key(&merge_request.project_id) {
@@ -397,12 +393,9 @@ mod tests {
 
     /// A merge request is not written once its project and its task are gone.
     ///
-    /// `ArcheMergeService::create` checks the project and writes the request's task, its actors
-    /// and the request itself; the task and its actors used to be written in one critical
-    /// section and the request row in a second one, so a `DELETE /projects/{id}` landing in
-    /// between left a request whose `project_id` and `task_id` both pointed at rows that no
-    /// longer existed. Postgres writes the three in one transaction behind the foreign keys of
-    /// `arche_merge_requests`.
+    /// Pins that `insert_with_task` refuses such a request with `NotFound` and stores neither
+    /// the request row nor the task it would have written; why that check has to be one
+    /// critical section is explained once in the implementation's note.
     #[tokio::test]
     async fn a_merge_request_is_not_written_into_a_project_that_is_gone() {
         let store = InMemoryStore::new();
@@ -461,11 +454,8 @@ mod tests {
     /// The request row is written while the project and task rows it points at are still
     /// checked - one critical section, not two.
     ///
-    /// `DELETE /projects/{id}` takes `projects` -> `tasks` -> `merge_requests`, so a create that
-    /// gives `projects`/`tasks` back before it stores the request lets a delete remove the task
-    /// (finding no request to remove) and the project in between, and the request is then stored
-    /// pointing at two rows that are gone - `get`/`find_for_task`/`list` need a live project id
-    /// and `delete` never runs twice, so nothing can reach it again.
+    /// See `insert_with_task` for why the section has to be one; this test pins the observable
+    /// half, that the create keeps the task row it wrote locked while it waits for the request.
     ///
     /// The three locks are held in one critical section now, so the create keeps the task row
     /// it wrote locked while it waits for `merge_requests`. Holding that one lock in the test

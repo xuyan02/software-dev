@@ -81,11 +81,17 @@ impl InMemoryStore {
         evidence: &str,
         only_raise: bool,
     ) -> Result<ProjectQuality, RepoError> {
+        // The bound is checked here, before the project guard, so an out-of-range level answers
+        // `Invalid` whether or not the project exists - the order the Postgres adapter keeps
+        // (`postgres/src/quality.rs` checks the level before it requires the project row). The
+        // message takes the bound from `MAX_STORED_LEVEL` rather than spelling `0..=4`, so it
+        // cannot go stale when the constant changes.
         if level > MAX_STORED_LEVEL {
             return Err(RepoError::Invalid(format!(
-                "quality level {level} is outside 0..=4"
+                "quality level {level} is outside 0..={MAX_STORED_LEVEL}"
             )));
         }
+        //
         // The project row, the grade and the history entry are one write: the check used to be
         // a temporary read guard that was dropped at the end of the `if`, and `quality` was
         // taken after it, so a `ProjectRepository::delete` landing in between left a grade and

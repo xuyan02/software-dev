@@ -40,7 +40,7 @@ impl AccountRepository for PostgresStore {
         let Some((role, status, version)) = stored else {
             return Err(RepoError::NotFound);
         };
-        let version = version.max(0) as u32;
+        let version = version_from_i32(version);
         if version != expected_version {
             return Err(RepoError::Conflict {
                 expected: expected_version,
@@ -122,7 +122,7 @@ impl AccountRepository for PostgresStore {
         .fetch_optional(&self.pool)
         .await
         .map_err(backend)?;
-        row.map(AccountRow::into_account).transpose()
+        row.map(account_from_row).transpose()
     }
 
     async fn get_by_handle(&self, handle: &str) -> Result<Option<Account>, RepoError> {
@@ -134,7 +134,7 @@ impl AccountRepository for PostgresStore {
         .fetch_optional(&self.pool)
         .await
         .map_err(backend)?;
-        row.map(AccountRow::into_account).transpose()
+        row.map(account_from_row).transpose()
     }
 
     async fn get_many(&self, ids: &[Uuid]) -> Result<Vec<Account>, RepoError> {
@@ -146,7 +146,7 @@ impl AccountRepository for PostgresStore {
         .fetch_all(&self.pool)
         .await
         .map_err(backend)?;
-        rows.into_iter().map(AccountRow::into_account).collect()
+        rows.into_iter().map(account_from_row).collect()
     }
 
     async fn list(&self, filter: AccountFilter) -> Result<Vec<Account>, RepoError> {
@@ -166,7 +166,7 @@ impl AccountRepository for PostgresStore {
         .fetch_all(&self.pool)
         .await
         .map_err(backend)?;
-        rows.into_iter().map(AccountRow::into_account).collect()
+        rows.into_iter().map(account_from_row).collect()
     }
 }
 
@@ -247,6 +247,12 @@ async fn lock_account_invariants(
     Ok(())
 }
 
+/// The row of one account, in the order of the `select` list above: `id`, `handle`,
+/// `display_name`, `kind`, `role`, `status`, `email`, `password_hash`, `version`,
+/// `created_at`, `updated_at`.
+///
+/// `kind`, `role` and `status` are the text projections the schema stores; `account_from_row`
+/// parses them, so this tuple is not a `sqlx::FromRow` of the `Account` aggregate.
 type AccountRow = (
     Uuid,
     String,
@@ -261,37 +267,40 @@ type AccountRow = (
     OffsetDateTime,
 );
 
-trait IntoAccount {
-    fn into_account(self) -> Result<Account, RepoError>;
+/// `accounts.version` is an `i32` column while `Account::version` is a `u32`.
+///
+/// A negative value is not representable in the domain and can only come from a migration or a
+/// manual edit; it is clamped to 0 rather than cast, so a read and a version comparison answer
+/// the same value instead of `u32::MAX` for `-1` (which `expected_version` could never match).
+fn version_from_i32(version: i32) -> u32 {
+    version.max(0) as u32
 }
 
-impl IntoAccount for AccountRow {
-    fn into_account(self) -> Result<Account, RepoError> {
-        let (
-            id,
-            handle,
-            display_name,
-            kind,
-            role,
-            status,
-            email,
-            password_hash,
-            version,
-            created_at,
-            updated_at,
-        ) = self;
-        Ok(Account {
-            id,
-            handle,
-            display_name,
-            kind: parse_account_kind(&kind)?,
-            role: parse_account_role(&role)?,
-            status: parse_account_status(&status)?,
-            email,
-            password_hash,
-            version: version.max(0) as u32,
-            created_at,
-            updated_at,
-        })
-    }
+fn account_from_row(row: AccountRow) -> Result<Account, RepoError> {
+    let (
+        id,
+        handle,
+        display_name,
+        kind,
+        role,
+        status,
+        email,
+        password_hash,
+        version,
+        created_at,
+        updated_at,
+    ) = row;
+    Ok(Account {
+        id,
+        handle,
+        display_name,
+        kind: parse_account_kind(&kind)?,
+        role: parse_account_role(&role)?,
+        status: parse_account_status(&status)?,
+        email,
+        password_hash,
+        version: version_from_i32(version),
+        created_at,
+        updated_at,
+    })
 }
