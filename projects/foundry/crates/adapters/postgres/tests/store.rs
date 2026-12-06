@@ -1740,7 +1740,7 @@ async fn a_merge_request_is_not_written_for_a_task_whose_parent_is_gone() {
         return;
     };
 
-    let owner = account("merge-request-parent-owner");
+    let owner = account("parent-gone-owner");
     AccountRepository::insert(&store, &owner, &[])
         .await
         .unwrap();
