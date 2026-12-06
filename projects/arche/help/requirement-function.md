@@ -210,7 +210,7 @@ effects  字符串列表
         只列状态改变本身。
 
 按 type 的 inputs / outputs / effects 矩阵（`arche check requirement` 的唯一判据，
-本页是这张表的 owner）：
+本页是这张表的唯一说明处）：
 
   type          inputs        outputs       effects
   operation     可填          必填          必填

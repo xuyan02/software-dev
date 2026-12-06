@@ -1,19 +1,14 @@
-文档字段顺序
+文档字段
 
-TechnicalClass、TechnicalStruct、TechnicalEnum、TechnicalInterface、
-TechnicalMethod、TechnicalFunction、TechnicalMixin 的文档字段按 schema 顺序出现。
-可省略的字段直接省略，不能调换顺序。
+每个技术对象有自己的一组文档字段，不能按一张表套到所有 kind 上：TechnicalClass
+最全；TechnicalStruct 只有 position、invariants；TechnicalEnum 只有 position；
+TechnicalInterface / TechnicalMixin 没有 constraints、design_principles；
+TechnicalMethod / TechnicalFunction 只有 position、usage、design_points；
+TechnicalSystem 与 TechnicalModule 另有 external_dependencies / dependencies。
 
-  position
-  responsibilities
-  non_responsibilities
-  features
-  non_features
-  invariants
-  constraints
-  design_principles
-  usage
-  design_points
+逐 kind 的字段顺序与写法见 `arche help writing-detail` 第 3 节，完整字段表见
+`arche help fields`。本页只讲这些字段共用的写作规则：字段按 schema 顺序出现，
+可省略的字段直接省略，不能调换顺序；写 schema 之外的字段会失败。
 
 参数和返回值不是文档字段：
 
@@ -72,8 +67,9 @@ parameters / returns / prototype 都不是对象字段，写不进 --json：
   return_value    TechnicalReturnValue，返回值一个对象
 
 prototype 只是 `arche create technical-method --prototype` 的输入：它决定方法的
-name 与 qname，文本本身不保存，`arche update --prototype` 会被拒绝。参数与返回值
-的含义写在对应 TechnicalArgument / TechnicalReturnValue 对象的文档字段里。
+name 与 qname，原型文本逐字保存在 name 与 qname 里，没有独立的 prototype 字段，
+`arche update --prototype` 会被拒绝。参数与返回值的含义写在对应
+TechnicalArgument / TechnicalReturnValue 对象的文档字段里。
 
 用法与设计
 

@@ -907,8 +907,9 @@ TechnicalArgument
   正例：login(String user, String password) 的两个参数。
   反例：方法内部临时变量。
         不建对象。
-  注意：参数名不影响方法的 qname。方法 qname 是 `<parent>/<prototype>`，
-        原型文本即身份；没有 hash 段。
+  注意：方法 qname 是 `<parent>/<prototype>`，原型文本即身份；没有 hash 段。
+        原型文本逐字进入 name 与 qname，参数名不同就是不同的 qname，
+        例如 `f(String user) -> T` 与 `f(String) -> T` 是两个对象。
 
 TechnicalReturnValue
   定义：TechnicalMethod / TechnicalFunction 的返回值。

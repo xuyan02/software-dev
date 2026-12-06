@@ -22,8 +22,8 @@
     --display-name "<系统名称>" \
     --position "<系统定位>" \
     --app-form "<应用形态>" \
-    --user <user-qname> \
-    --user <another-user-qname>
+    --user <qname> \
+    --user <another-qname>
 
 修改（只传要改的字段，参数同创建）：
 
@@ -31,8 +31,8 @@
     --display-name "<新系统名称>" \
     --position "<新系统定位>" \
     --app-form "<新应用形态>" \
-    --user <user-qname> \
-    --user <another-user-qname>
+    --user <qname> \
+    --user <another-qname>
 
 JSON 创建和更新：
 

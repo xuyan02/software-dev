@@ -21,5 +21,7 @@ interaction-notification
       --position <一句话作用>
 
   更新：
-    arche update <notification> --position <一句话作用> [--note <说明>]
+    # --note 是整表替换：这里给出的备注就是全部备注，旧备注不会保留，
+    # 要保留就必须全部重写。
+    arche update <notification> --position <一句话作用> --note <说明>
 

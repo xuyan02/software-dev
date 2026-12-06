@@ -273,7 +273,8 @@
   3. top_level 包含全部 page 和 dialog；panel、menu、notification、tooltip、
      基础元素不进入 top_level。
   4. entry 只有一个，指向当前系统中的用户可感知交互对象，不指向结构对象。
-  5. 每个有用户可见交互的功能恰好一个 Flow；纯后台功能没有 Flow。
+  5. 每个功能至多一个 Flow；同一功能有多个 Flow 会被 `arche check interaction` 报出。
+     有用户可见交互的功能应当有 Flow，漏建由设计者自己保证（检查器不反向枚举功能）。
   6. Flow 的 name 等于功能本地名；Flow 的 qname 最后一段等于 name。
   7. Flow 的 elements 至少包含一个非容器基础元素；不能只列页面或对话框。
   8. Flow 的 elements 必须包含用户实际操作的按钮、输入框、表格、命令等；容器

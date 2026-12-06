@@ -4,6 +4,7 @@ use std::collections::BTreeSet;
 use std::io::{Read, Write};
 
 use anyhow::{Context, Result, bail};
+use arche_core::repo::DocFieldValue;
 use arche_core::snapshot::Snapshot;
 use arche_core::{
     CommentFilter, CommitHash, DocFieldKind, Object, ObjectHash, PropertyAccess, PropertyValue,
@@ -547,8 +548,10 @@ and cannot be updated."
     },
     /// Commit the index.
     Commit {
+        /// Commit message recorded in the commit record.
         #[arg(short, long)]
         message: String,
+        /// Commit even when the index has no changes.
         #[arg(long)]
         allow_empty: bool,
         /// Commit author recorded in the commit record.
@@ -557,6 +560,7 @@ and cannot be updated."
     },
     /// Reset index and optionally worktree to HEAD.
     Reset {
+        /// Reset the worktree as well as the index.
         #[arg(long)]
         hard: bool,
         /// Only reset these qnames in the index.
@@ -589,6 +593,7 @@ and cannot be updated."
     },
     /// Show commit history.
     Log {
+        /// Maximum number of commits to show.
         #[arg(long, default_value_t = 20)]
         limit: usize,
     },
@@ -1533,7 +1538,7 @@ fn object_kind_label(object: &Object) -> String {
     }
 }
 
-fn show_object(repo: &Repository, hash: arche_core::ObjectHash, object: &Object) -> Result<()> {
+fn show_object(repo: &Repository, hash: ObjectHash, object: &Object) -> Result<()> {
     println!("qname: {}", repo.resolve(object.qname())?);
     let name = object.name();
     if !name.is_zero() {
@@ -1564,53 +1569,40 @@ fn show_object(repo: &Repository, hash: arche_core::ObjectHash, object: &Object)
             print_design_fields(
                 repo,
                 &[
-                    (
-                        "position",
-                        arche_core::repo::DocFieldValue::Ref(value.position().get()),
-                    ),
+                    ("position", DocFieldValue::Ref(value.position().get())),
                     (
                         "responsibilities",
-                        arche_core::repo::DocFieldValue::Texts(value.responsibilities().to_vec()),
+                        DocFieldValue::Texts(value.responsibilities().to_vec()),
                     ),
                     (
                         "non_responsibilities",
-                        arche_core::repo::DocFieldValue::Texts(
-                            value.non_responsibilities().to_vec(),
-                        ),
+                        DocFieldValue::Texts(value.non_responsibilities().to_vec()),
                     ),
-                    (
-                        "features",
-                        arche_core::repo::DocFieldValue::Texts(value.features().to_vec()),
-                    ),
+                    ("features", DocFieldValue::Texts(value.features().to_vec())),
                     (
                         "non_features",
-                        arche_core::repo::DocFieldValue::Texts(value.non_features().to_vec()),
+                        DocFieldValue::Texts(value.non_features().to_vec()),
                     ),
                     (
                         "invariants",
-                        arche_core::repo::DocFieldValue::Texts(value.invariants().to_vec()),
+                        DocFieldValue::Texts(value.invariants().to_vec()),
                     ),
                     (
                         "constraints",
-                        arche_core::repo::DocFieldValue::Texts(value.constraints().to_vec()),
+                        DocFieldValue::Texts(value.constraints().to_vec()),
                     ),
                     (
                         "design_principles",
-                        arche_core::repo::DocFieldValue::Texts(value.design_principles().to_vec()),
+                        DocFieldValue::Texts(value.design_principles().to_vec()),
                     ),
                     (
                         "external_dependencies",
-                        arche_core::repo::DocFieldValue::Texts(
-                            value.external_dependencies().to_vec(),
-                        ),
+                        DocFieldValue::Texts(value.external_dependencies().to_vec()),
                     ),
-                    (
-                        "usage",
-                        arche_core::repo::DocFieldValue::Topics(value.usage().clone()),
-                    ),
+                    ("usage", DocFieldValue::Topics(value.usage().clone())),
                     (
                         "design_points",
-                        arche_core::repo::DocFieldValue::Topics(value.design_points().clone()),
+                        DocFieldValue::Topics(value.design_points().clone()),
                     ),
                 ],
             )?;
@@ -1624,47 +1616,36 @@ fn show_object(repo: &Repository, hash: arche_core::ObjectHash, object: &Object)
             print_design_fields(
                 repo,
                 &[
-                    (
-                        "position",
-                        arche_core::repo::DocFieldValue::Ref(value.position().get()),
-                    ),
+                    ("position", DocFieldValue::Ref(value.position().get())),
                     (
                         "responsibilities",
-                        arche_core::repo::DocFieldValue::Texts(value.responsibilities().to_vec()),
+                        DocFieldValue::Texts(value.responsibilities().to_vec()),
                     ),
                     (
                         "non_responsibilities",
-                        arche_core::repo::DocFieldValue::Texts(
-                            value.non_responsibilities().to_vec(),
-                        ),
+                        DocFieldValue::Texts(value.non_responsibilities().to_vec()),
                     ),
-                    (
-                        "features",
-                        arche_core::repo::DocFieldValue::Texts(value.features().to_vec()),
-                    ),
+                    ("features", DocFieldValue::Texts(value.features().to_vec())),
                     (
                         "non_features",
-                        arche_core::repo::DocFieldValue::Texts(value.non_features().to_vec()),
+                        DocFieldValue::Texts(value.non_features().to_vec()),
                     ),
                     (
                         "invariants",
-                        arche_core::repo::DocFieldValue::Texts(value.invariants().to_vec()),
+                        DocFieldValue::Texts(value.invariants().to_vec()),
                     ),
                     (
                         "constraints",
-                        arche_core::repo::DocFieldValue::Texts(value.constraints().to_vec()),
+                        DocFieldValue::Texts(value.constraints().to_vec()),
                     ),
                     (
                         "design_principles",
-                        arche_core::repo::DocFieldValue::Texts(value.design_principles().to_vec()),
+                        DocFieldValue::Texts(value.design_principles().to_vec()),
                     ),
-                    (
-                        "usage",
-                        arche_core::repo::DocFieldValue::Topics(value.usage().clone()),
-                    ),
+                    ("usage", DocFieldValue::Topics(value.usage().clone())),
                     (
                         "design_points",
-                        arche_core::repo::DocFieldValue::Topics(value.design_points().clone()),
+                        DocFieldValue::Topics(value.design_points().clone()),
                     ),
                 ],
             )?;
@@ -1675,10 +1656,7 @@ fn show_object(repo: &Repository, hash: arche_core::ObjectHash, object: &Object)
             println!("children: {}", optional_symbol(repo, value.children())?);
             print_design_fields(
                 repo,
-                &[(
-                    "position",
-                    arche_core::repo::DocFieldValue::Ref(value.position().get()),
-                )],
+                &[("position", DocFieldValue::Ref(value.position().get()))],
             )?;
         }
         Object::TechnicalFile(value) => {
@@ -1687,10 +1665,7 @@ fn show_object(repo: &Repository, hash: arche_core::ObjectHash, object: &Object)
             println!("entities: {}", optional_symbol(repo, value.entities())?);
             print_design_fields(
                 repo,
-                &[(
-                    "position",
-                    arche_core::repo::DocFieldValue::Ref(value.position().get()),
-                )],
+                &[("position", DocFieldValue::Ref(value.position().get()))],
             )?;
         }
         Object::TechnicalLayer(value) => {
@@ -1699,10 +1674,7 @@ fn show_object(repo: &Repository, hash: arche_core::ObjectHash, object: &Object)
             print_symbol_list(repo, "dependencies", value.dependencies())?;
             print_design_fields(
                 repo,
-                &[(
-                    "position",
-                    arche_core::repo::DocFieldValue::Ref(value.position().get()),
-                )],
+                &[("position", DocFieldValue::Ref(value.position().get()))],
             )?;
         }
         Object::TechnicalNamespace(value) => {
@@ -1713,10 +1685,7 @@ fn show_object(repo: &Repository, hash: arche_core::ObjectHash, object: &Object)
             println!("variables: {}", optional_symbol(repo, value.variables())?);
             print_design_fields(
                 repo,
-                &[(
-                    "position",
-                    arche_core::repo::DocFieldValue::Ref(value.position().get()),
-                )],
+                &[("position", DocFieldValue::Ref(value.position().get()))],
             )?;
         }
         Object::TechnicalClass(value) => {
@@ -1739,47 +1708,36 @@ fn show_object(repo: &Repository, hash: arche_core::ObjectHash, object: &Object)
             print_design_fields(
                 repo,
                 &[
-                    (
-                        "position",
-                        arche_core::repo::DocFieldValue::Ref(value.position().get()),
-                    ),
+                    ("position", DocFieldValue::Ref(value.position().get())),
                     (
                         "responsibilities",
-                        arche_core::repo::DocFieldValue::Texts(value.responsibilities().to_vec()),
+                        DocFieldValue::Texts(value.responsibilities().to_vec()),
                     ),
                     (
                         "non_responsibilities",
-                        arche_core::repo::DocFieldValue::Texts(
-                            value.non_responsibilities().to_vec(),
-                        ),
+                        DocFieldValue::Texts(value.non_responsibilities().to_vec()),
                     ),
-                    (
-                        "features",
-                        arche_core::repo::DocFieldValue::Texts(value.features().to_vec()),
-                    ),
+                    ("features", DocFieldValue::Texts(value.features().to_vec())),
                     (
                         "non_features",
-                        arche_core::repo::DocFieldValue::Texts(value.non_features().to_vec()),
+                        DocFieldValue::Texts(value.non_features().to_vec()),
                     ),
                     (
                         "invariants",
-                        arche_core::repo::DocFieldValue::Texts(value.invariants().to_vec()),
+                        DocFieldValue::Texts(value.invariants().to_vec()),
                     ),
                     (
                         "constraints",
-                        arche_core::repo::DocFieldValue::Texts(value.constraints().to_vec()),
+                        DocFieldValue::Texts(value.constraints().to_vec()),
                     ),
                     (
                         "design_principles",
-                        arche_core::repo::DocFieldValue::Texts(value.design_principles().to_vec()),
+                        DocFieldValue::Texts(value.design_principles().to_vec()),
                     ),
-                    (
-                        "usage",
-                        arche_core::repo::DocFieldValue::Topics(value.usage().clone()),
-                    ),
+                    ("usage", DocFieldValue::Topics(value.usage().clone())),
                     (
                         "design_points",
-                        arche_core::repo::DocFieldValue::Topics(value.design_points().clone()),
+                        DocFieldValue::Topics(value.design_points().clone()),
                     ),
                 ],
             )?;
@@ -1798,13 +1756,10 @@ fn show_object(repo: &Repository, hash: arche_core::ObjectHash, object: &Object)
             print_design_fields(
                 repo,
                 &[
-                    (
-                        "position",
-                        arche_core::repo::DocFieldValue::Ref(value.position().get()),
-                    ),
+                    ("position", DocFieldValue::Ref(value.position().get())),
                     (
                         "invariants",
-                        arche_core::repo::DocFieldValue::Texts(value.invariants().to_vec()),
+                        DocFieldValue::Texts(value.invariants().to_vec()),
                     ),
                 ],
             )?;
@@ -1819,10 +1774,7 @@ fn show_object(repo: &Repository, hash: arche_core::ObjectHash, object: &Object)
             println!("values: {}", optional_symbol(repo, value.values())?);
             print_design_fields(
                 repo,
-                &[(
-                    "position",
-                    arche_core::repo::DocFieldValue::Ref(value.position().get()),
-                )],
+                &[("position", DocFieldValue::Ref(value.position().get()))],
             )?;
         }
         Object::TechnicalInterface(value) => {
@@ -1837,39 +1789,28 @@ fn show_object(repo: &Repository, hash: arche_core::ObjectHash, object: &Object)
             print_design_fields(
                 repo,
                 &[
-                    (
-                        "position",
-                        arche_core::repo::DocFieldValue::Ref(value.position().get()),
-                    ),
+                    ("position", DocFieldValue::Ref(value.position().get())),
                     (
                         "responsibilities",
-                        arche_core::repo::DocFieldValue::Texts(value.responsibilities().to_vec()),
+                        DocFieldValue::Texts(value.responsibilities().to_vec()),
                     ),
                     (
                         "non_responsibilities",
-                        arche_core::repo::DocFieldValue::Texts(
-                            value.non_responsibilities().to_vec(),
-                        ),
+                        DocFieldValue::Texts(value.non_responsibilities().to_vec()),
                     ),
-                    (
-                        "features",
-                        arche_core::repo::DocFieldValue::Texts(value.features().to_vec()),
-                    ),
+                    ("features", DocFieldValue::Texts(value.features().to_vec())),
                     (
                         "non_features",
-                        arche_core::repo::DocFieldValue::Texts(value.non_features().to_vec()),
+                        DocFieldValue::Texts(value.non_features().to_vec()),
                     ),
                     (
                         "invariants",
-                        arche_core::repo::DocFieldValue::Texts(value.invariants().to_vec()),
+                        DocFieldValue::Texts(value.invariants().to_vec()),
                     ),
-                    (
-                        "usage",
-                        arche_core::repo::DocFieldValue::Topics(value.usage().clone()),
-                    ),
+                    ("usage", DocFieldValue::Topics(value.usage().clone())),
                     (
                         "design_points",
-                        arche_core::repo::DocFieldValue::Topics(value.design_points().clone()),
+                        DocFieldValue::Topics(value.design_points().clone()),
                     ),
                 ],
             )?;
@@ -1892,17 +1833,11 @@ fn show_object(repo: &Repository, hash: arche_core::ObjectHash, object: &Object)
             print_design_fields(
                 repo,
                 &[
-                    (
-                        "position",
-                        arche_core::repo::DocFieldValue::Ref(value.position().get()),
-                    ),
-                    (
-                        "usage",
-                        arche_core::repo::DocFieldValue::Topics(value.usage().clone()),
-                    ),
+                    ("position", DocFieldValue::Ref(value.position().get())),
+                    ("usage", DocFieldValue::Topics(value.usage().clone())),
                     (
                         "design_points",
-                        arche_core::repo::DocFieldValue::Topics(value.design_points().clone()),
+                        DocFieldValue::Topics(value.design_points().clone()),
                     ),
                 ],
             )?;
@@ -1923,17 +1858,11 @@ fn show_object(repo: &Repository, hash: arche_core::ObjectHash, object: &Object)
             print_design_fields(
                 repo,
                 &[
-                    (
-                        "position",
-                        arche_core::repo::DocFieldValue::Ref(value.position().get()),
-                    ),
-                    (
-                        "usage",
-                        arche_core::repo::DocFieldValue::Topics(value.usage().clone()),
-                    ),
+                    ("position", DocFieldValue::Ref(value.position().get())),
+                    ("usage", DocFieldValue::Topics(value.usage().clone())),
                     (
                         "design_points",
-                        arche_core::repo::DocFieldValue::Topics(value.design_points().clone()),
+                        DocFieldValue::Topics(value.design_points().clone()),
                     ),
                 ],
             )?;
@@ -1955,39 +1884,28 @@ fn show_object(repo: &Repository, hash: arche_core::ObjectHash, object: &Object)
             print_design_fields(
                 repo,
                 &[
-                    (
-                        "position",
-                        arche_core::repo::DocFieldValue::Ref(value.position().get()),
-                    ),
+                    ("position", DocFieldValue::Ref(value.position().get())),
                     (
                         "responsibilities",
-                        arche_core::repo::DocFieldValue::Texts(value.responsibilities().to_vec()),
+                        DocFieldValue::Texts(value.responsibilities().to_vec()),
                     ),
                     (
                         "non_responsibilities",
-                        arche_core::repo::DocFieldValue::Texts(
-                            value.non_responsibilities().to_vec(),
-                        ),
+                        DocFieldValue::Texts(value.non_responsibilities().to_vec()),
                     ),
-                    (
-                        "features",
-                        arche_core::repo::DocFieldValue::Texts(value.features().to_vec()),
-                    ),
+                    ("features", DocFieldValue::Texts(value.features().to_vec())),
                     (
                         "non_features",
-                        arche_core::repo::DocFieldValue::Texts(value.non_features().to_vec()),
+                        DocFieldValue::Texts(value.non_features().to_vec()),
                     ),
                     (
                         "invariants",
-                        arche_core::repo::DocFieldValue::Texts(value.invariants().to_vec()),
+                        DocFieldValue::Texts(value.invariants().to_vec()),
                     ),
-                    (
-                        "usage",
-                        arche_core::repo::DocFieldValue::Topics(value.usage().clone()),
-                    ),
+                    ("usage", DocFieldValue::Topics(value.usage().clone())),
                     (
                         "design_points",
-                        arche_core::repo::DocFieldValue::Topics(value.design_points().clone()),
+                        DocFieldValue::Topics(value.design_points().clone()),
                     ),
                 ],
             )?;
@@ -2010,16 +1928,10 @@ fn show_object(repo: &Repository, hash: arche_core::ObjectHash, object: &Object)
                 &[
                     (
                         "situations",
-                        arche_core::repo::DocFieldValue::Texts(value.situations().to_vec()),
+                        DocFieldValue::Texts(value.situations().to_vec()),
                     ),
-                    (
-                        "hobbies",
-                        arche_core::repo::DocFieldValue::Texts(value.hobbies().to_vec()),
-                    ),
-                    (
-                        "needs",
-                        arche_core::repo::DocFieldValue::Texts(value.needs().to_vec()),
-                    ),
+                    ("hobbies", DocFieldValue::Texts(value.hobbies().to_vec())),
+                    ("needs", DocFieldValue::Texts(value.needs().to_vec())),
                 ],
             )?;
             println!("priority: {}", priority_display(value.priority()));
@@ -2036,23 +1948,20 @@ fn show_object(repo: &Repository, hash: arche_core::ObjectHash, object: &Object)
                 repo,
                 &[(
                     "preconditions",
-                    arche_core::repo::DocFieldValue::Texts(value.preconditions().to_vec()),
+                    DocFieldValue::Texts(value.preconditions().to_vec()),
                 )],
             )?;
             println!("frequency: {}", frequency_display(value.frequency()));
             print_design_fields(
                 repo,
-                &[(
-                    "narrative",
-                    arche_core::repo::DocFieldValue::Ref(value.narrative().get()),
-                )],
+                &[("narrative", DocFieldValue::Ref(value.narrative().get()))],
             )?;
             print_symbol_list(repo, "functions", value.functions())?;
             print_design_fields(
                 repo,
                 &[(
                     "requirement",
-                    arche_core::repo::DocFieldValue::Texts(value.requirement().to_vec()),
+                    DocFieldValue::Texts(value.requirement().to_vec()),
                 )],
             )?;
         }
@@ -2063,14 +1972,8 @@ fn show_object(repo: &Repository, hash: arche_core::ObjectHash, object: &Object)
             print_design_fields(
                 repo,
                 &[
-                    (
-                        "position",
-                        arche_core::repo::DocFieldValue::Ref(value.position().get()),
-                    ),
-                    (
-                        "app_form",
-                        arche_core::repo::DocFieldValue::Ref(value.app_form().get()),
-                    ),
+                    ("position", DocFieldValue::Ref(value.position().get())),
+                    ("app_form", DocFieldValue::Ref(value.app_form().get())),
                 ],
             )?;
             println!("modules: {}", optional_symbol(repo, value.modules())?);
@@ -2080,10 +1983,7 @@ fn show_object(repo: &Repository, hash: arche_core::ObjectHash, object: &Object)
             println!("display_name: {}", value.display_name());
             print_design_fields(
                 repo,
-                &[(
-                    "position",
-                    arche_core::repo::DocFieldValue::Ref(value.position().get()),
-                )],
+                &[("position", DocFieldValue::Ref(value.position().get()))],
             )?;
             println!("functions: {}", optional_symbol(repo, value.functions())?);
         }
@@ -2094,26 +1994,14 @@ fn show_object(repo: &Repository, hash: arche_core::ObjectHash, object: &Object)
             print_design_fields(
                 repo,
                 &[
-                    (
-                        "position",
-                        arche_core::repo::DocFieldValue::Ref(value.position().get()),
-                    ),
+                    ("position", DocFieldValue::Ref(value.position().get())),
                     (
                         "preconditions",
-                        arche_core::repo::DocFieldValue::Texts(value.preconditions().to_vec()),
+                        DocFieldValue::Texts(value.preconditions().to_vec()),
                     ),
-                    (
-                        "inputs",
-                        arche_core::repo::DocFieldValue::Texts(value.inputs().to_vec()),
-                    ),
-                    (
-                        "outputs",
-                        arche_core::repo::DocFieldValue::Texts(value.outputs().to_vec()),
-                    ),
-                    (
-                        "effects",
-                        arche_core::repo::DocFieldValue::Texts(value.effects().to_vec()),
-                    ),
+                    ("inputs", DocFieldValue::Texts(value.inputs().to_vec())),
+                    ("outputs", DocFieldValue::Texts(value.outputs().to_vec())),
+                    ("effects", DocFieldValue::Texts(value.effects().to_vec())),
                 ],
             )?;
         }
@@ -2141,7 +2029,7 @@ fn show_object(repo: &Repository, hash: arche_core::ObjectHash, object: &Object)
                 repo,
                 &[(
                     "explanation",
-                    arche_core::repo::DocFieldValue::Paragraphs(value.explanation().clone()),
+                    DocFieldValue::Paragraphs(value.explanation().clone()),
                 )],
             )?;
         }
@@ -2169,10 +2057,7 @@ fn show_object(repo: &Repository, hash: arche_core::ObjectHash, object: &Object)
             println!("ty: {}", optional_symbol(repo, value.ty())?);
             print_design_fields(
                 repo,
-                &[(
-                    "position",
-                    arche_core::repo::DocFieldValue::Ref(value.position().get()),
-                )],
+                &[("position", DocFieldValue::Ref(value.position().get()))],
             )?;
         }
         Object::TechnicalConstant(value) => {
@@ -2181,10 +2066,7 @@ fn show_object(repo: &Repository, hash: arche_core::ObjectHash, object: &Object)
             println!("ty: {}", optional_symbol(repo, value.ty())?);
             print_design_fields(
                 repo,
-                &[(
-                    "position",
-                    arche_core::repo::DocFieldValue::Ref(value.position().get()),
-                )],
+                &[("position", DocFieldValue::Ref(value.position().get()))],
             )?;
         }
         Object::TechnicalMember(value) => {
@@ -2195,10 +2077,7 @@ fn show_object(repo: &Repository, hash: arche_core::ObjectHash, object: &Object)
             println!("is_const: {}", value.is_const());
             print_design_fields(
                 repo,
-                &[(
-                    "position",
-                    arche_core::repo::DocFieldValue::Ref(value.position().get()),
-                )],
+                &[("position", DocFieldValue::Ref(value.position().get()))],
             )?;
         }
         Object::TechnicalProperty(value) => {
@@ -2208,10 +2087,7 @@ fn show_object(repo: &Repository, hash: arche_core::ObjectHash, object: &Object)
             println!("setter: {}", optional_symbol(repo, value.setter())?);
             print_design_fields(
                 repo,
-                &[(
-                    "position",
-                    arche_core::repo::DocFieldValue::Ref(value.position().get()),
-                )],
+                &[("position", DocFieldValue::Ref(value.position().get()))],
             )?;
         }
         Object::TechnicalEnumValue(value) => {
@@ -2219,10 +2095,7 @@ fn show_object(repo: &Repository, hash: arche_core::ObjectHash, object: &Object)
             println!("source: {}", optional_symbol(repo, value.source())?);
             print_design_fields(
                 repo,
-                &[(
-                    "position",
-                    arche_core::repo::DocFieldValue::Ref(value.position().get()),
-                )],
+                &[("position", DocFieldValue::Ref(value.position().get()))],
             )?;
         }
         Object::TechnicalArgument(value) => {
@@ -2231,10 +2104,7 @@ fn show_object(repo: &Repository, hash: arche_core::ObjectHash, object: &Object)
             println!("ty: {}", optional_symbol(repo, value.ty())?);
             print_design_fields(
                 repo,
-                &[(
-                    "position",
-                    arche_core::repo::DocFieldValue::Ref(value.position().get()),
-                )],
+                &[("position", DocFieldValue::Ref(value.position().get()))],
             )?;
         }
         Object::TechnicalReturnValue(value) => {
@@ -2243,10 +2113,7 @@ fn show_object(repo: &Repository, hash: arche_core::ObjectHash, object: &Object)
             println!("ty: {}", optional_symbol(repo, value.ty())?);
             print_design_fields(
                 repo,
-                &[(
-                    "position",
-                    arche_core::repo::DocFieldValue::Ref(value.position().get()),
-                )],
+                &[("position", DocFieldValue::Ref(value.position().get()))],
             )?;
         }
         Object::ProjectRoot(value) => {
@@ -2257,10 +2124,7 @@ fn show_object(repo: &Repository, hash: arche_core::ObjectHash, object: &Object)
             println!("parent: {}", repo.resolve(value.parent())?);
             print_design_fields(
                 repo,
-                &[(
-                    "document",
-                    arche_core::repo::DocFieldValue::Ref(value.document().get()),
-                )],
+                &[("document", DocFieldValue::Ref(value.document().get()))],
             )?;
         }
         Object::InteractionRoot(value) => {
@@ -2464,8 +2328,7 @@ fn json_block(repo: &Repository, object: &Object) -> Result<String> {
     })
 }
 
-fn doc_field_json(repo: &Repository, value: &arche_core::repo::DocFieldValue) -> Result<String> {
-    use arche_core::repo::DocFieldValue;
+fn doc_field_json(repo: &Repository, value: &DocFieldValue) -> Result<String> {
     Ok(match value {
         DocFieldValue::Ref(hash) => json_block(repo, &repo.read(*hash)?)?,
         DocFieldValue::Texts(values) => {
@@ -2701,11 +2564,10 @@ fn print_doc_field_markdown(
     out: &mut dyn std::io::Write,
     repo: &Repository,
     field: &str,
-    value: &arche_core::repo::DocFieldValue,
+    value: &DocFieldValue,
     level: usize,
     with_qname: bool,
 ) -> Result<()> {
-    use arche_core::repo::DocFieldValue;
     match value {
         DocFieldValue::Ref(hash) => {
             let field_object = repo.read(*hash)?;
@@ -2860,7 +2722,7 @@ fn print_markdown_block(
                     out,
                     repo,
                     "ui_mockups",
-                    &arche_core::repo::DocFieldValue::Topics(value.ui_mockups().clone()),
+                    &DocFieldValue::Topics(value.ui_mockups().clone()),
                     level + 1,
                     with_qname,
                 )?;
@@ -4787,11 +4649,7 @@ fn diff(repo: &Repository, staged: bool, reference: Option<&str>) -> Result<()> 
     Ok(())
 }
 
-fn print_design_fields(
-    repo: &Repository,
-    fields: &[(&str, arche_core::repo::DocFieldValue)],
-) -> Result<()> {
-    use arche_core::repo::DocFieldValue;
+fn print_design_fields(repo: &Repository, fields: &[(&str, DocFieldValue)]) -> Result<()> {
     for (name, value) in fields {
         match value {
             DocFieldValue::Ref(hash) => {

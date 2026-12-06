@@ -23,10 +23,10 @@ Arche 不解析源码 AST。
     TechnicalFile
 
   其他技术对象由使用者创建：
-    technical-namespace
-    technical-class / technical-struct / technical-enum /
-    technical-interface / technical-mixin / technical-function
-    technical-method
-    technical-part
+    TechnicalNamespace
+    TechnicalClass / TechnicalStruct / TechnicalEnum /
+    TechnicalInterface / TechnicalMixin / TechnicalFunction
+    TechnicalMethod
+    TechnicalPart
 
   add --file 的级联暂存规则属于暂存语义，写在 `arche help staging`，本页不重复。
