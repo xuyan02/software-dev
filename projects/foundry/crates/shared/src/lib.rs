@@ -55,8 +55,6 @@ pub struct Config {
     pub github_api_base: String,
     /// Container image used for an agent's persistent shell.
     pub shell_image: String,
-    /// Desktop capsule image used by desktop final-artifact tests.
-    pub desktop_image: String,
     /// Whether the browser cookies the console hands out carry `Secure`.
     ///
     /// The console cookie is the only identity this system gives a browser, so a copy of it
@@ -104,6 +102,11 @@ struct ConfigFile {
     github_app_private_key_file: Option<String>,
     github_api_base: Option<String>,
     shell_image: Option<String>,
+    /// Deprecated: the desktop capsule this image belonged to is not implemented
+    /// (`CapsuleKind::Desktop` is refused by agentd), so the daemon no longer
+    /// reads an image for it. Accepted and ignored so an older config file still
+    /// starts.
+    #[serde(default)]
     desktop_image: Option<String>,
     /// Send the console's cookies with `Secure`; see [`Config::secure_cookies`].
     secure_cookies: Option<bool>,
@@ -257,9 +260,10 @@ impl Config {
         if let Some(value) = text("FOUNDRY_SHELL_IMAGE") {
             self.shell_image = value;
         }
-        if let Some(value) = text("FOUNDRY_DESKTOP_IMAGE") {
-            self.desktop_image = value;
-        }
+        // `FOUNDRY_DESKTOP_IMAGE` names the image the deployment builds for the
+        // desktop capsule (`deploy/docker/capsule-setup.sh`), not a daemon
+        // setting: agentd refuses `capsule desktop`, so there is nothing left to
+        // read here. An older deployment that still exports it starts unchanged.
         if let Some(value) = text("FOUNDRY_SECURE_COOKIES") {
             self.secure_cookies = parse_bool("secure_cookies", &value)?;
         }
@@ -343,11 +347,7 @@ impl Config {
             .map(|value| value.trim().to_string())
             .filter(|value| !value.is_empty())
             .unwrap_or_else(|| DEFAULT_SHELL_IMAGE.to_string());
-        let desktop_image = file
-            .desktop_image
-            .map(|value| value.trim().to_string())
-            .filter(|value| !value.is_empty())
-            .unwrap_or_else(|| "localhost/linux-capsule:1".to_string());
+        let _ = file.desktop_image;
         let foundry_dir = default_config_path()
             .and_then(|path| path.parent().map(Path::to_path_buf))
             .unwrap_or_else(|| PathBuf::from(".foundry"));
@@ -388,7 +388,6 @@ impl Config {
             github_app_private_key_file,
             github_api_base,
             shell_image,
-            desktop_image,
             secure_cookies: file.secure_cookies.unwrap_or(false),
             config_file,
         })
@@ -913,7 +912,6 @@ mod tests {
         assert_eq!(config.shell_image, "ghcr.io/acme/shell:1");
         // Keys nobody set keep the file/default values.
         assert_eq!(config.session_ttl_hours, 168);
-        assert_eq!(config.desktop_image, "localhost/linux-capsule:1");
     }
 
     /// A key the file can set must also be settable from the environment: a

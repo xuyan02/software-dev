@@ -47,12 +47,11 @@ services:
       # Required until the first administrator exists; it gates /setup and is
       # NOT an administrator password. Ignored once accounts exist.
       FOUNDRY_BOOTSTRAP_PASSWORD: ${FOUNDRY_BOOTSTRAP_PASSWORD:?set FOUNDRY_BOOTSTRAP_PASSWORD for first-run setup}
-      # The agentd processes this container starts read these two: they name the image
-      # `create_shell` / the desktop capsule use. `capsule-setup` above builds whatever tag
-      # these say, so leaving them out here built `ghcr.io/...` and looked for the default
+      # The agentd processes this container starts read this: it names the image
+      # `create_shell` uses. `capsule-setup` above builds whatever tag it says, so leaving
+      # it out here built `ghcr.io/...` and looked for the default
       # `localhost/foundry-shell:1` - the capsule then failed with "image ... is missing".
       FOUNDRY_SHELL_IMAGE: ${FOUNDRY_SHELL_IMAGE:-localhost/foundry-shell:1}
-      FOUNDRY_DESKTOP_IMAGE: ${FOUNDRY_DESKTOP_IMAGE:-localhost/linux-capsule:1}
       RUST_LOG: foundry=info,tower_http=info
     # Agent capsules need the images and network `capsule-setup` produces; the
     # service is idempotent, so a rebuild only re-checks both.

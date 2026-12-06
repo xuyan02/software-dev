@@ -24,13 +24,23 @@ pub struct EdgeDef {
 }
 
 /// A capsule the graph needs at runtime.
+///
+/// Only `Shell` and `Service` have an implementation today. `Browser` and
+/// `Desktop` are still parseable so an existing graph keeps loading, but agentd
+/// builds neither: a graph that declares one is refused when its worker is
+/// prepared (`agentd::refused_capsule`), with an error naming the role and the
+/// kind. Declaring them is not a way to get a browser or a desktop; it is a
+/// build-time request for a capability this runtime does not have.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CapsuleKind {
-    /// Persistent shell / workspace.
+    /// Persistent shell / workspace: agentd creates a headless shell capsule.
     Shell,
-    /// Headless browser.
+    /// Headless browser. Not implemented: agentd refuses a graph that declares
+    /// it instead of degrading to the headless shell capsule.
     Browser,
-    /// Desktop GUI with screenshot and input.
+    /// Desktop GUI with screenshot and input. Not implemented: agentd refuses
+    /// a graph that declares it instead of degrading to the headless shell
+    /// capsule.
     Desktop,
     /// Service capsule used by artifact tests: agentd builds the service
     /// capsules and registers the `service_*` tools when a graph declares this
