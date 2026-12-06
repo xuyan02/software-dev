@@ -11,6 +11,17 @@ reviewer, `code_develop:reviewer`, which uses `code_task_reviewer.md`.
 `ctx.state.system_prompt` carries only the runtime identity and skills; role
 instructions come from the files.
 
+A stage whose only role is one agent leaves through an operation that role
+sends; nothing in the runtime sends it for the role. The review ladder graphs
+therefore carry the deterministic decision node from
+`docs/domain/quality-grading.md` §6: `baseline` snapshots the open comments,
+`gate` counts the ones this round added, reads the project level for the
+blocking budget (`min(4, level + 1)`) and sends `review_lN:approved` /
+`approved_with_comments` / `rejected`. The design graphs send `design:completed`
+from a `submit` node. `services/agentd`'s
+`the_graphs_of_a_single_role_stage_name_the_operation_they_send` fails when a
+graph loses either.
+
 | Role | Graph | Capsule |
 | --- | --- | --- |
 | `triage:classifier` | `triage/classifier.graph` | — |

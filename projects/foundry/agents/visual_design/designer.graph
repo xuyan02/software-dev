@@ -4,6 +4,12 @@
 # Pillow and upload it to the element. The role prompt runs `python3` through
 # `shell` and must look at every image with `read_image`, so the graph declares
 # `capsule shell`.
+#
+# The design stage's only exit is its `completed` operation
+# (`crates/domain/src/task/definitions/visual_design.json`),
+# and the runtime runs the graph without sending a role's stage operation for it.
+# The `submit` node sends `design:completed` once the model has produced the
+# design, so the task moves on to `review_l2` instead of stopping in `design`.
 
 capsule shell
 
@@ -23,7 +29,18 @@ def llm foundry.agent.visual.designer {
   }
 }
 
+def fn foundry.agent.visual.designer.submit {
+  input foundry.agent.result
+  output foundry.agent.result
+  script foundry.agent.result """
+  tool("task", { action = "operation", task_id = ctx.state.task_id, operation = "design:completed" })
+  return input
+  """
+}
+
 node foundry.agent.visual.designer agent
+node foundry.agent.visual.designer.submit submit
 entry agent
 exit foundry.agent.result
-edge agent -> exit
+edge agent -> submit
+edge submit -> exit
