@@ -295,11 +295,21 @@ impl AndroidCapsule {
         let _ = adb::disconnect(&self.serial).await;
         let stopped = self.podman.stop(&self.name).await;
         let removed = self.podman.force_remove(&self.name).await;
-        self.closed = true;
+        if close_completed(&stopped, &removed) {
+            self.closed = true;
+        }
         forget_owner(&self.owner);
         stopped?;
         removed
     }
+}
+
+/// Whether `close` may disable the [`Drop`] fallback: only when the container is really
+/// gone (both `podman stop` and `podman rm -f` succeeded, or reported "already gone"). On a
+/// real failure `closed` stays false, so `Drop` gets one more removal attempt instead of
+/// leaving the emulator, its host port and `/dev/kvm` behind.
+fn close_completed(stopped: &Result<()>, removed: &Result<()>) -> bool {
+    stopped.is_ok() && removed.is_ok()
 }
 
 impl Drop for AndroidCapsule {
@@ -404,5 +414,18 @@ mod tests {
             1234,
         );
         assert_eq!(custom.last().unwrap(), "localhost/android-capsule:dev");
+    }
+
+    #[test]
+    fn close_is_not_marked_closed_when_removal_failed() {
+        assert!(close_completed(&Ok(()), &Ok(())));
+        let removal_failed = Err(Error::Backend("podman rm -f: device busy".into()));
+        assert!(!close_completed(&Ok(()), &removal_failed));
+        let stop_failed = Err(Error::Backend("podman stop: no such container".into()));
+        assert!(!close_completed(&stop_failed, &Ok(())));
+        assert!(!close_completed(
+            &stop_failed,
+            &Err(Error::Backend("x".into()))
+        ));
     }
 }

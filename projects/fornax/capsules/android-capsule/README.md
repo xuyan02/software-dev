@@ -136,7 +136,7 @@ async fn main() -> android_capsule::Result<()> {
 | System image | `system-images;android-34;google_apis;x86_64` | 构建期 `ANDROID_IMAGE=`（同上） |
 | AVD | `capsule`（`avdmanager create avd -n capsule -d pixel`） | 构建期；`entrypoint.sh` 可用 `ANDROID_AVD` 覆盖 |
 | Emulator 内存 | 2048 MB | `Containerfile` 写进 AVD 的 `config.ini`（唯一来源） |
-| ADB 端口 | 宿主 `127.0.0.1:<随机端口>` → 容器 `5555` | `-`（由 podman 分配后读回） |
+| ADB 端口 | 宿主 `127.0.0.1:<随机端口>` → 容器 `5555` | `-`（运行期由库 `free_port()` 探测，`podman start` 才真正 bind；冲突时最多重试 `PORT_ATTEMPTS` = 3 次） |
 | 网络 | Podman 默认 rootless 网络 | `-` |
 | 容器资源 | 4096 MB 内存 / 2 CPU / 1024 pids | `-`（运行期由库决定：`src/lib.rs` 的 `build_create_args`） |
 

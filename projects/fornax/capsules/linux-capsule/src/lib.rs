@@ -187,21 +187,25 @@ pub struct LinuxCapsuleSpec {
     pub labels: Vec<(String, String)>,
 }
 
-/// The container environment this library sets itself. `build_create_args` appends the
-/// caller's `spec.env` *after* these, and podman takes the last `-e` for a repeated key, so
-/// any key in this list would let a caller overwrite what the library relies on:
+/// The container environment this library writes or relies on, and therefore does not let a
+/// caller set. `build_create_args` appends the caller's `spec.env` *after* its own `-e`
+/// entries, and podman takes the last `-e` for a repeated key, so a key in this list would
+/// end up with the caller's value:
 ///
-/// - `LINUX_CAPSULE_MODE`, `DISPLAY` and `LINUX_CAPSULE_SCREEN`: the mode and the X display
-///   the entrypoint and the sidecar read, and the screen size `Input` coordinates are
-///   derived from;
-/// - `LINUX_CAPSULE_TOKEN`: the sidecar bearer token the host authenticates with;
-/// - `LINUX_CAPSULE_STARTUP_TIMEOUT`: the budget the entrypoint waits for the X socket
-///   with, which has to stay equal to `spec.startup_timeout` (`build_create_args` writes
-///   it, `create` waits with the same value);
-/// - `LINUX_CAPSULE_ADDR`: the address the sidecar binds. Overriding it to `127.0.0.1:...`
-///   makes the sidecar unreachable through the forward the host publishes;
-/// - `LINUX_CAPSULE_ALLOW_ANONYMOUS`: turns the sidecar's token check off. A caller must
-///   not be able to weaken the capsule's only credential.
+/// - Written by `build_create_args` itself (the token through `--env-file`):
+///   - `LINUX_CAPSULE_MODE`, `DISPLAY` and `LINUX_CAPSULE_SCREEN`: the mode and the X display
+///     the entrypoint and the sidecar read, and the screen size `Input` coordinates are
+///     derived from;
+///   - `LINUX_CAPSULE_TOKEN`: the sidecar bearer token the host authenticates with;
+///   - `LINUX_CAPSULE_STARTUP_TIMEOUT`: the budget the entrypoint waits for the X socket
+///     with, which has to stay equal to `spec.startup_timeout` (`create` waits with the same
+///     value).
+/// - Defaults of the sidecar itself, which the library never passes:
+///   - `LINUX_CAPSULE_ADDR`: the address the sidecar binds (`0.0.0.0:8099`). A caller's value
+///     would be the only one, and `127.0.0.1:...` makes the sidecar unreachable through the
+///     forward the host publishes;
+///   - `LINUX_CAPSULE_ALLOW_ANONYMOUS`: turns the sidecar's token check off when set. A caller
+///     must not be able to weaken the capsule's only credential.
 const RESERVED_ENV_KEYS: &[&str] = &[
     "LINUX_CAPSULE_MODE",
     "LINUX_CAPSULE_TOKEN",
