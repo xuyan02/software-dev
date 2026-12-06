@@ -468,6 +468,9 @@ fn complete_refs(
     only: Option<&str>,
     first: FetchTransfer,
 ) -> Result<()> {
+    // Whether the transfer this pass starts from was scoped to one branch, read before
+    // the transfer is taken apart below: it decides how the counters start.
+    let first_scoped = first.scoped;
     // The newest ref listing this client read: the branches the remote had at that
     // moment, and the tip each of them must have here.
     let mut listing = first.refs;
@@ -483,11 +486,18 @@ fn complete_refs(
     // How many transfers were taken for one branch, the first one included: `>` below reads
     // that as [`MAX_RELISTS`] takes again (see there for the rule).
     let mut attempts: HashMap<String, usize> = HashMap::new();
+    if let Some(branch) = only {
+        // The transfer this pass starts from was taken for this branch
+        // ([`transfer_carrying`]), so it is that branch's first take and not the first
+        // one taken again: counted from zero here, `>` below would allow one take again
+        // more than [`MAX_RELISTS`] documents and the message would undercount them.
+        attempts.insert(branch.to_owned(), 1);
+    }
     // How many walks of the listing of every record were taken, this pass's first transfer
     // included: a remote without a branch-scoped listing answers every request with one,
     // and it answers for every branch at once. `>` below reads the count the same way
     // [`MAX_RELISTS`] documents.
-    let mut walks = 0;
+    let mut walks = usize::from(!first_scoped);
     // How many transfers this pass may take, all branches together: the branches it was
     // handed, plus the ones that may appear while it repairs them. A pass whose work list
     // the remote keeps extending is bounded here, not by the per-branch budget

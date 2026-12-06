@@ -364,9 +364,11 @@ fn a_fetch_names_the_branches_a_server_without_a_branch_scope_keeps_moving() {
         None,
         "a ref was pointed at a tip no transfer carried"
     );
+    // The pass's first transfer, and the [`MAX_RELISTS`] takes again it is allowed: the
+    // budget counts every take, the first one included.
     assert_eq!(
         first_pages.lock().unwrap().len(),
-        6,
+        5,
         "the walk of the listing of every record was not taken again within its budget"
     );
 }

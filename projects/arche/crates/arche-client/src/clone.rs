@@ -149,16 +149,20 @@ pub fn clone_from(
         created.claimed(&path);
         repo.set_remote(remote_path)?;
         let repo = Repository::open(&path)?;
-        // The branch this clone is to be built around: a remote that does not name it
-        // has nothing to build, and that is not a transfer to take again.
+        // The transfer a clone starts from is taken here rather than by `fetch_branches`,
+        // so the command that asked for it is named here: a record the listing gave and
+        // the remote no longer has is reported by `carry`, which names the command it was
+        // handed, and a clone failure has to read as a clone's.
         let transfer = if is_http(remote_path) {
-            http_fetch(&repo, remote_path, None)?
+            http_fetch(&repo, remote_path, None).context("clone: read the remote's listing")?
         } else {
-            ssh_fetch(&repo, remote_path, None)?
+            ssh_fetch(&repo, remote_path, None).context("clone: read the remote's listing")?
         };
         if let Some(source) = transfer.source.clone() {
             repo.set_source_url(&source)?;
         }
+        // The branch this clone is to be built around: a remote that does not name it
+        // has nothing to build, and that is not a transfer to take again.
         if let Some(branch) = branch
             && !transfer.refs.iter().any(|(name, _)| name == branch)
         {
