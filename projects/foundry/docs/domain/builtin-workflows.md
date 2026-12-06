@@ -108,8 +108,12 @@ RFC 0008 的完整生命周期还包括需求基线、变更请求、事故响�
 定义期无法枚举，而 `code_summary_group` 已停用、外部 `spawn_children` 会拒绝，所以新建
 任务走不到组分支。新建任务的实际路径因此是 `groups_created` →（`scanned` 为真、没有组子任务）`structure_survey`
 → `structure_synthesis` → … → `merge` → `cleanup`。`waiting` 只服务于还有在飞（`pending`/`in_progress`）
-组子任务的轮次：`dispatch` 的第一条出口就是 `count_active_children('code_summary_group') > 0 → waiting`，重试
-重新进入 `dispatch` 时仍有在飞组任务也走它，此时不重扫一遍。扫描完成（`scanned`）或报「没有变化」
+组子任务的轮次：`dispatch` 的出口按 `count_active_children('code_summary_group') > 0 → waiting` 把在飞组交给
+`waiting` 之后才判扫描报告，重试重新进入 `dispatch` 时仍有在飞组任务也走它，此时不重扫一遍。`failed`
+（基础同步或扫描失败，action 写 `result = 'failed'`）是唯一排在它前面的出口：`waiting` 只在
+`child.state_changed` 上重新求值、本身不读 `result`，组正常合入后轮次会一路走到 `cleanup` 用
+`result = 'completed'` 覆盖掉失败结论，所以带在飞组的轮次也必须先按 `result == 'failed' → dispatch_failed`
+收尾。扫描完成（`scanned`）或报「没有变化」
 （`no_changes`）、且已经没有活跃组时不再经过 `waiting`，`dispatch` 在 `scanned` / `no_changes` 这两条「本轮
 结束」的出口之前先判组是否正常收尾：有 `failed` 或 `abandoned` 的组 → `waiting_failed`（action 写
 `result = 'failed'`，`retry_to: waiting`）。组都正常合入时两种报告都进 `structure_survey`：`scanned` 直接

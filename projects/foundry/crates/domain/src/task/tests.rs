@@ -3382,6 +3382,13 @@ fn with_vars(workflow: &DefinitionWorkflow, mut task: TaskDAO) -> TaskDAO {
         .iter()
         .map(|(name, spec)| (name.clone(), spec.initial_value()))
         .collect();
+    // `init_task_variables` also reserves `result` with an empty value, and a stage's first
+    // transition may read it (`design_consistency_maintenance.dispatch` decides a failed scan
+    // before the exits that ignore it).
+    task.task_variables.insert(
+        crate::RESULT_VARIABLE.to_string(),
+        VariableValue::String(String::new()),
+    );
     let stage = task.stage.clone();
     if let Some(spec) =
         workflow.body_ref().stages.iter().find(|stage_spec| {
@@ -3508,6 +3515,45 @@ fn a_scanned_pinned_round_with_groups_in_flight_waits_for_them() {
     let advanced = operation(&workflow, state, "groups_created", scanner);
     assert_eq!(advanced.task.stage.as_deref(), Some("waiting"));
     assert_eq!(advanced.task.state, TaskState::InProgress);
+}
+
+#[test]
+fn a_failed_scan_with_groups_in_flight_still_reaches_the_failure_stage() {
+    // The round is pinned to an older definition; the current one never spawns group children.
+    //
+    // `dispatch:failed` writes `result = 'failed'` and then the transitions are evaluated, so
+    // the failure exit has to come before the in-flight exit: with an active group child the
+    // old order (`count_active_children('code_summary_group') > 0 → waiting` first) sent the
+    // round to `waiting` instead, a stage whose transitions never read `result` and which is
+    // only re-evaluated on a later `child.state_changed`. The groups then landed normally and
+    // the round went through the survey, the reviews and the merge, where `cleanup:cleaned`
+    // overwrote the failed scan with `result = 'completed'`. A failed scan now ends the round
+    // in `dispatch_failed` (`retry_to: dispatch`), whose `retry` clears the result, whatever
+    // the state of the group children.
+    let workflow = builtin("design_consistency_maintenance");
+    let scanner = Uuid::now_v7();
+    let parent = with_vars(
+        &workflow,
+        task(
+            "design_consistency_maintenance",
+            TaskState::InProgress,
+            Some("dispatch"),
+        ),
+    );
+    let task_id = parent.id;
+    let state = aggregate(
+        parent,
+        vec![actor(task_id, "scanner", scanner, true)],
+        vec![],
+        vec![group(Uuid::now_v7(), TaskState::Pending, "")],
+    );
+    let failed = operation(&workflow, state, "failed", scanner);
+    assert_eq!(failed.task.stage.as_deref(), Some("dispatch_failed"));
+    assert_eq!(failed.task.state, TaskState::Failed);
+    assert_eq!(
+        failed.task.task_variables.get(crate::RESULT_VARIABLE),
+        Some(&VariableValue::String("failed".to_string()))
+    );
 }
 
 #[test]
