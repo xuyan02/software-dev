@@ -212,9 +212,11 @@ fn comment_store_answer(bytes: Vec<u8>, answers: &Arc<HeldBytes>) -> Answer {
 }
 
 /// One [`CommentsAnswer`] in the words of this transport's [`Answer`]: the table is the body,
-/// and the two refusals are answers a request may be sent again for - `413` for one past the
-/// bound a single answer may carry, `503` for one the process has no room for. Both are asked
-/// before a comment store is written ([`crate::answers::comments_import`]).
+/// `413` for one past the bound a single answer may carry, `503` for one the process has no room
+/// for. Whether the request wrote anything before that answer is the rule's
+/// ([`crate::answers::comments_import`]): the `503`, and the `413` of a store that was already
+/// past the bound, are asked before a store is written; the one `413` that follows a write is
+/// the merge that carried the store past the bound.
 fn comment_answer_of(answer: CommentsAnswer) -> Answer {
     match answer {
         CommentsAnswer::Body(body) => Answer::Body(body),
@@ -288,10 +290,14 @@ fn list_repositories(repositories: &Repositories, answers: &Arc<HeldBytes>) -> R
 /// with the merged one.
 ///
 /// The rule is [`crate::answers::comments_import`]'s, and it is the one stdio's `COMMENTS
-/// <len>` command takes as well: the answer is the merged table, and what may be answered is
-/// decided before the store is written - so `413` and `503` here are requests that wrote
-/// nothing and may be sent again (design.md §14.3). The sentence of each refusal, and why the
-/// write comes second, are stated with the rule.
+/// <len>` command takes as well: the answer is the merged table, so a store already past the
+/// bound and a request the process has no room for are refused before the store is written -
+/// that `413`, and the `503`, are requests that wrote nothing and may be sent again (design.md
+/// §14.3). The exception is the merge that carries the store past the bound itself: those bytes
+/// are written and then refused `413`, because the one merge `arche-core` offers writes as it
+/// merges ([`crate::answers::comments_import_with`]), and the table it wrote is refused to every
+/// later request as well - sending that request again changes nothing. The sentence of each
+/// refusal is stated with the rule.
 fn comment_import(repo: &Repository, ask: &Ask<'_>) -> Result<Answer> {
     Ok(comment_answer_of(comments_import(
         repo,

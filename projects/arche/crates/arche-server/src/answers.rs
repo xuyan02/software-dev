@@ -293,11 +293,15 @@ pub(crate) fn comments_with(
 /// The answer is the merged table, so it is bounded like one ([`comments_answer`]) - and the
 /// store is not written for a request that can be seen to have no answer: a store already past
 /// [`MAX_ANSWER_BODY`] is refused (`413`) before the merge, and a request the process has no room
-/// for is refused (`503`) before it, so both wrote nothing and may be sent again (design.md
-/// §14.3 puts `503` at exactly that, and a client retries it unaltered). Writing first made the
-/// opposite true: a table that had grown past [`MAX_ANSWER_BODY`] - and a comment store only
-/// ever grows - was merged into the repository and then answered `413`, so every comment sync of
-/// that repository failed *after* its bytes landed, with no request that could ever succeed.
+/// for is refused (`503`) before it, so those two wrote nothing and may be sent again (design.md
+/// §14.3 puts `503` at exactly that, and a client retries it unaltered). The third refusal is the
+/// merge itself: a table a merge carried past the bound is written before it can be judged, and is
+/// answered `413` as the table it made - the one case stated with the rule below
+/// ([`comments_import_with`]), and one that sending the request again does not change. Writing
+/// first made every refusal that way: a table that had grown past [`MAX_ANSWER_BODY`] - and a
+/// comment store only ever grows - was merged into the repository and then answered `413`, so
+/// every comment sync of that repository failed *after* its bytes landed, with no request that
+/// could ever succeed.
 ///
 /// The rule is here beside [`comments_answer`] for the same reason that one is: both transports
 /// send the command (HTTP as a request, stdio as its own line), so both take the judgement from

@@ -380,9 +380,11 @@ fn run_stdio_with(
             // The merge and its answer are one step, and it is HTTP's `PUT comments` step
             // ([`crate::answers::comments_import_with`]): the merged table is what is answered, so
             // a store that is already past the bound and a command the process has no room for are
-            // refused before the store is written - a `413` or `503` line here is a command that
-            // wrote nothing and may be sent again, instead of one whose bytes landed and whose
-            // answer could never be given.
+            // refused before the store is written - that `413` line, and the `503`, is a command
+            // that wrote nothing and may be sent again, instead of one whose bytes landed and whose
+            // answer could never be given. The one `413` that follows a write is a merge that
+            // carried the store past the bound: those bytes did land, and the table they made is
+            // the one every later answer refuses.
             match comments_import_with(&repo, &bytes, answers, comment_answer) {
                 Ok(answer) => write_comment_store(output, answer)?,
                 // A merge can fail on what the client sent (a table this version cannot read)
