@@ -1,9 +1,6 @@
-//! Spawning children and repository branches.
+//! Spawning children, follow-up tasks and repository branches.
 
 use serde::Deserialize;
-// ---------------------------------------------------------------------------
-// Task children
-// ---------------------------------------------------------------------------
 
 #[derive(Debug, Deserialize)]
 pub struct SpawnChildTaskRequest {

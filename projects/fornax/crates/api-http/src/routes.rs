@@ -1,19 +1,19 @@
 use crate::ApiError;
-use crate::auth::{self, ApiSession, WebAccountSession, WebSession};
+use crate::auth::{self, ApiSession, SessionPermissions, WebAccountSession, WebSession};
 use crate::dto::{
-    AccountUpdateForm, AddMemberForm, AddMemberRequest, AgentListQuery, AssignAgentRequest,
-    BindTaskActorRequest, CommentIssueForm, CommentIssueRequest, CreateAccountRequest,
-    CreateInspectionRequest, CreateIssueRequest, CreateMergeRequestForm, CreateMergeRequestRequest,
+    AddMemberForm, AddMemberRequest, AgentListQuery, AssignAgentRequest, BindTaskActorRequest,
+    CommentIssueForm, CommentIssueRequest, CreateAccountForm, CreateAccountRequest,
+    CreateInspectionRequest, CreateIssueForm, CreateIssueRequest, CreateMergeRequestRequest,
     CreateProjectRequest, CreateTriggerRequest, CreateWorkflowRequest, DeleteArcheBranchRequest,
     FollowUpTaskRequest, IssueListQuery, IssueTransitionForm, LoginForm, LoginQuery, LoginRequest,
     LoginResponse, MemberRoleForm, MergeRequestCommentForm, MergeRequestOperationForm,
-    NewAccountForm, NewInspectionForm, NewIssueForm, NewProjectForm, NewTriggerForm,
-    NewWorkflowForm, PageQuery, ProjectUpdateForm, PublishWorkflowForm, RenameWorkflowForm,
-    RenameWorkflowRequest, SaveDraftRequest, SelectProjectForm, SetMemberIdentityRequest,
-    SetMemberRoleRequest, SetupAdminForm, SetupLoginForm, SpawnChildTasksRequest,
-    TaskCommentRequest, TaskListQuery, TaskOperationForm, TaskOperationRequest,
-    TransitionIssueRequest, TriageIssueRequest, UpdateAccountRequest, UpdateProjectRequest,
-    UpdateTriggerRequest, ValidateWorkflowRequest,
+    NewInspectionForm, NewProjectForm, NewTriggerForm, NewWorkflowForm, PageQuery,
+    ProjectUpdateForm, PublishWorkflowForm, RenameWorkflowForm, RenameWorkflowRequest,
+    SaveDraftRequest, SelectProjectForm, SetMemberIdentityRequest, SetMemberRoleRequest,
+    SetupAdminForm, SetupLoginForm, SpawnChildTasksRequest, TaskCommentRequest, TaskListQuery,
+    TaskOperationForm, TaskOperationRequest, TransitionIssueRequest, TriageIssueRequest,
+    UpdateAccountForm, UpdateAccountRequest, UpdateProjectRequest, UpdateTriggerRequest,
+    ValidateWorkflowRequest,
 };
 use crate::error::workflow_error;
 use axum::Form;
@@ -1014,7 +1014,7 @@ pub async fn accounts_index(State(state): State<AppState>, headers: HeaderMap) -
 pub async fn create_account_form(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Form(form): Form<NewAccountForm>,
+    Form(form): Form<CreateAccountForm>,
 ) -> Response {
     let session = match auth::web_account_session(&state, &headers).await {
         Ok(session) => session,
@@ -1086,7 +1086,7 @@ pub async fn update_account_form(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path(id): Path<Uuid>,
-    Form(form): Form<AccountUpdateForm>,
+    Form(form): Form<UpdateAccountForm>,
 ) -> Response {
     let session = match auth::web_account_session(&state, &headers).await {
         Ok(session) => session,
@@ -1619,7 +1619,7 @@ pub async fn create_merge_request_form(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path(id): Path<Uuid>,
-    Form(form): Form<CreateMergeRequestForm>,
+    Form(form): Form<CreateMergeRequestRequest>,
 ) -> Response {
     let session = match auth::web_account_session(&state, &headers).await {
         Ok(session) => session,
@@ -2613,7 +2613,7 @@ fn member_infos(detail: &ProjectDetail) -> Vec<MemberInfo> {
 }
 
 // ---------------------------------------------------------------------------
-// Issues
+// Triggers and inspections
 // ---------------------------------------------------------------------------
 
 pub async fn list_triggers(
@@ -2973,6 +2973,10 @@ pub async fn create_inspection(
     Ok((StatusCode::CREATED, Json(task)))
 }
 
+// ---------------------------------------------------------------------------
+// Issues
+// ---------------------------------------------------------------------------
+
 pub async fn create_issue(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -3211,7 +3215,7 @@ pub async fn new_issue_form(State(state): State<AppState>, headers: HeaderMap) -
 pub async fn create_issue_form(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Form(form): Form<NewIssueForm>,
+    Form(form): Form<CreateIssueForm>,
 ) -> Response {
     let session = match auth::web_session(&state, &headers).await {
         Ok(session) => session,
@@ -4742,6 +4746,10 @@ async fn workflow_form_error(
     *response.status_mut() = StatusCode::UNPROCESSABLE_ENTITY;
     response
 }
+
+// ---------------------------------------------------------------------------
+// Git merge requests
+// ---------------------------------------------------------------------------
 
 #[derive(Debug, serde::Deserialize)]
 pub struct CreateGitMergeRequestRequest {

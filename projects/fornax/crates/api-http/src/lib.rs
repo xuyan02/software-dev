@@ -1,13 +1,23 @@
+//! The HTTP surface: the JSON API, the console pages and the router that wires them.
+//!
+//! # What is public
+//!
+//! The public contract is what this crate root re-exports plus the five modules it declares
+//! (`arche`, `auth`, `code`, `dto`, `error`); every other item is an implementation detail.
+//!
+//! - [`ArcheAccess`], [`CodeAccess`], [`ApiError`]
+//! - [`AppState`], [`EditorAssets`], [`ProjectGitImport`], [`ProjectGitImportStatus`],
+//!   [`ProjectPurger`], [`SetupState`]
+//!
+//! `routes` is private and its handlers are reached through [`router`].
 pub mod arche;
 pub mod auth;
 pub mod code;
 pub mod dto;
 pub mod error;
-// `routes` is private and its handlers are reached through the router: `dead_code` stays on
-// for the module, because a handler that is implemented but never registered - or a helper
-// whose last caller went away - is exactly what the router cannot check and a blanket
-// `#[allow(dead_code)]` would hide. Only the four types the crate re-exports below are its
-// public surface.
+// `dead_code` stays on for `routes`: a handler that is implemented but never registered - or a
+// helper whose last caller went away - is exactly what the router cannot check and a blanket
+// `#[allow(dead_code)]` would hide.
 mod routes;
 
 pub use arche::ArcheAccess;
@@ -368,7 +378,7 @@ pub fn router(state: AppState) -> Router {
         )
         .route(
             "/api/v1/projects/{project}/triggers/{trigger_id}",
-            axum::routing::patch(routes::update_trigger).delete(routes::delete_trigger),
+            patch(routes::update_trigger).delete(routes::delete_trigger),
         )
         .route(
             "/api/v1/projects/{project}/triggers/{trigger_id}/run",

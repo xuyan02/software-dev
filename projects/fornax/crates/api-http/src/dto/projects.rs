@@ -8,10 +8,6 @@ use fornax_app::{
 };
 use fornax_domain::{CapsuleProfile, ProjectRole, ProjectStatus, WorkflowId};
 use serde::Deserialize;
-// ---------------------------------------------------------------------------
-// Projects
-// ---------------------------------------------------------------------------
-
 #[derive(Debug, Deserialize)]
 pub struct CreateProjectRequest {
     pub name: String,
@@ -115,6 +111,7 @@ impl SetMemberRoleRequest {
 pub struct SetMemberIdentityRequest {
     pub enabled: bool,
 }
+
 impl SetMemberIdentityRequest {
     pub fn into_command(self, project_id: uuid::Uuid, identity: String) -> SetMemberIdentity {
         SetMemberIdentity {

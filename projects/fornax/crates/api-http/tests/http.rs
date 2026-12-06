@@ -1,4 +1,10 @@
-//! End-to-end HTTP tests for authentication, project isolation and roles.
+//! End-to-end tests that run the real router against the in-memory adapters.
+//!
+//! Covers authentication/session cookies and first-run setup, project isolation and roles, the
+//! console pages (accounts, projects, workflows drafts and publishing, triggers and
+//! inspections, agents, tasks, issues and their triage, quality, code review), the JSON API
+//! behind those pages, the editor static assets and their 503 fallback, and project
+//! deletion/archiving.
 
 use axum::Router;
 use axum::body::Body;

@@ -5,13 +5,10 @@ use super::text::*;
 
 use fornax_app::{CommentIssue, CreateIssue, TransitionIssue};
 use fornax_domain::{
-    Actor, IssueKind, IssuePool, IssueSeverity, IssueSource, IssueSourceKind, IssueStatus,
+    Actor, IssueClassification, IssueConfidence, IssueKind, IssuePool, IssueSeverity, IssueSource,
+    IssueSourceKind, IssueStatus, IssueTriage,
 };
 use serde::Deserialize;
-
-// ---------------------------------------------------------------------------
-// Issues
-// ---------------------------------------------------------------------------
 
 #[derive(Debug, Deserialize)]
 pub struct CreateIssueRequest {
@@ -63,20 +60,19 @@ impl CreateIssueRequest {
             expected: self.expected,
             actual: self.actual,
             pool: self.pool,
-            assignee: self.assignee.map(IssueAssignee::from_handle),
+            assignee: self.assignee.map(assignee_actor),
             impact: self.impact,
         }
     }
 }
 
-/// The create/update inputs name an assignee by account handle; the aggregate
-/// stores the actor it resolves to.
-struct IssueAssignee;
-
-impl IssueAssignee {
-    fn from_handle(handle: String) -> fornax_domain::Actor {
-        fornax_domain::Actor::human(handle)
-    }
+/// The create inputs name an assignee by account handle and the aggregate stores an actor.
+///
+/// This only wraps the handle as the actor id (`Actor::Human.name` stays `None`); it does not
+/// look the account up, so the display name is not carried - unlike `Account::actor()`, which
+/// fills it in.
+fn assignee_actor(handle: String) -> Actor {
+    Actor::human(handle)
 }
 
 #[derive(Debug, Deserialize)]
@@ -116,7 +112,7 @@ pub struct TransitionIssueRequest {
     #[serde(default)]
     pub duplicate_of: Option<uuid::Uuid>,
     #[serde(default)]
-    pub pool: Option<fornax_domain::IssuePool>,
+    pub pool: Option<IssuePool>,
 }
 
 impl TransitionIssueRequest {
@@ -135,6 +131,28 @@ impl TransitionIssueRequest {
             resolution: self.resolution,
             duplicate_of: self.duplicate_of,
             pool: self.pool,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct TriageIssueRequest {
+    pub classification: IssueClassification,
+    pub root_cause: String,
+    pub confidence: IssueConfidence,
+    pub decision: String,
+    #[serde(default)]
+    pub notes: Option<String>,
+}
+
+impl TriageIssueRequest {
+    pub fn into_triage(self) -> IssueTriage {
+        IssueTriage {
+            classification: self.classification,
+            root_cause: self.root_cause,
+            confidence: self.confidence,
+            decision: self.decision,
+            notes: self.notes,
         }
     }
 }
@@ -171,7 +189,7 @@ pub struct IssueListQuery {
 
 /// HTML form submission for creating an issue from the web console.
 #[derive(Debug, Clone, Deserialize)]
-pub struct NewIssueForm {
+pub struct CreateIssueForm {
     #[serde(default)]
     pub title: String,
     #[serde(default)]
@@ -204,7 +222,7 @@ pub struct NewIssueForm {
     pub impact: String,
 }
 
-impl NewIssueForm {
+impl CreateIssueForm {
     pub fn values(&self) -> fornax_web::IssueFormValues {
         fornax_web::IssueFormValues {
             title: self.title.clone(),
@@ -235,14 +253,14 @@ impl NewIssueForm {
             },
             severity: parse_issue_severity(&self.severity),
             area: optional_text(&self.area),
-            labels: lines(&self.labels),
+            labels: trimmed_nonempty_lines(&self.labels),
             environment: optional_text(&self.environment),
-            affected_versions: lines(&self.affected_versions),
+            affected_versions: trimmed_nonempty_lines(&self.affected_versions),
             reproduction: optional_text(&self.reproduction),
             expected: optional_text(&self.expected),
             actual: optional_text(&self.actual),
             pool: None,
-            assignee: optional_text(&self.assignee).map(IssueAssignee::from_handle),
+            assignee: optional_text(&self.assignee).map(assignee_actor),
             impact: optional_text(&self.impact),
         }
     }
@@ -302,10 +320,9 @@ impl IssueTransitionForm {
             .transpose()
             .map_err(|_| "重复的目标议题 ID 不是合法 UUID".to_string())?;
         let pool = match optional_text(&self.pool) {
-            Some(value) => Some(
-                fornax_domain::IssuePool::parse(&value)
-                    .ok_or_else(|| format!("未知的工作池 {value}"))?,
-            ),
+            Some(value) => {
+                Some(IssuePool::parse(&value).ok_or_else(|| format!("未知的工作池 {value}"))?)
+            }
             None => None,
         };
         Ok(TransitionIssue {

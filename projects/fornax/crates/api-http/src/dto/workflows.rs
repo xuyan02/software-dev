@@ -5,9 +5,6 @@ use super::text::*;
 use fornax_app::{CreateWorkflow, RenameWorkflow, SaveWorkflowDraft, WorkflowScope};
 use fornax_domain::{WorkflowBody, WorkflowId, WorkflowVersionRef};
 use serde::Deserialize;
-// ---------------------------------------------------------------------------
-// Workflows
-// ---------------------------------------------------------------------------
 
 #[derive(Debug, Deserialize)]
 pub struct CreateWorkflowRequest {
@@ -53,8 +50,11 @@ pub struct ValidateWorkflowRequest {
     pub body: WorkflowBody,
 }
 
-/// HTML form for creating an account workflow, optionally copied from a
-/// platform version selected as `workflow_id@version`.
+/// HTML form for creating a workflow, optionally copied from a platform
+/// version selected as `workflow_id@version`.
+///
+/// `scope` is `"platform"` for a platform workflow and anything else (including the empty
+/// default) for an account workflow.
 #[derive(Debug, Clone, Deserialize, Default)]
 pub struct NewWorkflowForm {
     #[serde(default)]
@@ -87,6 +87,10 @@ pub struct PublishWorkflowForm {
     pub revision: String,
 }
 
+/// Map the form's `scope` value: `"platform"` becomes `Platform`, everything else `Account`.
+///
+/// This is the one place in the module that accepts a wrong input instead of reporting it,
+/// because the form's select always submits one of the two.
 pub fn parse_workflow_scope(value: Option<&str>) -> WorkflowScope {
     match value {
         Some("platform") => WorkflowScope::Platform,

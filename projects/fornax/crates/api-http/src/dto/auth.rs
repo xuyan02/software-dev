@@ -1,10 +1,6 @@
 //! Sign-in, setup and the inspection/trigger forms.
 
-use fornax_domain::{IssueClassification, IssueConfidence, IssueTriage};
 use serde::{Deserialize, Serialize};
-// ---------------------------------------------------------------------------
-// Authentication
-// ---------------------------------------------------------------------------
 
 #[derive(Debug, Deserialize)]
 pub struct NewInspectionForm {
@@ -61,28 +57,6 @@ pub struct NewTriggerForm {
     pub schedule: String,
     #[serde(default)]
     pub scope: String,
-}
-
-#[derive(Debug, Deserialize)]
-pub struct TriageIssueRequest {
-    pub classification: IssueClassification,
-    pub root_cause: String,
-    pub confidence: IssueConfidence,
-    pub decision: String,
-    #[serde(default)]
-    pub notes: Option<String>,
-}
-
-impl TriageIssueRequest {
-    pub fn into_triage(self) -> IssueTriage {
-        IssueTriage {
-            classification: self.classification,
-            root_cause: self.root_cause,
-            confidence: self.confidence,
-            decision: self.decision,
-            notes: self.notes,
-        }
-    }
 }
 
 #[derive(Debug, Deserialize)]

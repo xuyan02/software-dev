@@ -4,6 +4,17 @@ use axum::response::{IntoResponse, Response};
 use fornax_app::{RepoError, ServiceError};
 use serde_json::{Value, json};
 
+/// The error type the JSON API answers with.
+///
+/// The wire shape is `{"error": {"code": "...", "message": "...", ...details}}`: `code` and
+/// `message` are always present, and every key of `details` (see [`ApiError::with_details`]) is
+/// flattened into that same object rather than nested under a `details` key. Calls that pass
+/// details must therefore not use `code` or `message` as a key - they would overwrite the two
+/// stable fields.
+///
+/// [`ApiError::internal`] is the exception to "the message is the response": an unexpected
+/// failure keeps the fixed `internal_error` code and a fixed summary, and the real error text
+/// only goes to the log.
 #[derive(Debug)]
 pub struct ApiError {
     pub status: StatusCode,
