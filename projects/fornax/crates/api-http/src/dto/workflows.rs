@@ -56,7 +56,7 @@ pub struct ValidateWorkflowRequest {
 /// `scope` is `"platform"` for a platform workflow and anything else (including the empty
 /// default) for an account workflow.
 #[derive(Debug, Clone, Deserialize, Default)]
-pub struct NewWorkflowForm {
+pub struct CreateWorkflowForm {
     #[serde(default)]
     pub title: String,
     #[serde(default)]
@@ -65,7 +65,7 @@ pub struct NewWorkflowForm {
     pub copy_from: String,
 }
 
-impl NewWorkflowForm {
+impl CreateWorkflowForm {
     pub fn into_command(self) -> CreateWorkflow {
         CreateWorkflow {
             title: self.title.trim().to_string(),

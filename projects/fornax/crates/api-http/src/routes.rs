@@ -3,16 +3,16 @@ use crate::auth::{self, ApiSession, SessionPermissions, WebAccountSession, WebSe
 use crate::dto::{
     AddMemberForm, AddMemberRequest, AgentListQuery, AssignAgentRequest, BindTaskActorRequest,
     CommentIssueForm, CommentIssueRequest, CreateAccountForm, CreateAccountRequest,
-    CreateInspectionRequest, CreateIssueForm, CreateIssueRequest, CreateMergeRequestRequest,
-    CreateProjectRequest, CreateTriggerRequest, CreateWorkflowRequest, DeleteArcheBranchRequest,
+    CreateInspectionForm, CreateInspectionRequest, CreateIssueForm, CreateIssueRequest,
+    CreateMergeRequestRequest, CreateProjectForm, CreateProjectRequest, CreateTriggerForm,
+    CreateTriggerRequest, CreateWorkflowForm, CreateWorkflowRequest, DeleteArcheBranchRequest,
     FollowUpTaskRequest, IssueListQuery, IssueTransitionForm, LoginForm, LoginQuery, LoginRequest,
-    LoginResponse, MemberRoleForm, MergeRequestCommentForm, MergeRequestOperationForm,
-    NewInspectionForm, NewProjectForm, NewTriggerForm, NewWorkflowForm, PageQuery,
-    ProjectUpdateForm, PublishWorkflowForm, RenameWorkflowForm, RenameWorkflowRequest,
-    SaveDraftRequest, SelectProjectForm, SetMemberIdentityRequest, SetMemberRoleRequest,
-    SetupAdminForm, SetupLoginForm, SpawnChildTasksRequest, TaskCommentRequest, TaskListQuery,
-    TaskOperationForm, TaskOperationRequest, TransitionIssueRequest, TriageIssueRequest,
-    UpdateAccountForm, UpdateAccountRequest, UpdateProjectRequest, UpdateTriggerRequest,
+    LoginResponse, MemberRoleForm, MergeRequestCommentForm, MergeRequestOperationForm, PageQuery,
+    PublishWorkflowForm, RenameWorkflowForm, RenameWorkflowRequest, SaveDraftRequest,
+    SelectProjectForm, SetMemberIdentityRequest, SetMemberRoleRequest, SetupAdminForm,
+    SetupLoginForm, SpawnChildTasksRequest, TaskCommentRequest, TaskListQuery, TaskOperationForm,
+    TaskOperationRequest, TransitionIssueRequest, TriageIssueRequest, UpdateAccountForm,
+    UpdateAccountRequest, UpdateProjectForm, UpdateProjectRequest, UpdateTriggerRequest,
     ValidateWorkflowRequest,
 };
 use crate::error::workflow_error;
@@ -1199,7 +1199,7 @@ pub async fn projects_index(State(state): State<AppState>, headers: HeaderMap) -
 pub async fn create_project_form(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Form(form): Form<NewProjectForm>,
+    Form(form): Form<CreateProjectForm>,
 ) -> Response {
     let session = match auth::web_account_session(&state, &headers).await {
         Ok(session) => session,
@@ -2077,7 +2077,7 @@ pub async fn update_project_form(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path(id): Path<Uuid>,
-    Form(form): Form<ProjectUpdateForm>,
+    Form(form): Form<UpdateProjectForm>,
 ) -> Response {
     let session = match auth::web_session(&state, &headers).await {
         Ok(session) => session,
@@ -2725,7 +2725,7 @@ pub async fn create_trigger_form(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path(project_id): Path<Uuid>,
-    Form(form): Form<NewTriggerForm>,
+    Form(form): Form<CreateTriggerForm>,
 ) -> Response {
     let session = match auth::web_session(&state, &headers).await {
         Ok(session) => session,
@@ -2853,7 +2853,7 @@ pub async fn create_inspection_form(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path(project_id): Path<Uuid>,
-    Form(form): Form<NewInspectionForm>,
+    Form(form): Form<CreateInspectionForm>,
 ) -> Response {
     let session = match auth::web_session(&state, &headers).await {
         Ok(session) => session,
@@ -3558,7 +3558,7 @@ pub async fn send_task_operation_form(
         .unwrap_or(false);
     if operation_name == fornax_domain::ARCHE_MERGE_OPERATION {
         if !has_merge_request {
-            return auth::web_forbidden("设计空间修改必须先创建合并请求，才能合并。");
+            return auth::web_forbidden("Arche 仓库的修改必须先创建合并请求，才能合并。");
         }
         return auth::web_forbidden(
             "这个任务有关联的合并请求，请从合并请求页面批准并合并，不能直接推进任务。",
@@ -4618,7 +4618,7 @@ pub async fn workflows_index(State(state): State<AppState>, headers: HeaderMap) 
 pub async fn create_workflow_form(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Form(form): Form<NewWorkflowForm>,
+    Form(form): Form<CreateWorkflowForm>,
 ) -> Response {
     let session = match auth::web_account_session(&state, &headers).await {
         Ok(session) => session,

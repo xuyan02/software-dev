@@ -123,7 +123,7 @@ impl SetMemberIdentityRequest {
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
-pub struct NewProjectForm {
+pub struct CreateProjectForm {
     #[serde(default)]
     pub name: String,
     #[serde(default)]
@@ -136,7 +136,7 @@ pub struct NewProjectForm {
     pub root_workflow_id: String,
 }
 
-impl NewProjectForm {
+impl CreateProjectForm {
     pub fn into_command(self) -> CreateProject {
         CreateProject {
             name: self.name.trim().to_string(),
@@ -149,7 +149,7 @@ impl NewProjectForm {
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
-pub struct ProjectUpdateForm {
+pub struct UpdateProjectForm {
     #[serde(default)]
     pub name: String,
     #[serde(default)]
@@ -171,7 +171,7 @@ pub struct ProjectUpdateForm {
     pub git_repository: String,
 }
 
-impl ProjectUpdateForm {
+impl UpdateProjectForm {
     pub fn into_command(self, id: uuid::Uuid) -> UpdateProject {
         UpdateProject {
             id,

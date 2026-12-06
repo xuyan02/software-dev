@@ -568,7 +568,7 @@ pub(super) fn image(path: &Path, hash: &str) -> Result<(String, Vec<u8>), String
 pub(super) fn detail(path: &Path, hash: &str, branch: &str) -> Result<ArcheDetail, String> {
     let repo = open(path)?;
     let Some((head, commit)) = commit_of(&repo, branch)? else {
-        return Err("设计空间分支还没有提交".to_string());
+        return Err("Arche 仓库分支还没有提交".to_string());
     };
     let graph = graph(path, &repo, &head, &commit)?;
     let found = graph
@@ -638,7 +638,7 @@ pub(super) fn section(
 ) -> Result<String, String> {
     let repo = open(path)?;
     let Some((head, commit)) = commit_of(&repo, branch)? else {
-        return Err("设计空间分支还没有提交".to_string());
+        return Err("Arche 仓库分支还没有提交".to_string());
     };
     let graph = graph(path, &repo, &head, &commit)?;
     let found = graph
@@ -835,7 +835,7 @@ pub(super) fn source(
 ) -> Result<ArcheSource, String> {
     let repo = open(path)?;
     let Some((head, commit)) = commit_of(&repo, branch)? else {
-        return Err("设计空间分支还没有提交".to_string());
+        return Err("Arche 仓库分支还没有提交".to_string());
     };
     let graph = graph(path, &repo, &head, &commit)?;
     let found = graph
@@ -846,7 +846,7 @@ pub(super) fn source(
     }
     let git_commit = graph
         .source_commit
-        .ok_or_else(|| "该设计空间还没有绑定源码提交".to_string())?
+        .ok_or_else(|| "该 Arche 仓库还没有绑定源码提交".to_string())?
         .to_hex();
     let worktree = access.ensure_source(project, &git_commit)?;
     let text = read_blob(&worktree, &git_commit, &found.path)?;

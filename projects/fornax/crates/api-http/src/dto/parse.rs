@@ -7,7 +7,7 @@
 //!
 //! The strict counterpart is `dto/tasks.rs`, which parses `TaskState`/`TaskDispatchState` through
 //! `FromStr` and propagates the error, so a bad value there fails the request. Not every
-//! `FromStr` use is strict: `dto/projects.rs`'s `ProjectUpdateForm` calls `.parse().ok()` on
+//! `FromStr` use is strict: `dto/projects.rs`'s `UpdateProjectForm` calls `.parse().ok()` on
 //! `test_capsule`/`development_concurrency`, so a bad value there is dropped like the tolerant
 //! mappings here. `parse_workflow_scope` and `parse_version_ref` (`dto/workflows.rs`) are the
 //! same kind of tolerant mapping; they live next to the workflow forms that use them.

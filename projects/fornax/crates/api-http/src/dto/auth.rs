@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Deserialize)]
-pub struct NewInspectionForm {
+pub struct CreateInspectionForm {
     pub kind: String,
     #[serde(default)]
     pub scope: String,
@@ -51,7 +51,7 @@ pub struct UpdateTriggerRequest {
 }
 
 #[derive(Debug, Deserialize)]
-pub struct NewTriggerForm {
+pub struct CreateTriggerForm {
     pub name: String,
     pub workflow_id: String,
     pub schedule: String,
