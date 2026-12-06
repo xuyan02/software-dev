@@ -12,8 +12,9 @@
 # link in a chain: `plain` writes the edge as `dep.workspace = true`, `target` writes it inside
 # `[target.'cfg(unix)'.dependencies]`, and `table` writes it as `[dependencies.dep]`. Each fixture
 # is a three-member workspace whose `app` depends on `dep` and cannot reach `other`, and each is
-# run twice, with `app` always denying `other` (a layer may not name an entry it can reach, so
-# that one has to stay):
+# run twice, with `app` always denying `other`: `other` is unreachable, and a layer must name every
+# member it cannot reach, so it stays denied; naming a member the layer *can* reach is an error as
+# well, so a reader that invents an edge to `other` fails too:
 #
 #   - `dep` denied by `app` -> exit 1 and `layer app denies dep` (the edge was read, and the
 #     layer list was compared against it);
@@ -23,8 +24,8 @@
 #
 # The fixtures are temporary directories with hand-written manifests: no dependency is resolved,
 # no lock file is read. This script and the check it runs need `bash`, `awk`, `sort`, `mktemp`,
-# `mkdir`, `cat` and `rm`; `scripts/check-all.sh` points here instead of repeating a list that can
-# drift. The fixtures are removed on exit.
+# `mkdir`, `cat`, `rm` and `dirname`; `scripts/check-all.sh` points here instead of repeating a
+# list that can drift. The fixtures are removed on exit.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"

@@ -143,9 +143,10 @@ is_member() {
 # The list is also the boundary: a legal shape that is not on it is still lost silently, so
 # `scripts/check-all.sh`'s "a hole in a shape it reads fails here instead of leaving the lists
 # green" holds for the enumerated shapes only. `scripts/check-deny-coverage-selftest.sh` covers
-# the first shapes of the list, one fixture per shape; adding a shape here is a reader change plus
-# a fixture and its `deny` case in that self-test, and, when the shape renames a package, a
-# `[workspace.dependencies]` entry in the fixture's root manifest for the inherited form.
+# three of the shapes on it (plain, target-scoped and table-form), one fixture per shape; adding a
+# shape here is a reader change plus a fixture and its `deny` case in that self-test, and, when the
+# shape renames a package, a `[workspace.dependencies]` entry in the fixture's root manifest for
+# the inherited form.
 #
 # So the header is split on `.` outside quotes (the target scopes are quoted keys that may
 # themselves contain dots), each segment is stripped of spaces and quotes, and a segment named
