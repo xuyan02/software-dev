@@ -7,7 +7,7 @@ interaction-date-range-picker
     公共字段 --name / --parent / --position / --note / --display-name 与公共写法见 `arche help interaction`。
     --label          字段标签，必填
     --format         日期格式，例如 `YYYY-MM-DD`，必填
-    --required       是否必填；不填默认 false
+    --required       是否必填；省略时记录里是 `null`，不是 false；要表达 false 必须写 `--required false`
     --validation     范围规则和错误提示
 
   宿主：

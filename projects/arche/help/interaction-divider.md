@@ -5,7 +5,8 @@ interaction-divider
 
   字段：
     公共字段 --name / --parent / --position / --note / --display-name 与公共写法见 `arche help interaction`。
-    --orientation    horizontal 或 vertical；不填默认 horizontal
+    --orientation    horizontal 或 vertical；省略时记录里是 `null`（不是 horizontal），
+                     要表示水平必须显式写 `--orientation horizontal`
 
   宿主：
     page、panel、dialog、menu 或 notification。

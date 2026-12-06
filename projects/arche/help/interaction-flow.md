@@ -65,8 +65,8 @@ elements  Vec<ObjectHash>
         列 Flow、FlowDirectory、Root、System 等结构对象。
   约束：
     - 至少一项。
-    - 至少包含一个非容器交互对象，例如按钮、输入框、表格、command、mode。
-    - Page、Panel、Dialog、Menu、Notification、Tooltip 可以列，但不能代替具体元素。
+    - 至少包含一个非容器基础元素，例如按钮、输入框、表格、command、mode。
+    - page、panel、dialog、menu、notification、tooltip 可以列，但不能代替具体元素。
     - 所有引用必须属于同一交互系统。
     - 不在 elements 中的页面和元素，不作为这个 Flow 的实际交互对象。
 
@@ -159,7 +159,7 @@ qname 示例：
     - elements 引用存在且属于本 Flow 的交互系统：Flow 自己的 qname 在 interaction/flow 下，
       所属系统由 function 的 RequirementSystem 决定（该系统对应的 InteractionSystem 的
       requirement_system 字段），elements 必须落在同一个系统里。
-      这一条只在能推导出系统时生效：Flow 的 function 属于一个**没有对应 InteractionSystem**
+      这一条只在能推导出系统时生效：Flow 的 function 属于一个没有对应 InteractionSystem
       的需求系统时（交互侧还没建这个系统），跨系统引用不会被报出来。
     - description 非空
     - Flow 和 FlowDirectory 不形成循环

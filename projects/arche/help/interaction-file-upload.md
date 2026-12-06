@@ -9,8 +9,8 @@ interaction-file-upload
     --accept      允许的文件类型；可重复，更新时整表替换（不是追加），要保留的
                   类型必须一起给出
     --max-size    单文件大小上限，字节
-    --multiple    是否允许多文件；不填默认 false
-    --required    是否必填；省略时记录里是 `null`（没有消费者把 null 当 false）
+    --multiple    是否允许多文件；省略时记录里是 `null`，不是 false；要表达 false 必须写 `--multiple false`
+    --required    是否必填；省略时记录里是 `null`，不是 false；要表达 false 必须写 `--required false`
 
   宿主：
     page、panel、dialog 或 menu。

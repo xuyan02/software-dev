@@ -89,11 +89,11 @@ qname 的生成规则：
 | 命名子对象 | `<parent-qname>/<name>` |
 | 字段容器（字段本身） | `<owner-qname>/<field>` |
 | 无名对象（列表项、Part） | `<parent-qname>/<8 位随机 name>` |
-| 方法 | `<parent-qname>/<name>`，`name` 是规范化 prototype 文本 |
+| 方法 | `<parent-qname>/<prototype>`，`prototype` 是原型文本，原样保存 |
 
 object hash 是类型 tag、对象版本、`qname`、`name`、`parent` 和其他字段的 SHA-256；引用位置直接使用字段中的 ObjectHash。object hash 是对象记录的键，不从记录字节推导。
 
-无名对象在创建时可以传入 name；不传时生成 8 位十六进制随机 name。qname 为 `<parent-qname>/<name>`，不再包含字段前缀和 `#`。name 和 qname 不依赖对象内容，内容变化不会改变它们。不再使用 `.N` 顺序号，也不保存分配计数器。
+无名对象在创建时可以传入 name；不传时生成 8 位十六进制随机 name。qname 为 `<parent-qname>/<name>`，不带字段前缀；方法见上表，用原型文本本身，没有 `#` 段。name 和 qname 不依赖对象内容，内容变化不会改变它们。不再使用 `.N` 顺序号，也不保存分配计数器。
 
 示例：
 
@@ -285,9 +285,13 @@ pub modules: ObjectHash,  // ObjectList
 pub layers: ObjectHash,   // ObjectList
 ```
 
-- `member`、`module`、`layer` 都是 `ObjectList`；
-- `ObjectList` 自己存 `owner` 和 `items`，不存字段名；
+- `members`、`modules`、`layers` 都是 `ObjectList`；
+- `ObjectList` 用 `parent` 存所有者，自己只有 `items`，不存字段名；
 - 字段名由父对象 schema 决定，qname 为 `<owner>/<field>`。
+
+同一类结构列表的字段名沿用实现：`TechnicalClass`、`TechnicalStruct` 叫 `method`（单数），
+`TechnicalInterface`、`TechnicalMixin` 叫 `methods`（复数）；两者都是
+`ObjectList<TechnicalMethod>`。它们是结构字段，由创建方法与结构归属维护，`--json` 不能写。
 
 只有 `TechnicalSystem` 同时具备 `members`、`modules`、`layers` 三个结构列表。`TechnicalModule` 有 `members`、`dependencies`、`constants`、`variables`，没有 `modules`/`layers`；`TechnicalLayer` 有 `members`、`dependencies`、`position`。即模块和层都只能挂在技术系统下，不能互相嵌套。
 
@@ -328,14 +332,16 @@ pub struct TechnicalRoot {
 ```rust
 pub struct Root {
     pub qname: SymbolHash,
+    pub name: SymbolHash,
     pub source_commit: GitCommit,
-    pub technical: ObjectHash,
-    pub requirement: ObjectHash,
-    pub concept: ObjectHash,
+    pub technical: ObjectHash,   // TechnicalRoot
+    pub requirement: ObjectHash, // RequirementRoot
+    pub concept: ObjectHash,     // ConceptDirectory
+    pub interaction: ObjectHash, // InteractionRoot
 }
 ```
 
-`Root` 绑定源码 commit 和三个空间根的对象 hash；评论通过独立评论列表引用，不属于任何目标对象。对象字段指向其他对象时保存对方的 `ObjectHash`，qname → object hash 的对应由提交中的快照保存。
+`Root` 绑定源码 commit 和四个空间根的对象 hash（`interaction` 是必填字段）；评论通过独立评论列表引用，不属于任何目标对象。对象字段指向其他对象时保存对方的 `ObjectHash`，qname → object hash 的对应由提交中的快照保存。
 
 ### 6.3 TechnicalSystem / TechnicalModule / TechnicalLayer
 
@@ -490,7 +496,7 @@ pub struct TechnicalEnumValue {
 }
 ```
 
-枚举没有 `method`、`types`、`part`；枚举值由 `TechnicalEnumValue` 表示，不记录依赖。
+枚举没有 `method`、`types`、`parts`；枚举值由 `TechnicalEnumValue` 表示，不记录依赖。
 
 ### 6.7 TechnicalInterface
 
@@ -517,8 +523,8 @@ pub struct TechnicalInterface {
 
 ```rust
 pub struct TechnicalMethod {
-    pub qname: SymbolHash,       // parent/<name#hash8>
-    pub name: SymbolHash,        // <simple-name>#<hash8>
+    pub qname: SymbolHash,       // parent/<prototype>
+    pub name: SymbolHash,        // prototype 原文
     pub parent: SymbolHash,      // class/interface/mixin
     pub source: SourceSpan,
     pub is_static: bool,
@@ -549,7 +555,7 @@ pub struct TechnicalFunction {
 }
 ```
 
-方法没有 `signature` 和 `prototype` 字段。创建方法时用规范原型文本计算 `name` 和 qname，文本不保存；原型可以从 `arguments`、`return_value` 和修饰符重建。规范原型不包含 `pub`、`public`、`private`、`protected`、`internal` 等可见性修饰符，但保留 `async`、`static` 等修饰符。签名变化就是新方法。
+方法没有 `signature` 和 `prototype` 字段。创建方法时用 `--prototype` 传入的文本原样构成 `name` 和 qname（没有 `#` 段，也没有规范化步骤），文本不保存；原型可以从 `arguments`、`return_value` 和修饰符重建。传入的原型文本不包含 `pub`、`public`、`private`、`protected`、`internal` 等可见性修饰符，但保留 `async`、`static` 等修饰符。签名变化就是新方法。
 
 ### 6.9 TechnicalMixin
 
@@ -902,7 +908,7 @@ pub struct RequirementRoot {
 
 ### 9.2 RequirementUser
 
-格式版本为 2。需求用户是为了产品设计研究而设定的假想使用者（persona），不是
+格式版本为 3。需求用户是为了产品设计研究而设定的假想使用者（persona），不是
 真实人物，也不是系统账号；禁止使用真实人物的姓名、年龄、身份或其他可识别信息。
 `name` 由智能体按用户角色命名，例如 `project-sponsor`、`warehouse-admin`，不再是
 随机 key；qname 为 `requirement/user/<name>`。`display_name` 保存假想角色的姓名
@@ -922,8 +928,11 @@ pub struct RequirementRoot {
 用户划分遵循两条原则：产品中角色不同的人是不同用户；同一角色下因偏好或状况不同
 而产生对产品有意义的差异化行为的人，也是不同用户。每一种用户类型设计一个用户，
 根据类型特征设计人物，并按产品定位为每个用户标定 `priority`（`core`、`primary`、
-`secondary`、`peripheral`）。优先级用于指导故事和交互设计：核心用户的需求优先
-满足，核心用户的操作路径尽量短。
+`secondary`、`peripheral`）。`priority` 底层存为 `u8`：1 `core`、2 `primary`、
+3 `secondary`、4 `peripheral`；命令层和展示层使用名称，也接受中文标签（核心用户、
+主要用户、次要用户、边缘用户）；数字只用于向后兼容，不属于文档化接口。
+
+优先级用于指导故事和交互设计：核心用户的需求优先满足，核心用户的操作路径尽量短。
 
 每条 `needs` 必须被该用户参与的一组故事完备覆盖，而不是只被一个故事覆盖；故事
 集合要解决需求前、进行中和完成后的各种问题并形成闭环。
@@ -933,7 +942,7 @@ pub struct RequirementRoot {
 
 ### 9.3 RequirementStory
 
-对象名称是故事名称。格式版本为 3。
+对象名称是故事名称。格式版本为 4。
 
 | 字段 | 目标类型 | 说明 |
 |---|---|---|
@@ -1007,7 +1016,7 @@ v1 的 `core_concept`、`included_concepts`、`concept_relations`、`boundary` �
 
 ### 9.6 RequirementFunction
 
-格式版本为 2。功能是系统能力的最基本单位；每执行一次功能，形成一次完整的用户与
+格式版本为 7。功能是系统能力的最基本单位；每执行一次功能，形成一次完整的用户与
 系统之间的信息流动。按发起者和流向分为四类：
 
 - 操作：用户发起，用户 → 系统；
@@ -1544,7 +1553,8 @@ footer: "PIX2" + version + index offset (u64) + entry count (u32)
 - `source checkout` 更新源码 HEAD；
 - `source sync` 对齐 File/Directory 对象与源码树；
 - `source changes` 输出 A/M/D/R；
-- `source ls/cat/log/status` 保留；
+- `source ls/cat/status` 保留；`source log` 在 v2 未实现，读历史文件用
+  `arche source checkout <commit>` + `arche source cat <path>`；
 - 源码仓库包含 `.arche` 时拒绝根 worktree。
 
 ### 13.4 source 语法
@@ -2706,8 +2716,8 @@ GET  /api/v1/projects/{project}/arche/concepts
 
 - 需求系统/模块/功能/交互是显式对象；
 - 交互挂在功能下；
-- 流程图是 Mermaid；
-- UI 图是交互下的 Html；
+- 流程图是独立的 `InteractionFlow` 对象，正文是它的 `description` 文字；
+- UI 图是交互元素 `ui_mockups` 上的 `DocumentImage`；
 - 需求节点可完整文档化；
 - 需求概念引用 `concept/requirement`。
 
@@ -2762,7 +2772,8 @@ GET  /api/v1/projects/{project}/arche/concepts
 - `DocumentText`、`DocumentList`、`DocumentParagraphList`、`DocumentTopic`、`DocumentMermaid`、`DocumentHtml`；
 - 技术、需求和概念的文档字段写入与类型校验；
 - 需求用户、故事、系统、模块、功能对象；
-- 独立评论存储、按 target 查询、解决和 check；
+- 独立评论存储、按 target 查询、解决、clear/restore；`arche comment check` 仍未实现
+  （见 §17.7），孤儿评论目前没有入口可列出；
 - 三个概念目录、同名概念；
 - `search`、`check`、`show --format text|json|md`；
 - `source fetch`、`source checkout`、`source worktree`、`source status`、`source sync`（按 tracked file 建 File 对象）；

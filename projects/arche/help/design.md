@@ -405,14 +405,15 @@ TechnicalNamespace
   判断
     顶层类型、函数、常量、变量需要归属时使用 Namespace；
     即使只被一个文件使用，也用独立 Namespace；
-    不要把 File 当成 namespace，避免出现 files/<path>/Class 这种带文件前缀的 qname。
+    不要把 File 当成 namespace，避免出现 technical/file/src/auth/Class 这种带
+    文件路径段的 qname。
 
   对象正例
     technical/namespace/core
     类型 qname：technical/namespace/core/Login
 
   对象反例
-    files/src/auth/LoginService。
+    technical/file/src/auth/LoginService。
       问题：把文件路径当成命名空间。
     technical/file/src/auth。
       问题：用 File 当 namespace。
@@ -644,7 +645,6 @@ TechnicalEnum
     namespace / file / module / source
     dependencies
     values       ObjectList<TechnicalEnumValue>
-    position     DocumentText
 
   文档字段
     position

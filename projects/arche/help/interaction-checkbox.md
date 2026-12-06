@@ -7,7 +7,7 @@ interaction-checkbox
     公共字段 --name / --parent / --position / --note / --display-name 与公共写法见 `arche help interaction`。
     --label       复选框文字，必填
     --default     true 或 false；设计默认值
-    --required    是否必须勾选；不填默认 false
+    --required    是否必须勾选；省略时记录里是 `null`，不是 false；要表达 false 必须写 `--required false`
 
   宿主：
     page、panel、dialog 或 menu。

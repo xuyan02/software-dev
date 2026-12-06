@@ -8,7 +8,7 @@ interaction-time-picker
     --label          字段标签，必填
     --placeholder    空值提示，可选
     --format         时间格式，例如 `HH:mm`，必填
-    --required       是否必填；省略时记录里是 `null`（没有消费者把 null 当 false）
+    --required       是否必填；省略时记录里是 `null`，不是 false；要表达 false 必须写 `--required false`
     --validation     允许的时间范围
 
   宿主：

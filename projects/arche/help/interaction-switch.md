@@ -5,14 +5,14 @@ interaction-switch
 
   字段：
     公共字段 --name / --parent / --position / --note / --display-name 与公共写法见 `arche help interaction`。
-    --label       开关名称，必填
+    --label       开关旁的文字，必填
     --default     true 或 false；设计默认值
 
   宿主：
     page、panel、dialog 或 menu。
 
   写法：
-    - 需要提交的表单用 checkbox；多选用 checkbox。
+    - 随表单一起提交的布尔项用 checkbox；多个互斥选项用 radio-group。
     - 不用于不可逆操作。
 
   创建：

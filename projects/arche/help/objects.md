@@ -11,7 +11,7 @@
   <parent>/<prototype>
 
 方法没有独立的 name：`arche create technical-method --prototype "<prototype>"` 的
-**原型原文**就是本地 key，没有任何规范化步骤——空格、括号、`->` 全部保留。因此
+「原型原文」就是本地 key，没有任何规范化步骤——空格、括号、`->` 全部保留。因此
 `arche create technical-method --parent technical/ns/task --prototype "add(int, int) -> int"`
 建出的 qname 是 `technical/ns/task/add(int, int) -> int`，包含空格；按
 `technical/ns/task/add(int,int)`（挤掉空格）去 `arche show`、`arche update`、`arche comment
@@ -62,7 +62,7 @@ add` 都找不到对象。要让 qname 好拼，就把原型写成不带多余�
     concept/<dir>/<key>                    Concept
     concept/<dir>/<subdir>                 ConceptDirectory
 
-共享/文档对象：
+交互对象与文档对象：
 
   interaction                            InteractionRoot
     interaction/system/<root>            InteractionSystemRoot
