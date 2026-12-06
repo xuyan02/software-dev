@@ -733,37 +733,66 @@ fn ssh_command_args(port: Option<&str>, authority: &str, root: &str) -> Result<V
     args.push("serve".to_owned());
     args.push("--stdio".to_owned());
     args.push("--root".to_owned());
-    // Not a plain argument: see [`shell_word`].
-    args.push(shell_word(root)?);
+    // Not quoted: see [`remote_root_arg`] - the forced command that reads this compares
+    // it byte for byte, and everything a shell would act on is refused there instead.
+    args.push(remote_root_arg(root)?.to_owned());
     Ok(args)
 }
 
-/// `root` as one shell word, for a command line a remote shell splits again.
+/// The `--root` value, refused unless it can be handed over exactly as it is written.
 ///
-/// `ssh` does not pass these arguments to the other end as arguments: it joins them
-/// with spaces into one command line, which the remote's shell parses. So a path
-/// given as one `.arg()` is not one word there - `/srv/arche/project a` becomes
-/// `--root /srv/arche/project` and an extra `a` - and a path holding `;`, `$(...)`,
-/// backticks or quotes is a command this client runs as the account the key was
-/// authorised for. `check_ssh_authority` guards the same boundary for the authority;
-/// this is the path half of it (design.md §14.4: the producer quotes shell words,
-/// and refuses what cannot be quoted).
+/// `ssh` joins these arguments with spaces into one command line, and a remote's shell
+/// would parse that line again - but the remote this client is written for does not: both
+/// documented deployments run `deploy/foundry-arche-stdio` as the key's forced command
+/// (`deploy/README.md`, the standalone mapping and the key lines the control plane writes),
+/// and that wrapper takes everything after `arche serve --stdio --root ` from
+/// `SSH_ORIGINAL_COMMAND` byte for byte, without any shell parsing, and compares it with
+/// the repository the key is for. Quoting the path there is not neutral: `'/srv/arche/p'`
+/// is not `p`, so quoting it made every `ssh://` remote answer `repository not allowed`,
+/// ordinary paths included. The path therefore goes over as one argument, unchanged, and
+/// what a shell could act on - or what the wrapper cannot carry - is refused here instead,
+/// with the path in the message.
 ///
-/// Single quotes are what makes every other byte literal. A `'` cannot be written
-/// inside single quotes, and CR or LF would end the command line (or the line above
-/// it), so a path holding one is refused with the path in the message instead of
-/// being silently cut into something else.
-fn shell_word(root: &str) -> Result<String> {
-    if let Some(bad) = root
-        .chars()
-        .find(|ch| matches!(ch, '\'' | '\r' | '\n' | '\0'))
-    {
+/// `install.sh` is the other half of this contract: it refuses a repository root holding
+/// a quote, a backslash, a carriage return or a newline (it has to survive being written
+/// into the forced command), and it accepts a root with a space. So a space is allowed
+/// here too - the wrapper compares the whole value, so nothing re-splits it; a bare `sshd`
+/// with no forced command would split it, which is one of the reasons the wrapper exists,
+/// and the client cannot tell the two deployments apart (quoting for the bare one would
+/// break the documented one). Everything else a shell would expand, split or execute
+/// (`'`, `"`, `\`, `;`, `$`, backticks, `&`, `|`, `<`, `>`, `(`, `)`, `*`, `?`, `[`, `]`,
+/// `{`, `}`, `#`) and every control byte is refused: a path holding one is either a remote
+/// command this account may not run or one the wrapper cannot match.
+fn remote_root_arg(root: &str) -> Result<&str> {
+    if let Some(bad) = root.chars().find(|ch| {
+        matches!(
+            ch,
+            '\'' | '"'
+                | '\\'
+                | ';'
+                | '$'
+                | '`'
+                | '&'
+                | '|'
+                | '<'
+                | '>'
+                | '('
+                | ')'
+                | '*'
+                | '?'
+                | '['
+                | ']'
+                | '{'
+                | '}'
+                | '#'
+        ) || ch.is_control()
+    }) {
         bail!(
-            "ssh url path {root:?} holds {bad:?}, which cannot be given to the remote shell as one \
-             word"
+            "ssh url path {root:?} holds {bad:?}, which cannot be handed to the remote \
+             `arche serve --stdio` as one word; use a path without shell metacharacters"
         );
     }
-    Ok(format!("'{root}'"))
+    Ok(root)
 }
 
 /// Wait for the child to exit, but not for as long as the other end likes.
@@ -1105,69 +1134,129 @@ mod tests {
         assert!(format!("{error:#}").contains("cannot be read"), "{error:#}");
     }
 
-    /// The remote path is one shell word: it is quoted here, where it still is one
-    /// word, because `ssh` joins its arguments into a command line the remote shell
-    /// splits again.
+    /// What the documented deployment actually reads: `deploy/foundry-arche-stdio` takes
+    /// everything after `arche serve --stdio --root ` out of `SSH_ORIGINAL_COMMAND`, byte
+    /// for byte and without any shell parsing, and compares it with the repository the
+    /// key is for. This is that parsing, so the client's command line is checked against
+    /// its real consumer rather than against a shell.
+    fn forced_command_repo(original: &str, repos_root: &str, allowed_repo: &str) -> Result<String> {
+        const PREFIX: &str = "arche serve --stdio --root ";
+        let requested = original
+            .strip_prefix(PREFIX)
+            .with_context(|| format!("unsupported command: {original}"))?;
+        let repo = if let Some(rest) = requested.strip_prefix(&format!("{repos_root}/")) {
+            rest
+        } else if let Some(rest) = requested.strip_prefix('/') {
+            rest
+        } else {
+            requested
+        };
+        if repo != allowed_repo {
+            bail!("repository not allowed: {requested} (this key is for '{allowed_repo}')");
+        }
+        Ok(repo.to_owned())
+    }
+
+    /// The remote path goes over as one argument, unchanged, because the forced command
+    /// that reads it compares it byte for byte. Quoting it made every `ssh://` remote
+    /// answer `repository not allowed`, ordinary paths included, not just paths with a
+    /// space - so the quoting is retracted rather than the wrapper changed.
     #[test]
-    fn the_remote_path_is_one_shell_word() {
+    fn the_remote_path_is_read_verbatim_by_the_forced_command() {
         let (authority, port, path) =
             parse_ssh_url("ssh://foundry@example.test/srv/arche/project a").unwrap();
         let args = ssh_command_args(port.as_deref(), &authority, &path).unwrap();
         assert_eq!(
             args.last().unwrap(),
-            &"'/srv/arche/project a'",
-            "the remote path was not quoted as one word"
+            &"/srv/arche/project a",
+            "the remote path was rewritten on its way into the command line"
         );
-        // The characters a shell would act on are literal inside the word.
+
+        // `ssh` joins the arguments after the authority with spaces, and that is the
+        // `SSH_ORIGINAL_COMMAND` the wrapper reads: an ordinary path and one with a
+        // space both select the repository the key is for.
+        let command = args[args.len() - 5..].join(" ");
+        assert_eq!(command, "arche serve --stdio --root /srv/arche/project a");
+        assert_eq!(
+            forced_command_repo(&command, "/srv/arche", "project a").unwrap(),
+            "project a"
+        );
+        assert_eq!(
+            forced_command_repo(
+                "arche serve --stdio --root /srv/arche/project",
+                "/srv/arche",
+                "project"
+            )
+            .unwrap(),
+            "project"
+        );
+        // Quoting it - what this did before - is refused by that same reader, which is
+        // why the quoting was retracted instead of kept.
+        let error = forced_command_repo(
+            "arche serve --stdio --root '/srv/arche/project a'",
+            "/srv/arche",
+            "project a",
+        )
+        .expect_err("the forced command accepted the quoted path");
+        assert!(
+            format!("{error:#}").contains("repository not allowed"),
+            "{error:#}"
+        );
+
+        // The authority is still one argument `ssh` reads as a host, and a plain path is
+        // unchanged.
+        let args = ssh_command_args(None, "foundry@example.test", "/repos/a").unwrap();
+        assert!(args.contains(&"foundry@example.test".to_owned()));
+        assert_eq!(args.last().unwrap(), &"/repos/a");
+    }
+
+    /// A path holding anything a shell would act on, or that the wrapper cannot carry,
+    /// is refused in words that name it, instead of being handed to the remote command.
+    #[test]
+    fn a_path_that_a_shell_would_act_on_is_refused() {
         for path in [
+            "/srv/arche/it's",
+            "/srv/arche/a\"b",
+            "/srv/arche/a\\b",
             "/srv/arche/a;id",
             "/srv/arche/$(id)",
             "/srv/arche/`id`",
-            "/srv/arche/a\"b",
-            "/srv/arche/a\\\\b",
-        ] {
-            let word = shell_word(path).unwrap();
-            assert_eq!(word, format!("'{path}'"), "{path} was not quoted literally");
-            assert!(
-                word.starts_with('\'') && word.ends_with('\''),
-                "{path}: {word}"
-            );
-            assert_eq!(word.matches(';').count(), path.matches(';').count());
-        }
-        // A plain path and the authority are unchanged in what they mean: the
-        // authority is still one argument `ssh` reads as a host, and the path one
-        // word `--root` takes.
-        let args = ssh_command_args(None, "foundry@example.test", "/repos/a").unwrap();
-        assert!(args.contains(&"foundry@example.test".to_owned()));
-        assert_eq!(args.last().unwrap(), &"'/repos/a'");
-    }
-
-    /// A path that cannot be written as one single-quoted word is refused, in words
-    /// that name it, instead of being cut into a different command.
-    #[test]
-    fn a_path_that_cannot_be_quoted_is_refused() {
-        for path in [
-            "/srv/arche/it's",
+            "/srv/arche/a&id",
+            "/srv/arche/a|id",
+            "/srv/arche/a>id",
+            "/srv/arche/a<id",
+            "/srv/arche/a*",
+            "/srv/arche/a?",
+            "/srv/arche/a[b]",
+            "/srv/arche/a{b}",
+            "/srv/arche/a#b",
+            "/srv/arche/a\tb",
             "/srv/arche/a\rb",
             "/srv/arche/a\nb",
             "/srv/arche/a\0b",
         ] {
             let error =
-                shell_word(path).expect_err(&format!("{path:?} was given to the remote shell"));
+                remote_root_arg(path).expect_err(&format!("{path:?} was handed to the remote"));
             let message = format!("{error:#}");
             assert!(message.contains("ssh url path"), "{path:?}: {message}");
-            assert!(message.contains("remote shell"), "{path:?}: {message}");
+            assert!(
+                message.contains("arche serve --stdio"),
+                "{path:?}: {message}"
+            );
+            // The URL still parses: the refusal is at the boundary where the command
+            // line is written, so it covers the path from `remote=` and from the command
+            // line alike.
+            let (authority, port, path) = parse_ssh_url(&format!("ssh://host{path}")).unwrap();
+            assert!(
+                ssh_command_args(port.as_deref(), &authority, &path).is_err(),
+                "{path:?} reached ssh"
+            );
         }
-        // The URL still parses - the refusal is at the boundary where the word is
-        // written, so it covers the path from `remote=` and from the command line
-        // alike.
-        let (authority, port, path) = parse_ssh_url("ssh://host/srv/a;id").unwrap();
-        assert_eq!(path, "/srv/a;id");
-        assert!(ssh_command_args(port.as_deref(), &authority, &path).is_ok());
-        let (authority, port, path) = parse_ssh_url("ssh://host/srv/it's").unwrap();
-        assert!(
-            ssh_command_args(port.as_deref(), &authority, &path).is_err(),
-            "a path with a quote reached ssh"
+        // A space is not refused: the forced command compares bytes and `install.sh`
+        // accepts a root with a space in it (see [`remote_root_arg`]).
+        assert_eq!(
+            remote_root_arg("/srv/arche/project a").unwrap(),
+            "/srv/arche/project a"
         );
     }
 
@@ -1195,7 +1284,7 @@ mod tests {
                 "serve".to_owned(),
                 "--stdio".to_owned(),
                 "--root".to_owned(),
-                "'/repos/a'".to_owned(),
+                "/repos/a".to_owned(),
             ]
         );
         // The bounds are worth something next to the fallback they have to fit under
