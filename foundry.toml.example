@@ -98,5 +98,9 @@ openai_model = "deepseek-chat"          # FOUNDRY_OPENAI_MODEL
 # not read by `Config`:
 #   FOUNDRY_AGENTD_DATABASE_URL  Postgres connection string (it carries the
 #                                password; `--database-url` is for manual runs)
-#   FOUNDRY_AGENTD_FOUNDRY_TOKEN one-agent mode: the agent account's session token
 #   FOUNDRY_AGENTD_API_KEY       platform model key
+#
+# Read by agentd only in one-agent mode (`--agent-id`), which is normally a
+# manual run (the supervisor's control-socket mode passes each agent's token in
+# its `AddAgent` command instead); `--foundry-token` is the flag equivalent:
+#   FOUNDRY_AGENTD_FOUNDRY_TOKEN the agent account's session token
