@@ -583,8 +583,10 @@ mod tests {
     /// `add_comment` took the two locks the other way round. One `insert_thread` and one
     /// `add_comment` running at the same time could each hold the lock the other was waiting
     /// for, and both blocked until the process was restarted - the two writes never meet in a
-    /// single-threaded test, so this one runs them on four threads and fails if they do not
-    /// all finish.
+    /// single-threaded test, so this one runs them on four threads. Each worker also reports
+    /// what it wrote: a lost row (a write refused, or a write that succeeded without storing
+    /// anything) fails here as loudly as a deadlock, which the earlier version of this test,
+    /// discarding both results and checking only that the threads finished, did not.
     #[test]
     fn concurrent_thread_writes_and_comment_writes_do_not_deadlock() {
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -601,30 +603,67 @@ mod tests {
                 let runtime = tokio::runtime::Builder::new_current_thread()
                     .build()
                     .unwrap();
+                let mut written = 0;
                 for _ in 0..50 {
-                    if worker % 2 == 0 {
+                    let written_here = if worker % 2 == 0 {
                         let new_thread = draft_thread(&request);
                         let new_comment = draft_comment(&new_thread);
-                        let _ = runtime.block_on(GitMergeRequestRepository::insert_thread(
-                            &*store,
-                            &new_thread,
-                            &new_comment,
-                        ));
+                        runtime
+                            .block_on(GitMergeRequestRepository::insert_thread(
+                                &*store,
+                                &new_thread,
+                                &new_comment,
+                            ))
+                            .map(|()| 1)
                     } else {
                         let new_comment = draft_comment(&thread);
-                        let _ = runtime.block_on(GitMergeRequestRepository::add_comment(
-                            &*store,
-                            &new_comment,
-                        ));
+                        runtime
+                            .block_on(GitMergeRequestRepository::add_comment(
+                                &*store,
+                                &new_comment,
+                            ))
+                            .map(usize::from)
+                    };
+                    match written_here {
+                        Ok(stored) => written += stored,
+                        Err(error) => {
+                            let _ = finished.send(Err((worker, error)));
+                            return;
+                        }
                     }
                 }
-                let _ = finished.send(());
+                let _ = finished.send(Ok(written));
             });
         }
+        let mut written = 0;
         for _ in 0..4 {
-            wait.recv_timeout(Duration::from_secs(30))
+            let outcome = wait
+                .recv_timeout(Duration::from_secs(30))
                 .expect("insert_thread and add_comment deadlocked on the two locks");
+            match outcome {
+                Ok(writes) => written += writes,
+                Err((worker, error)) => {
+                    panic!("worker {worker} had a write refused: {error:?}")
+                }
+            }
         }
+        assert_eq!(written, 200, "every write has to be accepted");
+        let threads = runtime
+            .block_on(GitMergeRequestRepository::threads(
+                &*store,
+                request.project_id,
+                request.id,
+            ))
+            .unwrap();
+        let comments = runtime
+            .block_on(GitMergeRequestRepository::comments(
+                &*store,
+                request.project_id,
+                request.id,
+            ))
+            .unwrap();
+        assert_eq!(threads.len(), 101, "1 stored thread + 2 workers x 50");
+        assert_eq!(comments.len(), 201, "1 stored comment + 2 x 50 + 2 x 50");
     }
 
     /// `git_review_comments.id` is the primary key in Postgres; the second `insert_thread`
