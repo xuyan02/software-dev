@@ -279,6 +279,19 @@ clone 会从远程仓库继承已记录的源码 Git URL，不需要再传 `--so
 arche serve --stdio --root /srv/arche/project-a
 ```
 
+客户端把路径作为 `--root` 的**一个参数原样**送出，不加任何引用（空格保留）：含单引号、双引号、反斜杠、
+`;`、`$`、反引号、`&`、`|`、`<`、`>`、`(`、`)`、`*`、`?`、`[`、`]`、`{`、`}`、`#` 或控制字节的路径会在
+客户端本地被拒绝并点名该字符——这些形态 wrapper 也无法匹配。
+
+wrapper 从 `SSH_ORIGINAL_COMMAND` 取 `arche serve --stdio --root ` 之后的**全部字节**作为路径，与这把 key
+对应的仓库逐字节比较：不切词、不解析引号、不展开通配。所以带引号的 `'/srv/arche/project-a'` 会被判成
+`repository not allowed`（退出码 77）——客户端永不发送这一形态。`deploy/tests/arche-stdio-args.sh` 把这几条
+规则（普通路径、仓库根带空格、带引号的形态、`;`/反引号不被执行）钉在 wrapper 上，运行方式：
+
+```bash
+sh projects/arche/deploy/tests/arche-stdio-args.sh
+```
+
 实际仓库路径由 forced command 固定，客户端传入的路径只用于校验。
 
 ## 注意

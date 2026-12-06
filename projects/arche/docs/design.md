@@ -2220,6 +2220,17 @@ command again`）：它把「忙，可以再跑一次」与「坏了」分开，
   对普通 key 启动 `arche serve --stdio --root ...`（`StdioIdentity::Client`，受保护分支只读），
   对 admin key 再加上 `--admin`（`StdioIdentity::Admin`）。客户端发来的 `SSH_ORIGINAL_COMMAND`
   只用来选仓库，不能给自己加 `--admin`——能自名的 admin 等于没有保护；
+- 客户端与 wrapper 对这条命令的形态只有一份契约，两侧都必须按它写：客户端发
+  `arche serve --stdio --root <path>`，`<path>` 作为**一个参数原样**送出、不加任何引用
+  （`crates/arche-client/src/transport/ssh.rs` 的 `ssh_command_args`）；路径含壳层会动作的字符
+  （`'` `"` `\` `;` `$` 反引号 `&` `|` `<` `>` `(` `)` `*` `?` `[` `]` `{` `}` `#`）或控制字节时，
+  客户端在本地拒绝并点名该字符（`remote_root_arg`），空格放行（`install.sh` 接受带空格的仓库根）。
+  wrapper 从 `SSH_ORIGINAL_COMMAND` 取 `arche serve --stdio --root ` 之后的**全部字节**作为路径，
+  与这把 key 的仓库逐字节比较：不切词、不解析引号、不展开通配。所以带引号的 `'/srv/arche/project-a'`
+  与 `project-a` 不是同一个值，会被判成 `repository not allowed`（退出码 77）——这是客户端永不发送的
+  形态；`deploy/tests/arche-stdio-args.sh` 把这几条规则（含 `;` 与反引号不被当成命令执行）钉在
+  wrapper 上，`crates/arche-client/tests/ssh_transport.rs` 用一个假 `ssh` 记录客户端实发的参数并断言
+  `--root` 就是仓库绝对路径，两侧因此不能各自漂移；
 - 智能体通过 `AuthorizedKeysCommand` 读取授权 key；授权来源有两种，**一条宿主上只有一种是活的**：
   映射模式（`/etc/arche/keys`，`deploy/sshd_config.example`）和 Foundry 模式（控制平面那份
   `authorized_keys` 作为第四个参数，`deploy/install-sshd.sh`）。`sshd` 对 `Match` 块里的每个

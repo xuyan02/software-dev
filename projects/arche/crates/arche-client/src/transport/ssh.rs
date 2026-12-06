@@ -13,6 +13,19 @@ use arche_core::pack::encode_bundle;
 use arche_core::protocol::BRANCH_NOT_FOUND;
 use arche_core::{CommitHash, Repository};
 
+use crate::fetch::FetchTransfer;
+use crate::fetch::fetch_over;
+use crate::push::build_push_bundle;
+use crate::push::push_failure;
+use crate::push::record_pushed_refs;
+use crate::transport::Failure;
+use crate::transport::MAX_LISTED_NAME;
+use crate::transport::MAX_LISTING_BODY;
+use crate::transport::MAX_RESPONSE_BODY;
+use crate::transport::RecordListing;
+use crate::transport::Transport;
+use crate::transport::listed_refs;
+
 pub(crate) fn ssh_push(repo: &Repository, url: &str, force: bool) -> Result<()> {
     let mut session = SshSession::connect(url)?;
     let bundle = build_push_bundle(repo, force)?;
@@ -887,18 +900,6 @@ fn check_ssh_authority(authority: &str) -> Result<()> {
     Ok(())
 }
 
-use crate::fetch::FetchTransfer;
-use crate::fetch::fetch_over;
-use crate::push::build_push_bundle;
-use crate::push::push_failure;
-use crate::push::record_pushed_refs;
-use crate::transport::Failure;
-use crate::transport::MAX_LISTED_NAME;
-use crate::transport::MAX_LISTING_BODY;
-use crate::transport::MAX_RESPONSE_BODY;
-use crate::transport::RecordListing;
-use crate::transport::Transport;
-use crate::transport::listed_refs;
 /// Read the body declared by an `OK <len>` line.
 ///
 /// `declared` is the other end's number, so it is bounded before it is turned

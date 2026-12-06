@@ -26,10 +26,10 @@ pub(crate) mod ssh;
 /// answering "there is more" - an older version, a third-party implementation of
 /// `?after=`/`PAGELIST`, a buggy `serve` - would otherwise decide how long a
 /// `fetch`, `pull` or `clone` runs, and the transfer would never return. Like
-/// [`MAX_RELISTS`], the budget is not a limit on the repositories a remote may
-/// hold: a page carries up to `LISTING_PAGE_BYTES` of names, so this many pages is
-/// far more names than a repository of records has, and it is only reached by a
-/// remote that does not end its listing.
+/// [`crate::fetch::MAX_RELISTS`], the budget is not a limit on the repositories a
+/// remote may hold: a page carries up to `LISTING_PAGE_BYTES` of names, so this many
+/// pages is far more names than a repository of records has, and it is only reached by
+/// a remote that does not end its listing.
 pub(crate) const MAX_LISTING_PAGES: usize = 1024;
 
 /// The largest body the client accepts from the other end.
@@ -41,8 +41,8 @@ pub(crate) const MAX_LISTING_PAGES: usize = 1024;
 /// follow. The declared number must not become an allocation before it is
 /// bounded: over-allocating either waits for bytes that never come, or fails the
 /// allocation, and an allocation failure in Rust aborts the process - no error is
-/// returned, so `FetchStaging::drop` never runs and the staging area and its
-/// lease stay behind until a later `sweep_incoming`.
+/// returned, so [`crate::fetch::FetchStaging`]'s `Drop` never runs and the staging area
+/// and its lease stay behind until a later `sweep_incoming`.
 ///
 /// The limit is the one the server puts on a request body
 /// (`MAX_REQUEST_BODY`), because one push bundle is the largest thing the two
@@ -71,7 +71,7 @@ pub(crate) const MAX_LISTED_NAME: usize = 4 * 1024;
 /// The answer comes from the other end, and this process holds it before it fetches
 /// the first record of it, so an answer over this is refused instead of being read
 /// into memory - an allocation failure in Rust aborts, no error is returned, and
-/// [`FetchStaging::drop`] never runs.
+/// [`crate::fetch::FetchStaging`]'s `Drop` never runs.
 pub(crate) const MAX_LISTING_BODY: usize = 64 * 1024 * 1024;
 
 /// Most bytes the remote's source URL may occupy.
@@ -198,10 +198,10 @@ pub(crate) fn retry_while_busy<T>(mut attempt: impl FnMut() -> Result<T>) -> Res
 
 /// Count one page against the pages one listing may have.
 ///
-/// Running out of the budget is a failed transfer, as with [`MAX_RELISTS`]: a
-/// remote that does not end its listing is one this transfer cannot finish, and a
-/// transfer that stopped reading pages would end "successfully" with refs it was
-/// supposed to move left where they were.
+/// Running out of the budget is a failed transfer, as with
+/// [`crate::fetch::MAX_RELISTS`]: a remote that does not end its listing is one this
+/// transfer cannot finish, and a transfer that stopped reading pages would end
+/// "successfully" with refs it was supposed to move left where they were.
 pub(crate) fn count_listing_page(pages: &mut usize) -> Result<()> {
     *pages += 1;
     if *pages > MAX_LISTING_PAGES {
@@ -391,7 +391,7 @@ pub(crate) enum Failure {
 /// read the source URL and the comment store, then publish the staged records and
 /// point the refs. Only two of those steps talk to the other end - a page of the
 /// listing, and one record - so those are what a transport provides, and everything
-/// above them is [`fetch_over`].
+/// above them is [`crate::fetch::fetch_over`].
 ///
 /// The two protocols used to carry their own copy of the whole transfer: the paging
 /// rules, the re-list budget, the "branch moved under the walk" restart and the
