@@ -7,7 +7,7 @@ interaction-text-input
     公共字段 --name / --parent / --position / --note / --display-name 与公共写法见 `arche help interaction`。
     --label          字段标签，必填
     --placeholder    空值提示，可选
-    --required       是否必填；不填默认 false
+    --required       是否必填；省略时记录里是 `null`，不是 false；要表达 false 必须写 `--required false`
     --default        设计决定的固定默认值
     --validation     长度、格式、范围或错误提示
 

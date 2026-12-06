@@ -7,14 +7,15 @@ interaction-table
     公共字段 --name / --parent / --position / --note / --display-name 与公共写法见 `arche help interaction`。
     --column              列名和顺序；可重复，必填；更新时整表替换（不是追加），要保留的列必须一起给出
     --data-description    数据来源和范围，必填
-    --selection           none、single 或 multiple；省略时记录里是 `null`（没有消费者把 null 当 none）
+    --selection           none、single 或 multiple；省略时记录里是 `null`，不是 none；
+                          要表达不可选中必须写 `--selection none`
 
   宿主：
     page、panel 或 dialog。
 
   写法：
     - 不写实际行数据、排序、分页；分页用 pagination 元素。
-    - columns 写用户可见列名，不写数据库字段。
+    - `--column` 写用户可见列名，不写数据库字段名。
 
   创建：
     arche create interaction-table --parent <宿主> --name <name> \

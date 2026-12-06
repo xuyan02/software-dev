@@ -9,7 +9,8 @@ interaction-dialog
     --display-name   对话框控件名称，必填；如“确认删除对话框”
     --position       一句话说明对话框让用户完成什么，必填（`arche check interaction`
                      要求非空）
-    --modal          可选：true 模态（缺省），false 非模态
+    --modal          true 模态，false 非模态；省略时记录里写 `true`（布尔字段，
+                     没有 `null` 态，省略不是未记录），要非模态必须写 `--modal false`
 
   宿主：
     InteractionSystem，且该系统必须是 medium = ui：ui 系统的 top_level 只允许 page 与

@@ -46,7 +46,9 @@ TechnicalDirectory 和 TechnicalFile。
   arche help interaction
   arche help interaction-system
   arche help interaction-flow
-  arche help interaction-<kind>     交互空间的 37 种元素类型
+  arche help interaction-<kind>     交互对象类型：顶层交互对象（page、dialog、command、
+                                    mode）、容器和浮层（panel、menu、notification、
+                                    tooltip）与 29 种基础对象，共 37 种
   arche help staging
   arche help source
   arche help remote

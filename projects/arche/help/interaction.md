@@ -40,7 +40,7 @@
       <InteractionSystem>
         page | dialog | command | mode        顶层交互对象
         panel | menu | notification | tooltip 容器和浮层
-        button | text-input | table | ...     基础交互对象
+        button | text-input | table | ...     基础对象
     flow                           InteractionFlowRoot
       InteractionFlowDirectory
       InteractionFlow
@@ -58,7 +58,11 @@
   InteractionSystemRoot    系统骨架
   InteractionFlowRoot      流程骨架
   InteractionSystem        一个需求系统对应的交互系统
-  具体交互对象              page、button、text-input、command 等 37 种类型
+  具体交互对象              page、dialog、command、mode、panel、menu、notification、
+                            tooltip 与 29 种基础对象，共 37 种类型
+                            （记录类型都是 InteractionElement，由 kind 区分具体种类；
+                            `arche help objects` 里 `element/<name>` 那一行指其中挂在
+                            `element/` 段下的基础对象）
   InteractionFlow          一个功能的交互流程
   InteractionFlowDirectory 组织 Flow 的目录
 
@@ -76,7 +80,7 @@
     arche help interaction-notification
     arche help interaction-tooltip
 
-  基础 UI 对象：
+  基础对象：
 
     arche help interaction-button
     arche help interaction-link
@@ -127,10 +131,16 @@
 公共字段：
 
   --name          qname 的本地 key，小写 kebab-case；必填
-  --parent        宿主对象 qname；除系统级对象外必填
-  --position      一句话说明对象在界面上的作用；所有交互元素必填，`arche check interaction` 要求非空
+  --parent        宿主对象 qname；除 `init` 建出的 InteractionRoot、
+                  InteractionSystemRoot、InteractionFlowRoot 外，创建时必须给出
+                  （`arche create interaction-system` 固定在 `interaction/system` 下，
+                  不用 `--parent`）。page、dialog、panel、menu、notification、
+                  tooltip、command 的宿主种类由创建与检查强制；基础对象（button、
+                  list、pagination 等）的宿主种类是设计约定，创建时只拦一层：宿主
+                  只能是 page、panel、dialog、menu、notification、tooltip 或 command
+  --position      一句话说明对象在界面上的作用；所有交互对象必填，`arche check interaction` 要求非空
   --note          特殊状态、替代文本、回退、边界说明；可重复，整体替换
-  --display-name  控件名称；所有交互元素（InteractionElement）必填；Flow、System 没有此字段
+  --display-name  控件名称；除 Flow、System 等结构对象外的所有交互对象必填
 
 公共写法：
 
@@ -143,9 +153,14 @@
   - 可省略的类型字段省略即「未记录」：记录里是 `null`，不是某个默认值。需要表达
     「明确为 false / none / 0」时必须写出来，默认值不会写进记录，消费者不能把
     `null` 当成 false/none/0。
-  - 交互对象不设 source、alt、style、color、size、icon、action、target、operation、
-    visible_when、enabled_when、busy_when。
-  - 图片的替代文本写在 `--note`；运行时数据、实际选项、实际表格数据不写。
+  - 例外只有两处，它们没有 `null` 态，省略时写入的是确定的值：`dialog` 的 `modal`
+    省略写 `true`（要非模态必须写 `--modal false`）；`slider` 的 `min`、`max` 省略
+    写 `0`（要别的值必须显式写出来）。
+  - 交互对象不写下列禁用字段：source、alt、style、color、size、icon、action、
+    target、operation、visible_when、enabled_when、busy_when。下文与类型页提到
+    「禁用字段」都指这一份清单。
+  - 图片的替代文本写在 `--note`；运行时数据、实际选项值、实际表格数据、实际
+    日期范围不写。
   - 任何自由文本字段（`--label`、`--placeholder`、`--validation`、`--note`、`--text`、
     `--value-description` 等）都不写口令、密钥、令牌或真实凭据；输入框的 `--default`
     同样不写真实值。设计记录会进入提交历史与共享远端，`arche check interaction`
@@ -153,16 +168,26 @@
 
 检查范围：
 
-  `arche check interaction` 只校验结构，不校验字段取值：
+  `arche check interaction` 只校验结构与必填，不校验字段取值。这一份是全套帮助里
+  唯一的检查范围汇总；类型页只写本类型的宿主与字段，不再各写一份。
 
-  - 校验：交互元素的必填字段（`display_name`、`position` 与类型自身的必填项）、
-    `display_name` 的写法、tooltip 的 anchor、children 的宿主关系、system 与
-    RequirementSystem 的一一对应、flow 与用户可见功能的对应；
+  - 校验：每种交互元素的必填字段（`display_name`、`position` 非空，加上该类型自己的
+    必填项，例如 `label`、`text`、`options_description`、`columns`、`prompt_text`）；
+    tooltip 的 `anchor` 存在且属于同一交互系统；menu、notification、tooltip 的宿主
+    必须是 page、panel 或 dialog；children 去重，不能出现 command、mode、page、
+    dialog、menu、notification、tooltip，panel 只能挂在 page、panel、dialog 下，
+    非容器不能有 children；system 与 RequirementSystem 一一对应且 `name` 相同；
+    `medium` 只能是 ui 或 cli；`top_level` 成员类型与 `medium` 一致；`entry` 存在且
+    属于当前系统；Flow 的 `name` 等于 function 的本地名、`function` 是
+    RequirementFunction 且每个功能最多一个 Flow、`elements` 非空且至少包含一个
+    非容器基础元素并都属于同一交互系统、`description` 非空；Flow 目录不成环。
   - 不校验：类型字段的取值（数值区间倒置、`--step 0`、默认值落在区间外、口令样式的
-    文本）、同一容器内元素的层级是否合理。
+    文本）；`display_name` 的写法（是否带控件类型后缀）；`top_level` 是否真的收全了
+    所有 page 和 dialog（只校验成员类型）；每个有用户可见交互的功能是否都有 Flow
+    （只校验重复方向）；command 的 `parameters`；mode 的 `commands` 与已删除命令的
+    一致性；同一容器内元素的层级是否合理；children 是否成环。
 
-  取值规则由 `arche help interaction-<kind>` 的「字段」「写法」给出，写的时候自己保证；
-  类型页不再各写一份检查范围说明。
+  取值规则由 `arche help interaction-<kind>` 的「字段」「写法」给出，写的时候自己保证。
 
 本页放交互空间共用的设计方法、公共字段、公共写法与检查范围；具体类型字段和命令见下级帮助。
 
@@ -257,7 +282,9 @@
      通知。
   10. Tooltip 有 anchor，anchor 是同一系统中的交互对象。
   11. Dialog 有 modal；所有交互元素都有非空 display_name 和 position；Flow 和 System 没有 display_name。
-  12. 非容器元素没有 children；元素不写 action、target、condition、style、source。
+  12. 非容器元素没有 children；元素不写「公共写法」里列出的禁用字段（source、alt、
+      style、color、size、icon、action、target、operation、visible_when、
+      enabled_when、busy_when）。
   13. 所有引用存在，所有对象属于当前系统，没有孤立元素或重复 Flow。
   14. 运行 `arche check interaction`，直到没有输出。
 
@@ -285,11 +312,11 @@
 
   提示层 Tooltip
     解释某个元素或某个状态的短提示。必须用 anchor 指向被解释的交互对象；
-    触发方式和显示时机写在 notes 或 Flow。
+    触发方式和显示时机写在 `--note` 或 Flow。
 
   命令 Command
-    CLI 的一次性调用。根命令进入系统顶层；子命令挂在父命令下，完整调用由父链
-    推导。命令组可以同时有参数和子命令。
+    CLI 的一次性命令。根命令进入系统顶层；子命令挂在父命令下，完整调用由父链
+    推导。命令可以同时有参数和子命令。
 
   模式 Mode
     CLI 的持续交互会话。进入后显示固定提示，接受命令或自由输入，直到退出。
@@ -304,7 +331,7 @@
   - `name` 是 qname 的本地 key，使用小写 kebab-case，例如 `task-list`、
     `create-task`、`start`。
   - `display_name` 是交互控件的名称，不是控件文案，也不是业务功能名；所有交互
-    元素（InteractionElement）都必须填。
+    对象都必须填（Flow、System 等结构对象除外）。
   - 子命令的 `name` 只写本级命令词，例如 `issue`、`list`；完整调用由父链推导，
     描述文字写完整调用，例如 `issue list`。
   - 同一父对象下 name 不能重复；不同父对象下可以同名。
@@ -414,12 +441,12 @@ UI 效果图：
   - 把数据库表、代码模块、接口、服务建成 page。
   - 把系统内部任务、日志、后台同步写成交互元素。
   - 一个页面只放一个按钮，把一次点击拆成一个页面。
-  - 把按钮的 action、target、可见条件写进元素字段。
+  - 把按钮的 action、target、visible_when、enabled_when 写进元素字段。
   - Flow 只写“用户操作页面”，不写具体按钮和输入框。
   - Flow 的 elements 只列 page/dialog，不列实际交互的基本元素。
   - 给纯后台功能建 Flow。
   - 给交互元素写 style、颜色、尺寸、图标或 HTML。
-  - 用 notes 代替字段，导致元素类型和内容无法判断。
+  - 用 `--note` 代替字段，导致元素类型和内容无法判断。
 
 完整示例：
 

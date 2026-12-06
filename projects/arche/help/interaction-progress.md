@@ -6,7 +6,7 @@ interaction-progress
   字段：
     公共字段 --name / --parent / --position / --note / --display-name 与公共写法见 `arche help interaction`。
     --value-description   进度值的含义和范围，必填
-    --label               可选，说明进度代表什么
+    --label               进度条旁的标签文字，可选
 
   宿主：
     page、panel、dialog 或 notification。
@@ -20,5 +20,5 @@ interaction-progress
       --position <一句话作用> --value-description "已完成任务数 / 总任务数，范围 0-100%。"
 
   更新：
-    arche update <progress> --value-description <含义和范围> [--label <标题>]
+    arche update <progress> --value-description <含义和范围> [--label <标签>]
 

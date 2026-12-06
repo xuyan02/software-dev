@@ -16,7 +16,9 @@ interaction-page
     「与 medium 不匹配」。page 是顶层对象，自动进入系统 top_level。
 
   写法：
-    - children 只放 UI 元素和 panel；不要放 command、mode、menu、notification、tooltip。
+    - children 只放基础对象和 panel；command、mode 不能成为 page 的子对象；menu、
+      notification、tooltip 用 `--parent <page>` 挂在页面下，但各自有独立的类型段，
+      不进入 children 列表。
     - 不设 route、users、states、layout、operations。
 
   创建：

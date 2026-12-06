@@ -15,12 +15,12 @@ interaction-mode
     medium。
 
   写法：
-    - commands 只列根 command，不列子命令；引用根命令时子命令隐式可用。
+    - `--command` 只列根 command，不列子命令；引用根命令时子命令隐式可用。
     - 这些 qname 只是字符串：`arche check interaction` 不解析它们，拼错的、已删除的、
       指向子命令或别的交互系统的 qname 都会被静默接受。写之前用
       `arche show <qname> --format json` 确认它是本系统里的根 command。
     - 一次性多步向导用 command + Flow，不建 mode。
-    - 不设 exit、children、prompts。
+    - 不设 exit、children、prompts 等额外字段；持续提示只写 `--prompt-text`。
 
   创建：
     arche create interaction-mode --parent interaction/system/<system> --name shell \

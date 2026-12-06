@@ -8,7 +8,7 @@ interaction-date-picker
     --label          字段标签，必填
     --placeholder    空值提示，可选
     --format         日期格式，例如 `YYYY-MM-DD`，必填
-    --required       是否必填；不填默认 false
+    --required       是否必填；省略时记录里是 `null`，不是 false；要表达 false 必须写 `--required false`
     --validation     允许的日期范围或规则
     --note           默认日期规则、特殊状态说明
 
