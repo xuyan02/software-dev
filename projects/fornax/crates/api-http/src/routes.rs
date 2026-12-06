@@ -1572,11 +1572,10 @@ async fn project_for_write(
     Ok(project)
 }
 
+/// Whether the account may contribute to the project; delegates to the shared judgement in
+/// `auth`, so form handlers and sessions cannot disagree.
 fn can_contribute_to_project(account: &fornax_domain::Account, project: &Project) -> bool {
-    account.is_admin()
-        || project
-            .role_of(account.id)
-            .is_some_and(ProjectRole::can_contribute)
+    auth::can_contribute(account, project)
 }
 
 pub async fn merge_requests_page(
@@ -2572,9 +2571,7 @@ async fn can_manage_project(
         return Ok(true);
     }
     let project = state.projects.get(account.actor(), project_id).await?;
-    Ok(project
-        .role_of(account.id)
-        .is_some_and(fornax_domain::ProjectRole::can_manage_members))
+    Ok(auth::can_manage_members(account, &project))
 }
 
 async fn require_project_manager(
@@ -2590,11 +2587,9 @@ async fn require_project_manager(
     }
 }
 
+/// Delegates to the shared judgement in `auth`, so form handlers and sessions agree.
 fn account_can_manage(account: &fornax_domain::Account, project: &Project) -> bool {
-    account.is_admin()
-        || project
-            .role_of(account.id)
-            .is_some_and(fornax_domain::ProjectRole::can_manage_members)
+    auth::can_manage_members(account, project)
 }
 
 fn member_infos(detail: &ProjectDetail) -> Vec<MemberInfo> {

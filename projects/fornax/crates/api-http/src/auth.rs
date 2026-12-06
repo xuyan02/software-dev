@@ -35,14 +35,40 @@ pub struct WebAccountSession {
     pub context: ConsoleContext,
 }
 
+/// Whether `account` may contribute to `project`: an administrator, or a role that can.
+pub(crate) fn can_contribute(account: &Account, project: &Project) -> bool {
+    account.is_admin()
+        || project
+            .role_of(account.id)
+            .is_some_and(ProjectRole::can_contribute)
+}
+
+/// Whether `account` may dispose of work in `project` (close it, reject it, merge it).
+pub(crate) fn can_dispose(account: &Account, project: &Project) -> bool {
+    account.is_admin()
+        || project
+            .role_of(account.id)
+            .is_some_and(ProjectRole::can_dispose)
+}
+
+/// Whether `account` may change the member roles of `project`.
+pub(crate) fn can_manage_members(account: &Account, project: &Project) -> bool {
+    account.is_admin()
+        || project
+            .role_of(account.id)
+            .is_some_and(ProjectRole::can_manage_members)
+}
+
 /// The permission questions asked about the account/project pair a session carries.
 ///
 /// `ApiSession` and `WebSession` store the same pair and answered these with four identical
 /// methods each, and every method only forwarded to one of three identically shaped free
 /// functions. A new permission meant editing five places, and a change made in one copy could
 /// drift from the other, so the JSON API and the console could disagree about the same
-/// account. The accessors are implemented per type (their storage differs); every judgement
-/// lives here once.
+/// account. The accessors are implemented per type (their storage differs), and every
+/// judgement is one of the three functions above; `routes.rs`'s account/project helpers
+/// (`can_contribute_to_project`, `can_manage_project`, `account_can_manage`) delegate to the
+/// same ones, so a session and a form handler answer a permission question identically.
 pub(crate) trait SessionPermissions {
     fn account(&self) -> &Account;
     fn project(&self) -> &Project;
@@ -52,27 +78,15 @@ pub(crate) trait SessionPermissions {
     }
 
     fn can_contribute(&self) -> bool {
-        let (account, project) = (self.account(), self.project());
-        account.is_admin()
-            || project
-                .role_of(account.id)
-                .is_some_and(ProjectRole::can_contribute)
+        can_contribute(self.account(), self.project())
     }
 
     fn can_dispose(&self) -> bool {
-        let (account, project) = (self.account(), self.project());
-        account.is_admin()
-            || project
-                .role_of(account.id)
-                .is_some_and(ProjectRole::can_dispose)
+        can_dispose(self.account(), self.project())
     }
 
     fn can_manage_members(&self) -> bool {
-        let (account, project) = (self.account(), self.project());
-        account.is_admin()
-            || project
-                .role_of(account.id)
-                .is_some_and(ProjectRole::can_manage_members)
+        can_manage_members(self.account(), self.project())
     }
 }
 

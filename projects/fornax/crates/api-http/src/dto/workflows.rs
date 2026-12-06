@@ -89,8 +89,10 @@ pub struct PublishWorkflowForm {
 
 /// Map the form's `scope` value: `"platform"` becomes `Platform`, everything else `Account`.
 ///
-/// This is the one place in the module that accepts a wrong input instead of reporting it,
-/// because the form's select always submits one of the two.
+/// The tolerant mappings in this module accept a wrong value instead of reporting it: `scope`
+/// here (anything but `"platform"` becomes `Account`) and `parse_version_ref` below (a value
+/// without `@` or with a non-numeric version is treated as "no copy source"). The form's
+/// selects only submit values from these lists, so neither has an error path.
 pub fn parse_workflow_scope(value: Option<&str>) -> WorkflowScope {
     match value {
         Some("platform") => WorkflowScope::Platform,
