@@ -79,10 +79,10 @@ pub(crate) fn http_push(repo: &Repository, url: &str, force: bool) -> Result<()>
     let bundle = build_push_bundle(repo, force)?;
     let body = encode_bundle(&bundle);
     let base = url.trim_end_matches('/');
-    let response = send_with_busy_retry(
-        http_client().post(format!("{base}/push")).body(body),
-        "push",
-    )?;
+    // One client for the whole push: the bundle and the comment store are two
+    // requests to the same host, and a client per request would hand shake twice.
+    let client = http_client(url)?;
+    let response = send_with_busy_retry(client.post(format!("{base}/push")).body(body), "push")?;
     if !response.status().is_success() {
         let status = response.status();
         // The body of a failed push is the other end's text, kept only for the message
@@ -98,7 +98,7 @@ pub(crate) fn http_push(repo: &Repository, url: &str, force: bool) -> Result<()>
     // about the branch ([`record_pushed_refs`]).
     record_pushed_refs(repo, &bundle)?;
     let comments = send_with_busy_retry(
-        http_client()
+        client
             .put(format!("{base}/comments"))
             .body(repo.export_comments()?),
         "push comments",
@@ -195,12 +195,15 @@ struct HttpTransport {
 }
 
 impl HttpTransport {
-    pub(crate) fn new(url: &str) -> Self {
-        Self {
+    pub(crate) fn new(url: &str) -> Result<Self> {
+        Ok(Self {
             url: url.to_owned(),
             base: url.trim_end_matches('/').to_owned(),
-            client: http_client(),
-        }
+            // One client for the whole transfer: every listing page, record and
+            // ref read of a fetch is a request to the same host, and the pool
+            // this client holds is what keeps them on one connection.
+            client: http_client(url)?,
+        })
     }
 }
 
@@ -253,14 +256,16 @@ pub(crate) fn http_fetch(
     url: &str,
     branch: Option<&str>,
 ) -> Result<FetchTransfer> {
-    let mut transport = HttpTransport::new(url);
+    let mut transport = HttpTransport::new(url)?;
     fetch_over(repo, branch, &mut transport)
 }
 
 fn http_source(url: &str) -> Result<Option<String>> {
     let base = url.trim_end_matches('/');
-    let response =
-        send_with_busy_retry(http_client().get(format!("{base}/source")), "fetch source")?;
+    let response = send_with_busy_retry(
+        http_client(url)?.get(format!("{base}/source")),
+        "fetch source",
+    )?;
     if response.status() == reqwest::StatusCode::NOT_FOUND {
         return Ok(None);
     }
@@ -289,7 +294,7 @@ fn http_source(url: &str) -> Result<Option<String>> {
 /// the lock and takes the status alone.
 fn remote_refs(url: &str, failure: Failure) -> Result<Vec<(String, CommitHash)>> {
     let base = url.trim_end_matches('/');
-    let response = http_client()
+    let response = http_client(url)?
         .get(format!("{base}/refs"))
         .send()
         .context("fetch refs: send the request")?;
@@ -335,17 +340,139 @@ fn refs_failure(response: reqwest::blocking::Response, failure: Failure) -> Stri
     format!("HTTP {status}: {reason}")
 }
 
-fn http_client() -> reqwest::blocking::Client {
+/// The client every request to `url` is made with, and the one place the
+/// `Authorization` header is decided ([`authorization_for`]).
+///
+/// A client that cannot be built is an error and not a client without the header:
+/// the fallback this used to be dropped the token silently, and every request of
+/// the command then answered `401` with nothing saying the credential never left
+/// this process. The credential itself is read by [`bearer_token`], which applies
+/// the same rule to a token that could not be read.
+fn http_client(url: &str) -> Result<reqwest::blocking::Client> {
     let mut headers = reqwest::header::HeaderMap::new();
-    if let Some(token) = auth_token()
-        && let Ok(value) = reqwest::header::HeaderValue::from_str(&format!("Bearer {token}"))
+    if let Some(token) = bearer_token()?
+        && let Some(authorization) = authorization_for(url, Some(token.value.as_str()), &token.host)
     {
+        let value = reqwest::header::HeaderValue::from_str(&authorization).with_context(|| {
+            format!(
+                "http: the token configured for {} is not a header value",
+                token.host
+            )
+        })?;
         headers.insert(reqwest::header::AUTHORIZATION, value);
     }
     reqwest::blocking::Client::builder()
         .default_headers(headers)
         .build()
-        .unwrap_or_else(|_| reqwest::blocking::Client::new())
+        .with_context(|| format!("http: build the client for {url}"))
+}
+
+/// The host the bearer token belongs to, as the deployment that installs the token
+/// sets it ([`TOKEN_HOST_ENV`]).
+const TOKEN_HOST_ENV: &str = "ARCHE_TOKEN_HOST";
+
+/// The bearer token and the host it may be sent to.
+struct BearerToken {
+    /// The credential itself, the value `Authorization: Bearer <value>` carries.
+    value: String,
+    /// The host, and the port when it has one, this token belongs to.
+    host: String,
+}
+
+/// The token this command may send, with the host it may send it to.
+///
+/// The host is a separate setting ([`TOKEN_HOST_ENV`]) and not the URL being asked:
+/// the URL comes from the command line and from the workspace's `remote=`, so a
+/// mistyped or rewritten remote would be choosing the host the credential is sent
+/// to. The token is the control plane's admin credential over HTTP (design.md
+/// §14.4), so the deployment that writes it names the host next to it. A token with
+/// no host is an error rather than a token that is quietly never sent: a configured
+/// policy that does not apply must not look as if it did.
+fn bearer_token() -> Result<Option<BearerToken>> {
+    let Some(value) = auth_token()? else {
+        return Ok(None);
+    };
+    let host = std::env::var(TOKEN_HOST_ENV).ok();
+    bearer_token_from(value, host.as_deref())
+}
+
+/// [`bearer_token`] with the two settings given, so that the rule can be tested
+/// without the process environment.
+fn bearer_token_from(value: String, host: Option<&str>) -> Result<Option<BearerToken>> {
+    let host = host.map(str::trim).filter(|host| !host.is_empty());
+    let Some(host) = host else {
+        bail!(
+            "the Arche token is configured but {TOKEN_HOST_ENV} is not: set it to the host the \
+             token belongs to (host or host:port), so that the token is only sent there"
+        );
+    };
+    Ok(Some(BearerToken {
+        value,
+        host: host.to_owned(),
+    }))
+}
+
+/// Whether `url` is a request the token configured for `token_host` may be attached
+/// to, and the header value when it is.
+///
+/// The rule is the narrowest one that still works: the token only travels over
+/// `https`, where TLS authenticates the host name, and only to the host (and port,
+/// when the configured host names one) the token belongs to. Everything else is a
+/// request without the header - a plain `http` URL, another host, a host name the
+/// configured value does not match - because the alternative is handing the admin
+/// credential to whatever a URL happens to name.
+fn authorization_for(url: &str, token: Option<&str>, token_host: &str) -> Option<String> {
+    let token = token?;
+    if token.is_empty() {
+        return None;
+    }
+    let (host, port) = split_host_port(token_host)?;
+    let url = reqwest::Url::parse(url).ok()?;
+    if url.scheme() != "https" {
+        return None;
+    }
+    if !url.host_str()?.eq_ignore_ascii_case(host) {
+        return None;
+    }
+    if let Some(port) = port
+        && Some(port) != url.port_or_known_default()
+    {
+        return None;
+    }
+    Some(format!("Bearer {token}"))
+}
+
+/// The host and optional port a configured token host names: `host`, `host:port`, or
+/// a bracketed IPv6 address with or without a port.
+///
+/// Anything that is not just that - a path, a user, whitespace - is `None`, which
+/// attaches the token to nothing: a value this does not understand must not be read
+/// as "the host part of something longer".
+fn split_host_port(configured: &str) -> Option<(&str, Option<u16>)> {
+    if configured.is_empty()
+        || configured
+            .bytes()
+            .any(|byte| matches!(byte, b'/' | b'@' | b'?' | b'#' | b' ' | b'\t'))
+    {
+        return None;
+    }
+    if let Some(rest) = configured.strip_prefix('[') {
+        let (host, rest) = rest.split_once(']')?;
+        let port = match rest {
+            "" => None,
+            rest => Some(rest.strip_prefix(':')?.parse().ok()?),
+        };
+        return (!host.is_empty()).then_some((host, port));
+    }
+    match configured.rsplit_once(':') {
+        Some((host, port)) => {
+            if host.is_empty() || host.contains(':') {
+                return None;
+            }
+            Some((host, Some(port.parse().ok()?)))
+        }
+        None => Some((configured, None)),
+    }
 }
 
 use crate::fetch::FetchTransfer;
@@ -365,9 +492,22 @@ use crate::transport::listed_refs;
 use crate::transport::listing_path;
 use crate::transport::retry_while_busy;
 
-fn auth_token() -> Option<String> {
-    if let Ok(token) = std::env::var("ARCHE_TOKEN") {
-        return Some(token);
+/// The token this command was given, from the environment or from the first of the
+/// files that has one.
+///
+/// A token that is there but cannot be read is an error that names the file and the
+/// reason: the token used to be read with `if let Ok(...)`, so a file that existed
+/// and could not be read became a command that ran without credentials, and the
+/// caller saw a `401` about a server it could not tell apart from a wrong token. An
+/// empty token is the same kind of error: it is a configured credential that would
+/// apply to nothing.
+fn auth_token() -> Result<Option<String>> {
+    if let Ok(value) = std::env::var("ARCHE_TOKEN") {
+        let value = value.trim();
+        if value.is_empty() {
+            bail!("ARCHE_TOKEN is empty: a configured token is not one this client may ignore");
+        }
+        return Ok(Some(value.to_owned()));
     }
     let mut paths = vec![PathBuf::from("/run/foundry/arche_token")];
     if let Ok(config) = std::env::var("XDG_CONFIG_HOME") {
@@ -376,15 +516,35 @@ fn auth_token() -> Option<String> {
     if let Ok(home) = std::env::var("HOME") {
         paths.push(PathBuf::from(home).join(".config/arche/token"));
     }
+    token_from_files(&paths)
+}
+
+/// The first token among `paths`, in order.
+fn token_from_files(paths: &[PathBuf]) -> Result<Option<String>> {
     for path in paths {
-        if let Ok(token) = fs::read_to_string(path) {
-            let token = token.trim();
-            if !token.is_empty() {
-                return Some(token.to_owned());
+        match fs::read_to_string(path) {
+            Ok(token) => {
+                let token = token.trim();
+                if token.is_empty() {
+                    bail!(
+                        "{} is empty: a configured token is not one this client may ignore",
+                        path.display()
+                    );
+                }
+                return Ok(Some(token.to_owned()));
+            }
+            // A file that is not there is simply not a source of the token; every
+            // other failure is one this command has to report.
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                bail!(
+                    "{} cannot be read ({error}): the token was not sent",
+                    path.display()
+                )
             }
         }
     }
-    None
+    Ok(None)
 }
 /// Read an HTTP response body, bounding what the response declares as well as
 /// what it actually delivers.
@@ -427,4 +587,154 @@ fn read_http_text(
 ) -> Result<String> {
     let bytes = read_http_body_at_most(response, limit, what)?;
     String::from_utf8(bytes).with_context(|| format!("{what}: body is not UTF-8"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    /// The credential is the control plane's admin token (§14.4), so the request it
+    /// is attached to has to be the one host the token belongs to - and inside TLS,
+    /// where that host name is the one the certificate names.
+    #[test]
+    fn the_token_goes_to_its_own_host_over_tls_only() {
+        assert_eq!(
+            authorization_for(
+                "https://arche.example.test/repo",
+                Some("t"),
+                "arche.example.test"
+            ),
+            Some("Bearer t".to_owned()),
+            "the token was not sent to the host it belongs to"
+        );
+        assert_eq!(
+            authorization_for(
+                "https://ARCH.EXAMPLE.TEST:443/repo",
+                Some("t"),
+                "arch.example.test"
+            ),
+            Some("Bearer t".to_owned()),
+            "the host name was compared case-sensitively or without its default port"
+        );
+        for url in [
+            // Another host, whether the URL was typed or a workspace `remote=` was
+            // rewritten to it.
+            "https://any-host.example/repo",
+            // The right host, in the clear.
+            "http://arche.example.test/repo",
+            // A host name that merely starts with the configured one.
+            "https://arche.example.test.example/repo",
+        ] {
+            assert_eq!(
+                authorization_for(url, Some("t"), "arche.example.test"),
+                None,
+                "{url} was sent the token"
+            );
+        }
+        assert_eq!(
+            authorization_for(
+                "https://arche.example.test/repo",
+                None,
+                "arche.example.test"
+            ),
+            None,
+            "a request with no token carried one"
+        );
+    }
+
+    /// A configured host may name the port, and then only that port is the host the
+    /// token belongs to.
+    #[test]
+    fn a_configured_host_may_name_a_port() {
+        assert_eq!(
+            authorization_for(
+                "https://arche.example.test:8443/repo",
+                Some("t"),
+                "arche.example.test:8443"
+            ),
+            Some("Bearer t".to_owned()),
+            "a matching port did not carry the token"
+        );
+        for url in [
+            "https://arche.example.test/repo",
+            "https://arche.example.test:9443/repo",
+        ] {
+            assert_eq!(
+                authorization_for(url, Some("t"), "arche.example.test:8443"),
+                None,
+                "{url} was sent a token configured for another port"
+            );
+        }
+        // A configured value that is not a host - a URL, a user, whitespace - names
+        // no host, so no request carries the token.
+        for configured in [
+            "https://arche.example.test",
+            "user@arche.example.test",
+            "arche.example.test/repos",
+            "arche.example.test:not-a-port",
+        ] {
+            assert_eq!(
+                authorization_for("https://arche.example.test/repo", Some("t"), configured),
+                None,
+                "{configured} was read as a host"
+            );
+        }
+    }
+
+    /// A token with no host would be attached to nothing, and a command that then
+    /// answered `401` would look like a bad token instead of a policy that never
+    /// applied: it is an error.
+    #[test]
+    fn a_token_with_no_host_is_refused() {
+        for host in [None, Some(""), Some("   ")] {
+            let error = match bearer_token_from("t".to_owned(), host) {
+                Ok(_) => panic!("a token with no host was accepted"),
+                Err(error) => error,
+            };
+            let message = format!("{error:#}");
+            assert!(message.contains(TOKEN_HOST_ENV), "{message}");
+        }
+        let token = match bearer_token_from("t".to_owned(), Some(" arche.example.test ")) {
+            Ok(Some(token)) => token,
+            Ok(None) => panic!("a token with a host was not there"),
+            Err(error) => panic!("a token with a host was refused: {error:#}"),
+        };
+        assert_eq!(token.value, "t");
+        assert_eq!(token.host, "arche.example.test");
+    }
+
+    /// A token file that exists and cannot be read is named in the error, with the
+    /// reason: it used to be the same as a token that was never configured.
+    #[test]
+    fn a_token_file_that_cannot_be_read_is_named() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().to_path_buf();
+        let error = token_from_files(std::slice::from_ref(&path))
+            .expect_err("a directory was read as a token");
+        let message = format!("{error:#}");
+        assert!(
+            message.contains(&path.display().to_string()),
+            "the path that could not be read was not named: {message}"
+        );
+        assert!(message.contains("cannot be read"), "{message}");
+
+        let mut empty = tempfile::NamedTempFile::new_in(directory.path()).unwrap();
+        empty.write_all(b"\n\n").unwrap();
+        let error = token_from_files(&[empty.path().to_path_buf()])
+            .expect_err("an empty token was accepted");
+        assert!(
+            format!("{error:#}").contains("is empty"),
+            "an empty token file was not reported: {error:#}"
+        );
+
+        // A file that is not there is not a token source, and there is an answer
+        // even when none of them is.
+        let missing = directory.path().join("no-such-token");
+        assert!(
+            token_from_files(&[missing])
+                .expect("a missing token file was an error")
+                .is_none()
+        );
+    }
 }

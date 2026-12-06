@@ -3,6 +3,8 @@
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use arche_core::pack::encode_bundle;
@@ -43,7 +45,7 @@ pub(crate) fn ssh_push(repo: &Repository, url: &str, force: bool) -> Result<()> 
     // replacing it.
     repo.import_comments(&bytes, true)?;
     drop(stdin);
-    let _ = child.wait();
+    ssh_wait(&mut child, "ssh push")?;
     Ok(())
 }
 
@@ -364,10 +366,10 @@ impl Transport for SshTransport {
 
     fn finish(&mut self) -> Result<()> {
         // Closing the session is what lets the child finish; the transfer does not
-        // wait on the other end while it holds the maintenance guard.
+        // wait on the other end while it holds the maintenance guard, and the wait
+        // itself is bounded ([`ssh_wait`]).
         drop(self.stdin.take());
-        let _ = self.child.wait();
-        Ok(())
+        ssh_wait(&mut self.child, "ssh fetch")
     }
 }
 
@@ -383,23 +385,139 @@ pub(crate) fn ssh_fetch(
 
 fn ssh_connect(url: &str) -> Result<(Child, ChildStdin, BufReader<ChildStdout>)> {
     let (authority, port, path) = parse_ssh_url(url)?;
-    let mut command = Command::new("ssh");
-    if let Some(port) = port {
-        command.args(["-p", &port]);
-    }
-    command
-        .arg(authority)
-        .arg("arche")
-        .arg("serve")
-        .arg("--stdio")
-        .arg("--root")
-        .arg(path)
+    let args = ssh_command_args(port.as_deref(), &authority, &path)?;
+    let mut child = Command::new("ssh")
+        .args(&args)
         .stdin(Stdio::piped())
-        .stdout(Stdio::piped());
-    let mut child = command.spawn().context("spawn ssh")?;
+        .stdout(Stdio::piped())
+        .spawn()
+        .with_context(|| format!("spawn ssh to {authority}"))?;
     let stdin = child.stdin.take().context("ssh stdin")?;
     let stdout = child.stdout.take().context("ssh stdout")?;
     Ok((child, stdin, BufReader::new(stdout)))
+}
+
+/// How long `ssh` may take to connect and authenticate before it gives up.
+///
+/// Without it a host that does not answer - a blackholed address, a SYN that is
+/// dropped in the middle - is left to the kernel's TCP timeout, and this command
+/// waits for as long as the network decides.
+const SSH_CONNECT_TIMEOUT_SECS: u32 = 30;
+
+/// How often `ssh` asks the other end whether the connection is still alive, and how
+/// many of those may go unanswered before it gives up.
+///
+/// Together they bound a peer that stops answering after the session is up - a
+/// forced command that hangs, an `sshd` that is killed - at about two minutes: the
+/// commands below read the session's answers with no bound of their own, so this is
+/// what turns "the remote stopped talking" into the end of the child process and a
+/// read that returns. The numbers are the ones that fit under `agentd`'s fallback of
+/// five minutes without output, which `progress.rs`'s 30-second heartbeat otherwise
+/// keeps away, so a stuck session ends here first and with an error.
+const SSH_SERVER_ALIVE_INTERVAL_SECS: u32 = 30;
+
+/// See [`SSH_SERVER_ALIVE_INTERVAL_SECS`].
+const SSH_SERVER_ALIVE_COUNT_MAX: u32 = 4;
+
+/// How long a finished session may take to exit.
+///
+/// Every answer the transfer needed has been read when [`ssh_wait`] is called, so
+/// what is left is `ssh` closing the channel and the remote's command exiting: a
+/// wait whose length the remote would otherwise decide.
+const SSH_EXIT_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// How often [`ssh_wait`] looks again while the child is still there.
+const SSH_WAIT_POLL: Duration = Duration::from_millis(50);
+
+/// The arguments `ssh` is started with, for a remote at `authority` serving `root`.
+///
+/// The options are the bound on the three ways a session can otherwise hang: without
+/// `BatchMode` a host key that is not in `known_hosts` or a key that needs a
+/// passphrase makes `ssh` ask on the terminal, while this process waits on the
+/// session's pipes for an answer that cannot come; `ConnectTimeout` bounds the
+/// connection itself; the two `ServerAlive` options end a session whose peer stopped
+/// answering. `ssh_wait` bounds the exit.
+fn ssh_command_args(port: Option<&str>, authority: &str, root: &str) -> Result<Vec<String>> {
+    // Never ask anything: the pipes this process holds are the protocol's, and a
+    // question written to the terminal is a command that never returns.
+    let mut args = vec![
+        "-o".to_owned(),
+        "BatchMode=yes".to_owned(),
+        "-o".to_owned(),
+        format!("ConnectTimeout={SSH_CONNECT_TIMEOUT_SECS}"),
+        "-o".to_owned(),
+        format!("ServerAliveInterval={SSH_SERVER_ALIVE_INTERVAL_SECS}"),
+        "-o".to_owned(),
+        format!("ServerAliveCountMax={SSH_SERVER_ALIVE_COUNT_MAX}"),
+    ];
+    if let Some(port) = port {
+        args.push("-p".to_owned());
+        args.push(port.to_owned());
+    }
+    args.push(authority.to_owned());
+    args.push("arche".to_owned());
+    args.push("serve".to_owned());
+    args.push("--stdio".to_owned());
+    args.push("--root".to_owned());
+    // Not a plain argument: see [`shell_word`].
+    args.push(shell_word(root)?);
+    Ok(args)
+}
+
+/// `root` as one shell word, for a command line a remote shell splits again.
+///
+/// `ssh` does not pass these arguments to the other end as arguments: it joins them
+/// with spaces into one command line, which the remote's shell parses. So a path
+/// given as one `.arg()` is not one word there - `/srv/arche/project a` becomes
+/// `--root /srv/arche/project` and an extra `a` - and a path holding `;`, `$(...)`,
+/// backticks or quotes is a command this client runs as the account the key was
+/// authorised for. `check_ssh_authority` guards the same boundary for the authority;
+/// this is the path half of it (design.md §14.4: the producer quotes shell words,
+/// and refuses what cannot be quoted).
+///
+/// Single quotes are what makes every other byte literal. A `'` cannot be written
+/// inside single quotes, and CR or LF would end the command line (or the line above
+/// it), so a path holding one is refused with the path in the message instead of
+/// being silently cut into something else.
+fn shell_word(root: &str) -> Result<String> {
+    if let Some(bad) = root
+        .chars()
+        .find(|ch| matches!(ch, '\'' | '\r' | '\n' | '\0'))
+    {
+        bail!(
+            "ssh url path {root:?} holds {bad:?}, which cannot be given to the remote shell as one \
+             word"
+        );
+    }
+    Ok(format!("'{root}'"))
+}
+
+/// Wait for the child to exit, but not for as long as the other end likes.
+///
+/// Every answer has been read by the time this is called, so the remaining wait is
+/// the remote's command ending. `ServerAlive` normally ends a peer that stopped
+/// answering; this is the bound for an `ssh` that does not, and the error says the
+/// command can be run again rather than leaving it hanging.
+fn ssh_wait(child: &mut Child, what: &str) -> Result<()> {
+    let deadline = Instant::now() + SSH_EXIT_TIMEOUT;
+    loop {
+        if child
+            .try_wait()
+            .with_context(|| format!("{what}: wait for ssh"))?
+            .is_some()
+        {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            bail!(
+                "{what}: the ssh session did not exit within {} s - run the command again",
+                SSH_EXIT_TIMEOUT.as_secs()
+            );
+        }
+        thread::sleep(SSH_WAIT_POLL);
+    }
 }
 
 fn parse_ssh_url(url: &str) -> Result<(String, Option<String>, String)> {
@@ -706,5 +824,111 @@ mod tests {
         let mut reader = RefusalThenTheNextCommand(Some(refusal.as_bytes()));
         let error = read_ssh_file_list(&mut reader).expect_err("a refusal was read as a listing");
         assert!(format!("{error:#}").contains("cannot be read"), "{error:#}");
+    }
+
+    /// The remote path is one shell word: it is quoted here, where it still is one
+    /// word, because `ssh` joins its arguments into a command line the remote shell
+    /// splits again.
+    #[test]
+    fn the_remote_path_is_one_shell_word() {
+        let (authority, port, path) =
+            parse_ssh_url("ssh://foundry@example.test/srv/arche/project a").unwrap();
+        let args = ssh_command_args(port.as_deref(), &authority, &path).unwrap();
+        assert_eq!(
+            args.last().unwrap(),
+            &"'/srv/arche/project a'",
+            "the remote path was not quoted as one word"
+        );
+        // The characters a shell would act on are literal inside the word.
+        for path in [
+            "/srv/arche/a;id",
+            "/srv/arche/$(id)",
+            "/srv/arche/`id`",
+            "/srv/arche/a\"b",
+            "/srv/arche/a\\\\b",
+        ] {
+            let word = shell_word(path).unwrap();
+            assert_eq!(word, format!("'{path}'"), "{path} was not quoted literally");
+            assert!(
+                word.starts_with('\'') && word.ends_with('\''),
+                "{path}: {word}"
+            );
+            assert_eq!(word.matches(';').count(), path.matches(';').count());
+        }
+        // A plain path and the authority are unchanged in what they mean: the
+        // authority is still one argument `ssh` reads as a host, and the path one
+        // word `--root` takes.
+        let args = ssh_command_args(None, "foundry@example.test", "/repos/a").unwrap();
+        assert!(args.contains(&"foundry@example.test".to_owned()));
+        assert_eq!(args.last().unwrap(), &"'/repos/a'");
+    }
+
+    /// A path that cannot be written as one single-quoted word is refused, in words
+    /// that name it, instead of being cut into a different command.
+    #[test]
+    fn a_path_that_cannot_be_quoted_is_refused() {
+        for path in [
+            "/srv/arche/it's",
+            "/srv/arche/a\rb",
+            "/srv/arche/a\nb",
+            "/srv/arche/a\0b",
+        ] {
+            let error =
+                shell_word(path).expect_err(&format!("{path:?} was given to the remote shell"));
+            let message = format!("{error:#}");
+            assert!(message.contains("ssh url path"), "{path:?}: {message}");
+            assert!(message.contains("remote shell"), "{path:?}: {message}");
+        }
+        // The URL still parses - the refusal is at the boundary where the word is
+        // written, so it covers the path from `remote=` and from the command line
+        // alike.
+        let (authority, port, path) = parse_ssh_url("ssh://host/srv/a;id").unwrap();
+        assert_eq!(path, "/srv/a;id");
+        assert!(ssh_command_args(port.as_deref(), &authority, &path).is_ok());
+        let (authority, port, path) = parse_ssh_url("ssh://host/srv/it's").unwrap();
+        assert!(
+            ssh_command_args(port.as_deref(), &authority, &path).is_err(),
+            "a path with a quote reached ssh"
+        );
+    }
+
+    /// Nothing `ssh` is started with can make it ask a question, and every wait it
+    /// owns is bounded: the connection timeout, the two keepalive values, and the
+    /// batch mode that turns an unrecorded host key or a passphrase into a failure.
+    #[test]
+    fn the_ssh_call_is_bounded_and_never_asks_anything() {
+        let args = ssh_command_args(Some("2222"), "foundry@example.test", "/repos/a").unwrap();
+        assert_eq!(
+            args,
+            vec![
+                "-o".to_owned(),
+                "BatchMode=yes".to_owned(),
+                "-o".to_owned(),
+                format!("ConnectTimeout={SSH_CONNECT_TIMEOUT_SECS}"),
+                "-o".to_owned(),
+                format!("ServerAliveInterval={SSH_SERVER_ALIVE_INTERVAL_SECS}"),
+                "-o".to_owned(),
+                format!("ServerAliveCountMax={SSH_SERVER_ALIVE_COUNT_MAX}"),
+                "-p".to_owned(),
+                "2222".to_owned(),
+                "foundry@example.test".to_owned(),
+                "arche".to_owned(),
+                "serve".to_owned(),
+                "--stdio".to_owned(),
+                "--root".to_owned(),
+                "'/repos/a'".to_owned(),
+            ]
+        );
+        // The bounds are worth something next to the fallback they have to fit under
+        // (`agentd` ends a command after five minutes without output).
+        let bounded = Duration::from_secs(
+            u64::from(SSH_CONNECT_TIMEOUT_SECS)
+                + u64::from(SSH_SERVER_ALIVE_INTERVAL_SECS) * u64::from(SSH_SERVER_ALIVE_COUNT_MAX),
+        );
+        assert!(
+            bounded < Duration::from_secs(300),
+            "the ssh bounds outlast agentd's fallback"
+        );
+        assert!(SSH_EXIT_TIMEOUT < Duration::from_secs(300));
     }
 }
