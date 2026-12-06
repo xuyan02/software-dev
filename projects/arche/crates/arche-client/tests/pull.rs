@@ -452,3 +452,131 @@ fn a_pull_onto_brings_another_branch_into_the_current_one() {
         "a rebase that cannot merge an object must name it, got: {error}"
     );
 }
+
+/// The names a listing gave and the remote does not have are a collection pass on the
+/// other end, and one fresh listing answers for a whole batch of them; a remote whose names
+/// keep disappearing is what the relist budget ends ([`MAX_RELISTS`]). The answer names the
+/// command that asked, the branch, the remote and the records that are missing: it used to
+/// say `fetch:` and nothing else, so a `pull` (or a `pull --discard`, or a `clone`) failure
+/// was read as a `fetch` one and the lost records - the only thing a caller could act on -
+/// were not in it.
+#[test]
+fn a_pull_names_the_records_a_fresh_listing_keeps_losing() {
+    let tip = CommitHash(Hash32::sha256(b"a tip this pull never reads"));
+    let (address, listings) = vanishing_remote(format!("main\t{}\n", tip.to_hex()));
+    let url = format!("http://{address}/repo");
+    let temp = TempDir::new().unwrap();
+    let repo = open_pulling(temp.path(), &url);
+
+    let error = arche_client::pull(&repo, false, false)
+        .expect_err("a remote that keeps losing the names it listed");
+
+    let message = format!("{error:#}");
+    assert!(
+        message.contains("pull:"),
+        "the failure does not name the command that asked: {message}"
+    );
+    assert!(
+        !message.contains("fetch:"),
+        "a pull failure is reported as a fetch one: {message}"
+    );
+    assert!(
+        message.contains("origin/main"),
+        "the failure does not name the branch it is about: {message}"
+    );
+    assert!(
+        message.contains(&address.to_string()),
+        "the failure does not name the remote: {message}"
+    );
+    assert!(
+        message.contains("symbols/"),
+        "the failure does not name a record that is gone: {message}"
+    );
+    assert!(
+        message.contains("taken again 4 times"),
+        "the failure does not say how often the listing was taken again: {message}"
+    );
+    // One listing, and the [`MAX_RELISTS`] the message names taken again: the count the
+    // error reports is the count of takes the transfer made.
+    assert_eq!(
+        listings.load(Ordering::SeqCst),
+        5,
+        "the transfer did not take the listing again as often as the message says"
+    );
+}
+
+/// `pull --rebase --manual` keeps the local tip on a `rebase-backup/<branch>-...` branch
+/// before it resets the branch. The name used to be distinguished by the second alone, so
+/// two rebases of one workspace in the same second asked for the same ref: `branch_create`
+/// refused the second (`pull` failed on the backup, the local work untouched and the user
+/// left to guess which branch to delete), or an overwrite would have replaced the only
+/// record of the earlier local work with the later one. `agent-runtime` runs
+/// `pull --rebase` and `pull --rebase --manual` back to back, so this is the normal case
+/// for a workspace that has to rebase twice.
+///
+/// The name now carries the local tip's short hash, so two different tips never collide;
+/// this rebases twice with no pause between them and checks that both backups are there and
+/// point at the tip each rebase replaced.
+#[test]
+fn two_manual_rebases_in_a_row_keep_both_backups() {
+    let origin_dir = TempDir::new().unwrap();
+    let origin = Repository::init(origin_dir.path()).unwrap();
+    origin.create_technical_system("on-main").unwrap();
+    origin.add_all().unwrap();
+    origin.commit_index("on main", false).unwrap();
+    let remote = origin_dir.path().to_str().unwrap().to_owned();
+    let temp = TempDir::new().unwrap();
+    let repo = arche_client::clone_from(&remote, temp.path().join("clone"), Some("main")).unwrap();
+
+    // The first divergence: local work, and the remote's own commit beside it.
+    repo.create_technical_system("local-one").unwrap();
+    repo.add_all().unwrap();
+    let local_one = repo.commit_index("local one", false).unwrap();
+    origin.create_technical_system("remote-one").unwrap();
+    origin.add_all().unwrap();
+    let remote_one = origin.commit_index("remote one", false).unwrap();
+    let first = match arche_client::pull(&repo, true, true).unwrap() {
+        arche_client::PullOutcome::ManualRebase { backup, .. } => backup,
+        arche_client::PullOutcome::Normal => panic!("a diverged branch was pulled as in sync"),
+    };
+    assert_eq!(repo.head_commit().unwrap(), remote_one);
+
+    // The second, in the same second: the pull that used to fail on the first backup.
+    repo.create_technical_system("local-two").unwrap();
+    repo.add_all().unwrap();
+    let local_two = repo.commit_index("local two", false).unwrap();
+    origin.create_technical_system("remote-two").unwrap();
+    origin.add_all().unwrap();
+    let remote_two = origin.commit_index("remote two", false).unwrap();
+    let second = match arche_client::pull(&repo, true, true).unwrap() {
+        arche_client::PullOutcome::ManualRebase { backup, .. } => backup,
+        arche_client::PullOutcome::Normal => panic!("a diverged branch was pulled as in sync"),
+    };
+
+    assert_ne!(
+        first, second,
+        "two rebases of different local tips asked for the same backup branch"
+    );
+    assert_eq!(
+        repo.ref_hash(&format!("refs/heads/{first}")).unwrap(),
+        Some(local_one),
+        "the first rebase's local tip is not on its backup branch"
+    );
+    assert_eq!(
+        repo.ref_hash(&format!("refs/heads/{second}")).unwrap(),
+        Some(local_two),
+        "the second rebase's local tip is not on its backup branch"
+    );
+    assert_eq!(repo.head_commit().unwrap(), remote_two);
+    let backups: Vec<String> = repo
+        .branch_list()
+        .unwrap()
+        .into_iter()
+        .filter(|branch| branch.starts_with("rebase-backup/main-"))
+        .collect();
+    assert_eq!(
+        backups.len(),
+        2,
+        "the two rebases left {backups:?} instead of two backups"
+    );
+}
