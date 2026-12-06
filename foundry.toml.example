@@ -81,7 +81,7 @@ openai_model = "deepseek-chat"          # FOUNDRY_OPENAI_MODEL
 
 # Read straight from the environment by the control plane (no file key):
 #   FOUNDRY_GIT_GATEWAY_ROOT  bare repositories served by the git gateway
-#                             (default `<arche_root>/git`)
+#                             (default `<foundry dir>/git`, i.e. `~/.foundry/git`)
 #   FOUNDRY_WORKFLOW_DIR      file-system workflow-definition directory; when
 #                             unset, `<cwd>/workflows` if it exists, otherwise
 #                             `projects/foundry/workflows`. The chosen path is

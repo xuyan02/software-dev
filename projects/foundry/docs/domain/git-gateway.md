@@ -51,7 +51,7 @@ git -c http.extraHeader="Authorization: Bearer <token>" \
 
 ## 存储
 
-- 网关根目录默认是 `<arche_root>/git`；
+- 网关根目录默认是 `<foundry dir>/git`（即 `~/.foundry/git`，与 `arche_root` 无关）；
 - 可用环境变量 `FOUNDRY_GIT_GATEWAY_ROOT` 覆盖；
 - 每个项目一个 bare repository：`<root>/<project-id>.git`。
 
