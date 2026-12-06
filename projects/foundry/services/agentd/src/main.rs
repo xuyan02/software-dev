@@ -1275,12 +1275,29 @@ async fn execute_task(
 /// same task again - the silent stop `skills/arche.md` and the interaction
 /// reviewer prompts tell the model the runtime handles.
 ///
-/// The comment carries `reason` through [`redact_log_line`] (it can quote a
-/// failed `shell` call). The operation is the platform-level `{stage}:failed`
-/// (the reserved `failed` operation, qualified with the stage the task is in):
-/// it parks the task in `failed` without moving the stage, so a retry resumes
-/// the same stage. Review stages have no `review_lN:failed` operation, which is
-/// why this is the only sender for that side.
+/// The report is the task comment: it carries `reason` through
+/// [`redact_log_line`] (it can quote a failed `shell` call), so the reason always
+/// lands where the task can see it. Before writing it this sends the
+/// stage-qualified `{stage}:failed`, because the comment has to state what the
+/// platform actually did with it - `{stage}:failed` is not a command every
+/// workflow accepts:
+///
+/// - a workflow that declares `failed` in this stage runs that failure exit:
+///   `code_develop`'s `merge_request`, `merge` and `resolve` and the four
+///   `code_review_lN_full` workflows' `review` do;
+/// - a schema-v1 workflow (`crates/domain/src/task/definitions/*.json`, which is
+///   what the design flows use) declares no stage `failed`, so the platform
+///   reads the qualified name as the reserved task-state command: it parks the
+///   task in `failed`, keeps the stage and a `retry` resumes it;
+/// - a `.workflow` file (schema v2) whose stage declares no `failed` - e.g.
+///   `code_develop`'s `develop`, `review` and `verify`, or every stage of
+///   `development_iteration`, `software_development` and `triage` - refuses the
+///   operation (`InvalidOperation`), and the comment is then the visible stop.
+///
+/// Either way a comment lands, which is what keeps a failed round from looking
+/// like an idle one.
+/// `stage_failed_follows_the_workflow_on_v2_and_parks_the_task_on_v1` pins all
+/// three answers against the real transition rules.
 async fn report_task_failure(
     client: &FoundryClient,
     task_id: Uuid,
@@ -1289,28 +1306,40 @@ async fn report_task_failure(
 ) {
     let reason = redact_log_line(reason);
     let stage_name = stage.unwrap_or("unknown");
-    let body =
-        format!("本轮在阶段 `{stage_name}` 运行时失败，任务停在原阶段，可用 retry 重试：{reason}");
+    // The operation goes first so that the comment can state its real outcome
+    // instead of promising a `failed` state (and a `retry`) the platform may
+    // refuse. `retry` is only accepted on a failed task, so a refused operation
+    // means the task needs a human.
+    let outcome = match stage {
+        Some(stage) => {
+            let operation = format!("{stage}:{}", foundry_domain::FAILED_OPERATION);
+            let key = Uuid::now_v7().to_string();
+            match client.send_task_operation(task_id, &operation, &key).await {
+                Ok(_) => format!(
+                    "平台接受了 `{operation}`：本阶段若声明了失败出口，任务已按它转移；否则任务被置为 `failed`，阶段不变，`retry` 从本阶段续跑。"
+                ),
+                Err(operation_error) => {
+                    tracing::warn!(
+                        task_id = %task_id,
+                        operation = %operation,
+                        error = %operation_error,
+                        "cannot send the failure operation"
+                    );
+                    format!(
+                        "平台未接受 `{operation}`（{}）：任务留在阶段 `{stage}`，`retry` 只对 `failed` 状态的任务有效，因此需要人工处理。",
+                        redact_log_line(&operation_error.to_string())
+                    )
+                }
+            }
+        }
+        None => "任务没有阶段，阶段限定的失败操作无从发送。".to_string(),
+    };
+    let body = format!("本轮在阶段 `{stage_name}` 运行时失败。{outcome}\n\n失败原因：{reason}");
     if let Err(comment_error) = client.comment_task(task_id, &body).await {
         tracing::warn!(
             task_id = %task_id,
             error = %comment_error,
             "cannot write the failure comment"
-        );
-    }
-    let Some(stage) = stage else {
-        // A task without a stage cannot take a qualified operation, and a bare
-        // `failed` is rejected by the API: the comment above is all we can do.
-        return;
-    };
-    let operation = format!("{stage}:{}", foundry_domain::FAILED_OPERATION);
-    let key = Uuid::now_v7().to_string();
-    if let Err(operation_error) = client.send_task_operation(task_id, &operation, &key).await {
-        tracing::warn!(
-            task_id = %task_id,
-            operation = %operation,
-            error = %operation_error,
-            "cannot send the failure operation"
         );
     }
 }
@@ -3469,6 +3498,16 @@ mod tests {
 
     /// Answer `count` requests with `{"ok":true}` and hand the raw requests back.
     async fn answer_requests(count: usize) -> (String, tokio::task::JoinHandle<Vec<String>>) {
+        answer_requests_with(vec![("200 OK", "{\"ok\":true}"); count]).await
+    }
+
+    /// Answer one request per `(status, body)` pair, in order, and hand the raw
+    /// requests back. The failure reporter has to cope with the API refusing its
+    /// operation while accepting its comment, so the stub has to answer two
+    /// different statuses in one round.
+    async fn answer_requests_with(
+        answers: Vec<(&'static str, &'static str)>,
+    ) -> (String, tokio::task::JoinHandle<Vec<String>>) {
         use tokio::io::AsyncWriteExt;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
@@ -3476,12 +3515,11 @@ mod tests {
         let address = listener.local_addr().expect("stub address");
         let handle = tokio::spawn(async move {
             let mut requests = Vec::new();
-            for _ in 0..count {
+            for (status, body) in answers {
                 let (mut socket, _) = listener.accept().await.expect("accept the request");
                 requests.push(read_http_request(&mut socket).await);
-                let body = "{\"ok\":true}";
                 let response = format!(
-                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
                     body.len()
                 );
                 socket
@@ -3528,9 +3566,9 @@ mod tests {
 
     /// A graph node that fails leaves no operation behind, so the task sits in
     /// its stage for ever unless the runtime reports it. `report_task_failure`
-    /// is that report: one comment carrying the (redacted) reason and the
-    /// platform-level `{stage}:failed`, which parks the task without moving the
-    /// stage. No capsule or podman is involved: the task API is a local stub.
+    /// is that report: the stage-qualified `{stage}:failed` and one comment
+    /// carrying the (redacted) reason together with the operation's outcome.
+    /// No capsule or podman is involved: the task API is a local stub.
     #[tokio::test]
     async fn a_failed_agent_round_reports_a_comment_and_the_failed_operation() {
         let task_id = Uuid::now_v7();
@@ -3545,35 +3583,222 @@ mod tests {
         let client = FoundryClient::new(&base, "token", project_id.to_string());
         let reason =
             format!("agent graph error: cannot snapshot the open review comments: {secret}");
-        report_task_failure(&client, task_id, Some("review_l2"), &reason).await;
+        report_task_failure(&client, task_id, Some("review"), &reason).await;
         let requests = handle.await.expect("the stub answered");
 
         assert_eq!(requests.len(), 2, "{requests:?}");
         assert!(
-            requests[0].starts_with(&format!("POST /api/v1/tasks/{task_id}/comments ")),
+            requests[0].starts_with(&format!("POST /api/v1/tasks/{task_id}/operations ")),
             "{}",
             requests[0]
         );
         assert!(
-            requests[0].contains("review_l2") && requests[0].contains("agent graph error"),
+            requests[0].contains("\"operation\":\"review:failed\""),
+            "the task has to be sent the platform-level failed operation: {}",
+            requests[0]
+        );
+        assert!(
+            requests[1].starts_with(&format!("POST /api/v1/tasks/{task_id}/comments ")),
+            "{}",
+            requests[1]
+        );
+        assert!(
+            requests[1].contains("`review`") && requests[1].contains("agent graph error"),
             "the task comment has to name the stage and the failure: {}",
-            requests[0]
+            requests[1]
         );
         assert!(
-            !requests[0].contains(secret) && requests[0].contains("***"),
+            requests[1].contains("平台接受了"),
+            "the comment has to say what the platform did with the operation: {}",
+            requests[1]
+        );
+        assert!(
+            !requests[1].contains(secret) && requests[1].contains("***"),
             "the failure comment leaks a secret: {}",
+            requests[1]
+        );
+    }
+
+    /// The other half of the same report: a workflow whose stage declares no
+    /// `failed` refuses the operation (see
+    /// `stage_failed_follows_the_workflow_on_v2_and_parks_the_task_on_v1`).
+    /// The task then keeps its stage and `retry` is not available, so the
+    /// comment has to say that instead of promising a retry - and it still has
+    /// to land, otherwise the round is the silent stop this reports.
+    #[tokio::test]
+    async fn a_rejected_failure_operation_still_leaves_a_visible_comment() {
+        let task_id = Uuid::now_v7();
+        let project_id = Uuid::now_v7();
+        let (base, handle) = answer_requests_with(vec![
+            (
+                "400 Bad Request",
+                "{\"error\":\"invalid_operation\",\"message\":\"develop:failed\"}",
+            ),
+            ("200 OK", "{\"ok\":true}"),
+        ])
+        .await;
+        let client = FoundryClient::new(&base, "token", project_id.to_string());
+        report_task_failure(&client, task_id, Some("develop"), "agent graph error: boom").await;
+        let requests = handle.await.expect("the stub answered");
+
+        assert_eq!(requests.len(), 2, "{requests:?}");
+        assert!(
+            requests[0].contains("\"operation\":\"develop:failed\""),
+            "{}",
             requests[0]
         );
         assert!(
-            requests[1].starts_with(&format!("POST /api/v1/tasks/{task_id}/operations ")),
+            requests[1].starts_with(&format!("POST /api/v1/tasks/{task_id}/comments ")),
             "{}",
             requests[1]
         );
+        let comment = &requests[1];
         assert!(
-            requests[1].contains("\"operation\":\"review_l2:failed\""),
-            "the task has to be parked with the platform-level failed operation: {}",
-            requests[1]
+            comment.contains("平台未接受") && comment.contains("develop:failed"),
+            "the comment has to name the refused operation: {comment}"
         );
+        assert!(
+            comment.contains("需要人工处理") && !comment.contains("从本阶段续跑"),
+            "a refused operation leaves the task without retry, and the comment has to say so: \
+             {comment}"
+        );
+        assert!(
+            comment.contains("agent graph error: boom"),
+            "the reason has to reach the task: {comment}"
+        );
+    }
+
+    /// `report_task_failure` states the platform's answer instead of promising
+    /// one, and that answer follows the transition rules, not the operation
+    /// name. Pinning them here keeps the comment text (`services/agentd`) and
+    /// `agents/README.md` honest when the definitions change. Nothing is
+    /// stubbed: these are the real transition rules, so the three answers are
+    /// the three cases `report_task_failure` has to describe.
+    #[tokio::test]
+    async fn stage_failed_follows_the_workflow_on_v2_and_parks_the_task_on_v1() {
+        let foundry = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+
+        // 1. A v2 stage that declares `failed` runs that exit: the review
+        //    workflows move the task into their `failed` stage.
+        let review = file_workflow(&foundry, "code_review_l2_full");
+        let review_task = task_at_stage("code_review_l2_full", "review");
+        let review_task_id = review_task.id;
+        let exited = send_from_role(&review, review_task, "reviewer", "review:failed")
+            .await
+            .expect("a review stage declares `failed`");
+        assert_eq!(exited.task.id, review_task_id);
+        assert_eq!(exited.task.state, foundry_domain::TaskState::Failed);
+        assert_eq!(exited.task.stage.as_deref(), Some("failed"));
+
+        // 2. A v2 stage that declares no `failed` refuses it: `develop` has no
+        //    failure operation, so nothing about the task changes.
+        let code_develop = file_workflow(&foundry, "code_develop");
+        let refused = send_from_role(
+            &code_develop,
+            task_at_stage("code_develop", "develop"),
+            "task_developer",
+            "develop:failed",
+        )
+        .await;
+        match refused {
+            // The stage prefix is stripped before the stage is looked up, so the
+            // error names the bare `failed`: `develop` has no such operation.
+            Err(foundry_domain::TaskError::InvalidOperation(operation)) => {
+                assert_eq!(operation, "failed")
+            }
+            Err(other) => panic!("unexpected error: {other:?}"),
+            Ok(mutation) => panic!(
+                "a v2 stage without `failed` accepted the operation and moved the task to {:?}",
+                mutation.task.stage
+            ),
+        }
+
+        // 3. A schema-v1 workflow declares no stage `failed` either, but the
+        //    platform reads the qualified name as the task-state command: the
+        //    task is `failed` and keeps its stage.
+        use foundry_domain::TaskWorkflow as _;
+        let design = foundry_domain::builtin_workflows()
+            .iter()
+            .find(|workflow| workflow.id() == "interaction_design")
+            .expect("the interaction_design definition is built in")
+            .clone();
+        let parked = send_from_role(
+            &design,
+            task_at_stage("interaction_design", "design"),
+            "designer",
+            "design:failed",
+        )
+        .await
+        .expect("a schema-v1 workflow accepts the platform-level failed operation");
+        assert_eq!(parked.task.state, foundry_domain::TaskState::Failed);
+        assert_eq!(parked.task.stage.as_deref(), Some("design"));
+    }
+
+    /// Parse one `.workflow` file into the definition the platform would run.
+    fn file_workflow(foundry: &Path, name: &str) -> foundry_domain::task::DefinitionWorkflow {
+        let source = std::fs::read_to_string(foundry.join(format!("workflows/{name}.workflow")))
+            .unwrap_or_else(|error| panic!("read the {name} workflow: {error}"));
+        let parsed = foundry_domain::task::definition::dsl::parse_workflow(&source)
+            .unwrap_or_else(|error| panic!("parse the {name} workflow: {error}"));
+        foundry_domain::task::DefinitionWorkflow::new(parsed.id, parsed.body)
+    }
+
+    /// Send `operation` from an active actor holding `role`, and return the
+    /// transition. The transition timestamp is the task's own `created_at`, so
+    /// the helper never has to name the `time` type (which this binary does not
+    /// depend on).
+    async fn send_from_role(
+        workflow: &dyn foundry_domain::TaskWorkflow,
+        task: foundry_domain::TaskDAO,
+        role: &str,
+        operation: &str,
+    ) -> Result<foundry_domain::TaskMutation, foundry_domain::TaskError> {
+        let now = task.created_at;
+        let account_id = Uuid::now_v7();
+        let actor = foundry_domain::TaskActorDAO {
+            task_id: task.id,
+            role_key: foundry_domain::RoleKey::new(role),
+            account_id,
+            active: true,
+            work: None,
+        };
+        foundry_domain::task::apply(
+            workflow,
+            foundry_domain::TaskAggregate {
+                task,
+                actors: vec![actor],
+                dependencies: Vec::new(),
+                children: Vec::new(),
+            },
+            foundry_domain::TaskEvent::Operation {
+                operation: foundry_domain::OperationName::new(operation),
+                actor_id: account_id,
+            },
+            None,
+            now,
+        )
+        .await
+    }
+
+    /// A running task at `stage`. Built from the aggregate's own JSON shape
+    /// rather than `TaskDAO::new`, whose `now: OffsetDateTime` parameter would
+    /// make this binary depend on the `time` crate for one test line: the
+    /// deserialized `created_at` is the timestamp the transitions get.
+    fn task_at_stage(workflow: &str, stage: &str) -> foundry_domain::TaskDAO {
+        serde_json::from_value(serde_json::json!({
+            "id": Uuid::now_v7(),
+            "project_id": Uuid::now_v7(),
+            "parent_id": null,
+            "workflow": workflow,
+            "workflow_version": 1,
+            "title": "Task",
+            "state": "in_progress",
+            "stage": stage,
+            "result": null,
+            "created_at": "2026-01-01T00:00:00Z",
+            "updated_at": "2026-01-01T00:00:00Z",
+        }))
+        .expect("build a task at a stage")
     }
 
     fn graph_files(dir: &Path, files: &mut Vec<PathBuf>) {

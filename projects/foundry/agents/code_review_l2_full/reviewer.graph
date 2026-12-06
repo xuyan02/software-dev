@@ -29,8 +29,9 @@ def fn foundry.agent.review.full.select.l2 {
   input lang.string
   output lang.string
   script lang.string """
+  -- `tier_step` belongs to `gate` alone: this node only compares against the
+  -- threshold the gate hands it and never advances a tier itself.
   local score_cap = 25
-  local tier_step = 5
   local batch_size = 10
 
   local project = tool("project", { action = "get" })

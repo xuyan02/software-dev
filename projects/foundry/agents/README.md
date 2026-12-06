@@ -1,10 +1,17 @@
 # Agent graphs for the current workflows
 
 A graph is addressed by the role key: `{workflow}:{role}` runs
-`agents/{workflow}/{role}.graph`. The table lists every role the current
-workflow set runs through a graph. The platform's deterministic runtime roles
-(`*:finalizer`, `*:merge_request_creator`, `*:dispatcher`, `*:verifier`, ... see
-`docs/domain/builtin-workflows.md`) run no graph and are not listed.
+`agents/{workflow}/{role}.graph`. The table below is the directory: one row per
+`.graph` file, so it lists every role that currently runs through a graph.
+
+The platform also has deterministic runtime roles that run no graph -
+`*:dispatcher` and the rest of the list in
+`docs/domain/builtin-workflows.md` §执行方式 - and they are absent from the table
+because no file exists for them. Three roles that the same list calls
+deterministic do have graphs: `integration_test:finalizer`,
+`code_develop:verifier` and `code_develop:task_merge_request_creator`, whose
+round needs the workspace or an LLM step. They are listed like every other
+graph, so the table stays a plain file listing rather than a design statement.
 
 Role instructions ship next to the graphs: `prompts/context.md` plus
 `prompts/control-plane/<role>/system.md`, where `<role>` is the directory name
@@ -37,13 +44,32 @@ from a `submit` node. `services/agentd`'s
 graph loses either.
 
 A node that fails on its own (`error(...)` in a `def fn`) ends the run. The
-runtime reports that where the task can see it: `execute_task` writes a task
-comment with the redacted `RunError` text and sends the current stage's
-platform-level `{stage}:failed`, which parks the task in `failed` without moving
-the stage (`retry` resumes it). `skills/arche.md` and the interaction reviewer
-prompts tell the model not to report node failures itself, because this is the
-one place that does; `a_failed_agent_round_reports_a_comment_and_the_failed_operation`
-in `services/agentd` pins both halves.
+runtime reports that where the task can see it: `execute_task` sends the current
+stage's `{stage}:failed` and then writes a task comment with the redacted
+`RunError` text **and with what the platform did with that operation**.
+`{stage}:failed` is not a command every workflow accepts, so the comment states
+the outcome instead of promising one:
+
+- a workflow that declares `failed` in this stage runs that failure exit
+  (`code_develop`'s `merge_request`, `merge` and `resolve`, and the four
+  `code_review_lN_full` workflows' `review`);
+- a schema-v1 workflow (`crates/domain/src/task/definitions/*.json`, which the
+  design flows use) declares no stage `failed`, so the platform reads the
+  qualified name as the reserved task-state command: it parks the task in
+  `failed`, keeps the stage and a `retry` resumes it;
+- a `.workflow` file (schema v2) whose stage declares no `failed` - e.g.
+  `code_develop`'s `develop`, `review` and `verify`, or every stage of
+  `development_iteration` - refuses the operation, so the task keeps its stage
+  and the comment is the visible stop.
+
+Either way a comment lands on the task, so a failed round cannot look like an
+idle one. `skills/arche.md` and the interaction reviewer prompts tell the model
+not to report node failures itself, because this is the one place that does.
+`a_failed_agent_round_reports_a_comment_and_the_failed_operation` and
+`a_rejected_failure_operation_still_leaves_a_visible_comment` in
+`services/agentd` pin the two outcomes, and
+`stage_failed_follows_the_workflow_on_v2_and_parks_the_task_on_v1` pins the
+three answers (workflow exit, refusal, task state) against the real rules.
 
 | Role | Graph | Capsule |
 | --- | --- | --- |
