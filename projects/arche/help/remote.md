@@ -5,9 +5,10 @@
   arche clone <url> <dir>
   arche clone <url> <dir> --branch <name>
   arche clone <url> <dir> --source <git-url>   # 覆盖远程记录的源码地址
-  clone 自动继承远程仓库记录的 `source` 地址；一般不需要 `--source`。
-  不带 `--branch` 时 clone 建在远端的 `main` 上（远端没有 `main` 时用其分支清单里的第一个
-  名字，所以分支名不叫 `main` 的远端仍可 clone）；本地路径远端读的是它自己的 `HEAD`。
+  `arche clone` 自动继承远程仓库记录的 `source` 地址；一般不需要 `--source`。
+  不带 `--branch` 时 `arche clone` 建在远端的 `main` 上（远端没有 `main` 时用其分支清单里的
+  第一个名字，所以分支名不叫 `main` 的远端仍可 `arche clone`）；本地路径远端读的是它自己的
+  `HEAD`。
   arche push
   arche push --force
   arche fetch
@@ -35,23 +36,23 @@ push：
 
   - 只推送当前分支，工作区里其他本地分支不会一起推送；
   - 记录先进入隔离区（quarantine），发布之后才对读可见；
-  - 每次 push 都拿「上次读到的远端分支位置」和「远端此刻的位置」比较，不一致时拒绝，并提示
-    先 `arche pull` 再 push；
-  - push 成功后记下这次发布的 tip 作为远端分支的已知位置：下一次 push 拿它跟远端比，所以
-    同一工作区连续 push（中间没有 fetch/pull）不会被自己上一次 push 留下的旧值判成「远端
-    分支变了」；分支已经落地、评论上传失败时也一样，重试能继续。这条记录与
-    fetch/pull 更新远端分支位置是同一个动作，所以并发时不会互相覆盖，也不会把对方刚写下的
-    分支当成远端没有的分支删掉；
+  - 每次 `arche push` 都拿「上次读到的远端分支位置」和「远端此刻的位置」比较，不一致时拒绝，
+    并提示先 `arche pull` 再 `arche push`；
+  - `arche push` 成功后记下这次发布的 tip 作为远端分支的已知位置：下一次 `arche push` 拿它
+    跟远端比，所以同一工作区连续 `arche push`（中间没有 `arche fetch` / `arche pull`）不会
+    被自己上一次 `arche push` 留下的旧值判成「远端分支变了」；分支已经落地、评论上传失败时
+    也一样，重试能继续。这条记录与 `arche fetch` / `arche pull` 更新远端分支位置是同一个
+    动作，所以并发时不会互相覆盖，也不会把对方刚写下的分支当成远端没有的分支删掉；
   - 非 force 要求 fast-forward；
   - 「远端这个分支在哪个提交」用 `arche branch list --remote` 回答（每行 `<分支>\t<提交>`，
     与本地分支清单是同一次读取）：远端分支位置只从这里读，它存在哪里不必你知道；读不到时
     也不会被当成「远端没有这个分支」；
-  - 一次 push 写下的多个分支位置在服务端同时生效，不会只成一半；
+  - 一次 `arche push` 写下的多个分支位置在服务端同时生效，不会只成一半；
   - 受保护分支只能由管理员更新：HTTP 带 admin token（`--admin-token`），SSH 会话由启动它的
     forced command 决定（`--admin`）；两者是同一处判定（服务端提交一次 push 的那一步），
     普通客户端在两条传输上得到同一句拒绝——SSH 上不再有绕过保护的通道；
-  - 一次 push 只传这次发布可达的提交、对象和全部符号，按名字逐条读取（名字落在 loose 还是
-    pack 里都一样），所以代价是它带的差量，不是整个仓库的大小。
+  - 一次 `arche push` 只传这次发布可达的提交、对象和全部符号，按名字逐条读取（名字落在
+    loose 还是 pack 里都一样），所以代价是它带的差量，不是整个仓库的大小。
 
 serve：
 
@@ -111,13 +112,13 @@ pull：
     冲突解决；
   - 同一个 qname 两边都改了不同内容时报告冲突，不猜测合并结果；
   - `Root` 的字段分别指向技术、需求、概念、交互空间，可以按字段合并；
-  - 评论只在 `updated_at` 上判新旧：两边都有的评论取后写入的那份，所以尚未 push 的
-    resolve/clear 不会被 fetch/pull 换回旧状态，别的 workspace 已经写下的 resolve/clear 也会
-    随 fetch/pull 进来；`resolved` 是单向的（不能被更旧的副本撤销），`deleted` 则和后写入的
-    那份一致：`arche comment restore` 写一份更新的状态，可以撤销一次误 `clear`——被清空的
-    评论以 tombstone 的形式保留，`arche comment list --cleared` 列出它（连同清空它的那个
-    智能体），restore 需要的 id 就来自那里，别的 workspace 清空、经 fetch/pull 合并进来的评论
-    也一样；
+  - 评论只在 `updated_at` 上判新旧：两边都有的评论取后写入的那份，所以尚未 `arche push` 的
+    resolve/clear 不会被 `arche fetch` / `arche pull` 换回旧状态，别的 workspace 已经写下的
+    resolve/clear 也会随 `arche fetch` / `arche pull` 进来；`resolved` 是单向的（不能被更旧的
+    副本撤销），`deleted` 则和后写入的那份一致：`arche comment restore` 写一份更新的状态，
+    可以撤销一次误 `clear`——被清空的评论以 tombstone 的形式保留，
+    `arche comment list --cleared` 列出它（连同清空它的那个智能体），restore 需要的 id 就来自
+    那里，别的 workspace 清空、经 `arche fetch` / `arche pull` 合并进来的评论也一样；
   - 时间戳来自另一端，超前本地时钟超过 5 分钟的值按 5 分钟计，所以写坏时钟或手拼载荷的副本
     不能凭一个不可能的时间戳永久赢过后续写入；夹的是决定合并新旧的那个 `updated_at`，
     `created_at` 不按读到的时刻夹——它是评论 identity 的一部分（`branch` + `target` + 正文 +
@@ -125,8 +126,8 @@ pull：
     于是不断把同一条评论复制一份；`created_at` 也不能当下界：它超过 5 分钟天花板时若仍用来
     floor `updated_at`，每次读取都会把这个字段抬到天花板，别的副本后写的结论 / clear / restore
     就永远赢不了合并；每条记录还带 `updated_by`，合并结果可以归因到写下那份状态的智能体；
-  - 合并结果与本地相同就不写本地评论存储（不取写锁、不落盘），只读检出上的 fetch 也能导入
-    一份没有变化的评论表；
+  - 合并结果与本地相同就不写本地评论存储（不取写锁、不落盘），只读检出上的 `arche fetch`
+    也能导入一份没有变化的评论表；
   - rebase 成功后本地分支提交直接快进远程，随后可以 `arche push`。
 
 放弃本地改动：
@@ -135,12 +136,12 @@ pull：
 
   - 先取当前分支，然后把当前分支直接指向 `origin/<branch>`；
   - 丢弃本地分支提交、index 和 worktree 的改动；
-  - 用于准备阶段：pull 失败时强制回到远程状态；
+  - 用于准备阶段：`arche pull` 失败时强制回到远程状态；
   - 远端已经删掉当前分支（Foundry 每次合并后都会删）时没有可回到的远程状态：
     命令失败并说明是哪个分支（退出码非 0），本地分支、index 和 worktree 保持不变；
     需要用远端状态时按「远端没有这个分支」重新创建，再 `arche push`。
-  - 退出码只表示一件事：工作区已经在远端。什么都没做的「成功」会把一份 pull
-    不下来的工作区当成已同步，所以这种情况一律报错。
+  - 退出码只表示一件事：工作区已经在远端。什么都没做的「成功」会把一份取不下来的工作区
+    当成已同步，所以这种情况一律报错。
 
 手动 rebase：
 
@@ -156,7 +157,7 @@ pull：
   - 用 `arche show <qname> --ref <backup> --format json` 查看原内容；
   - 重新编辑后 `arche add -A`、`arche commit`、`arche push`。
 
-冲突检查不需要 clone，直接读取已 fetch 的提交：
+冲突检查不需要 `arche clone`，直接读取已经取到的提交：
 
   arche show <qname> --ref origin/<branch> --format json
   arche show <qname> --ref <commit> --format md --recursive
@@ -165,13 +166,14 @@ pull：
 
 pack：
 
-  push、clone、fetch 成功后自动把新到的 loose records 发布成一个独立的 pack；
-  已有 pack 不会被重写，所以一次 push 的写代价是它带的差量，不是仓库规模；
+  `arche push`、`arche clone`、`arche fetch` 成功后自动把新到的 loose records 发布成一个
+  独立的 pack；
+  已有 pack 不会被重写，所以一次 `arche push` 的写代价是它带的差量，不是仓库规模；
   新 pack 写在仓库已有的格式里（已有 pack 全是 v1 时写 v1），所以为老服务端准备好的
   仓库不会被下一次传输换成 v2；
   本地路径远端也是这个规则：记录树逐棵复制，但带来的 pack 走与到达的 pack 相同的发布路径，
-  写进接收仓库已有的格式，而不是按字节复制（否则一次 push 就能让准备好的仓库多出一个
-  它服务的对端读不了的 pack，而 push 照常报成功）；
+  写进接收仓库已有的格式，而不是按字节复制（否则一次 `arche push` 就能让准备好的仓库多出
+  一个它服务的对端读不了的 pack，而 `arche push` 照常报成功）；
   一个仓库最多保留 32 个 pack，超过时合并成一个（去重后删除旧 pack，格式沿用已有 pack）；
   `arche repack` 主动把 loose records 和所有 pack 合并成一个（减少散落的文件；已经只有一个
   pack 且没有 loose records 时不重写）；
@@ -180,19 +182,20 @@ pack：
 
 fetch：
 
-  pull 只请求当前分支的 commit、snapshot 对象和符号；
+  `arche pull` 只请求当前分支的 commit、snapshot 对象和符号；
   服务端不再列出 pack 文件，pack 内对象通过虚拟 loose 路径按需读取；
   本地已存在 loose 或 packed record 时跳过下载；
-  当前分支提交和全部 snapshot 对象已在本地时，pull 跳过记录传输和 repack。
+  当前分支提交和全部 snapshot 对象已在本地时，`arche pull` 跳过记录传输和重新打包。
   记录清单按页返回，各页都来自同一份清单：记录增删（含 `arche repack` 发布新 pack、
-  gc 回收）之后就换一份清单取，所以不会漏掉新增的名字、也不会继续列出已被回收的名字。
+  `arche gc` 回收）之后就换一份清单取，所以不会漏掉新增的名字、也不会继续列出已被回收的
+  名字。
   分支清单跟着分支 tip 走：某个分支在传输过程中被别的客户端 `arche push --force` 改写到
   另一条历史时，这次读到的分支清单作废、按新 tip 重取（重取次数有上限，用尽后不报错，
   只是不移动任何分支位置并正常结束）。
-  全量清单不会因为某个分支在传输期间出现或被快进而少掉名字，只有 gc 会删掉名字。
+  全量清单不会因为某个分支在传输期间出现或被快进而少掉名字，只有 `arche gc` 会删掉名字。
   一个分支的远端位置只在两件事同时成立时才移动：这个分支的 tip 就是本次读取的
   分支清单给出的那个 tip，并且清单给出的每个名字都已带齐；没被移动的分支在结果里
-  报为「过期」（stale），本次传输读到的整份分支清单也一并给出。
+  报为「过期」（stale）。
   HTTP、SSH 和本地目录远端的行为一致：本地目录远端中途被打断时，留下的分支指向一条
   读不出来的提交——它同样不被移动、同样报为过期，而不是先记成远端 tip、等 `arche pull` /
   `arche checkout` 读提交时才失败。
@@ -201,10 +204,10 @@ fetch：
   点名这些分支）；`arche fetch` 与 `arche clone` 补全部，`arche pull` /
   `arche pull --discard` 只补自己读的那一个分支，取不到就报错而不是按旧值决定。
   `arche clone` 也补全部，否则新目录里 `arche checkout` 会把远端确实有的分支说成不存在
-  （clone 已经结束，没有别的传输会纠正它）。
+  （`arche clone` 已经结束，没有别的传输会纠正它）。
   远端不再列出的分支，其远端位置会被删掉；读一份分支清单与按它写这些位置是同一个动作，
-  所以并发传输不会用一份旧清单删掉另一个传输刚按新清单写下的分支。push 记录自己发布的
-  tip 也是同一个动作（见上面的 push 一节）。
+  所以并发传输不会用一份旧清单删掉另一个传输刚按新清单写下的分支。`arche push` 记录自己
+  发布的 tip 也是同一个动作（见上面「push」一节）。
   对端若没有按分支的清单（更老的版本，只会回全量清单），它就没有「某个分支」的答案，
   补的是全量清单再走一遍（一次回答所有留在原处的分支，重取次数同样有上限）；
   `arche fetch` 与 `arche pull` / `arche pull --discard` 在这一支上走同一条路。走完仍然
