@@ -20,17 +20,17 @@ use crate::util::{list_files, write_atomic};
 /// as it goes, so a record inside a pack costs its own bytes rather than a decode of the
 /// pack it lives in.
 pub fn record_files(dir: &Path) -> Result<Vec<String>> {
-    let mut file = Vec::new();
+    let mut files = Vec::new();
     for name in ["objects", "symbols", "commits", "packs"] {
         for path in list_files(&dir.join(name))? {
             let relative = path
                 .strip_prefix(dir)
                 .context("record path is outside repository")?;
-            file.push(relative.to_string_lossy().replace('\\', "/"));
+            files.push(relative.to_string_lossy().replace('\\', "/"));
         }
     }
-    file.sort();
-    Ok(file)
+    files.sort();
+    Ok(files)
 }
 
 /// Only object, symbol, commit and pack records may cross the wire.
@@ -343,11 +343,24 @@ pub fn read_ref_file_if_present(base: &Path, name: &str) -> Result<Option<Commit
     Ok(Some(CommitHash::from_hex(text.trim())?))
 }
 
+/// The commit the ref `name` of `base` points at.
+///
+/// The file is read and its text parsed as a hex commit id, so a ref written by another end
+/// is checked before it is a tip. A ref that is not there, and a ref whose text is not a
+/// commit id, are both errors: a caller that judges tips cannot use either
+/// ([`refs_under`] is the walk over a tree of them, with the same judgement).
 pub fn read_ref_file(base: &Path, name: &str) -> Result<CommitHash> {
     read_ref_file_if_present(base, name)?
         .with_context(|| format!("ref {name} is not in this repository"))
 }
 
+/// Every ref under `base/relative`, by name and tip, sorted by name.
+///
+/// Each ref file is read: what a caller of this judges is the tip a ref names, so a file
+/// that cannot be read and a file whose text is not a commit id are errors rather than
+/// entries left out - a listing over these refs has to answer for every branch
+/// ([`served_branch_tips`] is the walk that skips what it cannot read instead).
+/// A missing `base/relative` names no refs, which is not an error.
 pub fn refs_under(base: &Path, relative: &str) -> Result<Vec<(String, CommitHash)>> {
     let mut refs = Vec::new();
     let root = base.join(relative);
@@ -436,6 +449,11 @@ fn collect_refs(root: &Path, dir: &Path, refs: &mut Vec<(String, CommitHash)>) -
     Ok(())
 }
 
+/// The branches of `base`: [`refs_under`] over `refs/heads`.
+///
+/// What is read, and what a bad ref means, is that walk's: every ref file is read, and one
+/// that cannot be read or does not name a commit fails the whole listing. [`served_branch_tips`]
+/// is the deliberately weaker walk, for the caller that only ends a history walk.
 pub fn local_refs(base: &Path) -> Result<Vec<(String, CommitHash)>> {
     refs_under(base, "refs/heads")
 }

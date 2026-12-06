@@ -124,6 +124,49 @@ fn comments_are_branch_scoped_and_merge_across_workspaces() {
     );
 }
 
+/// A comment id is global to the table, and the listings and `comment_clear` judge a comment
+/// by the branch it is recorded under. `resolve` and `restore` take an id, so without the same
+/// judgement a workspace could change a comment of another branch that it cannot even list -
+/// and the conclusion and `updated_by` it wrote would travel to every copy through the merge.
+#[test]
+fn a_comment_of_another_branch_cannot_be_resolved_or_restored() {
+    let temp = TempDir::new().unwrap();
+    let repo = Repository::init(temp.path()).unwrap();
+    repo.create_technical_system("app").unwrap();
+    repo.add_all().unwrap();
+    repo.commit_index("add app", false).unwrap();
+    let main_comment = repo.comment_add("technical/app", "主分支评论").unwrap();
+    repo.branch_create("feature").unwrap();
+    repo.checkout("feature", false).unwrap();
+
+    let error = repo
+        .comment_resolve(main_comment.id, "已处理", "agent")
+        .expect_err("a comment of another branch was resolved");
+    assert!(
+        format!("{error:#}").contains("is not on branch feature"),
+        "{error:#}"
+    );
+    let error = repo
+        .comment_restore(main_comment.id, "agent")
+        .expect_err("a comment of another branch was restored");
+    assert!(
+        format!("{error:#}").contains("is not on branch feature"),
+        "{error:#}"
+    );
+
+    let main = repo
+        .comment_list_on("main", None, CommentFilter::default())
+        .unwrap();
+    assert_eq!(main.len(), 1);
+    assert!(!main[0].resolved, "the refused resolve changed the record");
+    assert!(!main[0].deleted, "the refused restore changed the record");
+
+    // A comment of this branch is changed as before.
+    let feature = repo.comment_add("technical/app", "功能分支评论").unwrap();
+    let resolved = repo.comment_resolve(feature.id, "已处理", "agent").unwrap();
+    assert!(resolved.resolved);
+}
+
 #[test]
 fn concepts_can_share_a_name_across_dimensions() {
     let temp = TempDir::new().unwrap();

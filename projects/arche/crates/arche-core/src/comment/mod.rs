@@ -69,8 +69,21 @@ pub struct CommentFilter {
     pub cleared: bool,
 }
 
+/// Whether a comment recorded against `recorded` is visible on `branch`.
+///
+/// The rule of [`comment_on_branch`], for a caller that holds the branch a comment was
+/// recorded under rather than the comment itself.
+pub(crate) fn branch_is_visible(recorded: &str, branch: &str) -> bool {
+    // A record written before v4 has no `branch` field and is read with an empty one
+    // ([`codec::decode_comments`]): "empty" therefore means "older than the branch marker",
+    // and such a comment counts for every branch - which is why this is a rule of the
+    // filter and not a missing comparison. It is the condition `list_filtered` and `clear`
+    // filter by.
+    recorded.is_empty() || recorded == branch
+}
+
 pub(super) fn comment_on_branch(comment: &Comment, branch: &str) -> bool {
-    comment.branch.is_empty() || comment.branch == branch
+    branch_is_visible(&comment.branch, branch)
 }
 
 /// The id a new comment gets: one past the largest id in the table.

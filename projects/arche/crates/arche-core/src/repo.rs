@@ -2478,6 +2478,16 @@ impl Repository {
                                 }
                                 true
                             }
+                            // The file standing on this name could not be read this time - a
+                            // permission, the process out of file handles, or a file a
+                            // concurrent pass kept changing. Nothing is known about the
+                            // records under it, so the arrival does not take its name: a
+                            // transient failure must not overwrite a pack that may be the
+                            // only copy of what it holds.
+                            crate::pack::Occupant::Unknown => bail!(
+                                "the pack {} cannot be published: the file standing on its name could not be read this time",
+                                target.display()
+                            ),
                         }
                     }
                 };
@@ -2678,8 +2688,17 @@ impl Repository {
         let held = self.dir.join("packs");
         let mut arriving = Vec::new();
         for path in source.pack_files()? {
-            let name = crate::pack::stored_name(&path)
-                .with_context(|| format!("read the record set {} holds", path.display()))?;
+            // A pack the source collected - a repack, a `gc`, or a `name_pack` moving it to
+            // the name its records earn - between that listing and this read is one whose
+            // records are in the pack that replaced it: it is skipped here, the way
+            // `stored_packs` and `records_of` skip the same state, and the pack that replaced
+            // it is another entry of this listing or of the next transfer. Only a file that
+            // cannot be read is an error.
+            let Some(name) = crate::pack::stored_name_if_there(&path)
+                .with_context(|| format!("read the record set {} holds", path.display()))?
+            else {
+                continue;
+            };
             // A file of that name existing is not this repository holding that record
             // set: the name is checked against the file that carries it, so a pack whose
             // name describes another set is not mistaken for one already here - that
@@ -2940,6 +2959,12 @@ impl Repository {
                 }
                 Ok(())
             }
+            // Nothing is known about a file this read could not judge, so this pass does not
+            // write over it: it may hold the only copy of another record set.
+            crate::pack::Occupant::Unknown => bail!(
+                "the records of this pack cannot be published: the file standing on {} could not be read this time",
+                path.display()
+            ),
         }
     }
 
@@ -3183,8 +3208,9 @@ impl Repository {
             crate::pack::Occupant::AnotherSet => self.name_pack_aside(&named, walked)?,
             // A file whose records earn no name cannot be moved out of the way, and it is
             // not this pack's copy either: what it holds is unreachable, and overwriting it
-            // is not this pass's to decide.
-            crate::pack::Occupant::Unreadable => {
+            // is not this pass's to decide. Neither can one this read could not judge be
+            // moved: what it holds is unknown. Both are in the way.
+            crate::pack::Occupant::Unreadable | crate::pack::Occupant::Unknown => {
                 bail!(
                     "pack {} cannot take the name it earns: {} is in the way and its records earn no name",
                     path.display(),
@@ -4986,13 +5012,24 @@ impl Repository {
         self.comments.clear(&branch, target, by)
     }
 
-    /// Bring a cleared comment back, recording `by` as the writer of the new state.
+    /// Bring a cleared comment back on the current branch, recording `by` as the writer of
+    /// the new state.
+    ///
+    /// Like [`Self::comment_clear`], this judges the comment by the branch it is recorded
+    /// under: an id from another branch's table is refused instead of being changed.
     pub fn comment_restore(&self, id: u64, by: &str) -> Result<Comment> {
-        self.comments.restore(id, by)
+        let branch = self.current_branch()?;
+        self.comments.restore(&branch, id, by)
     }
 
+    /// Resolve a comment of the current branch.
+    ///
+    /// Like [`Self::comment_clear`], this judges the comment by the branch it is recorded
+    /// under: an id from another branch's table is refused instead of being changed, so a
+    /// workspace cannot write a conclusion and an `updated_by` into a review it cannot list.
     pub fn comment_resolve(&self, id: u64, conclusion: &str, agent: &str) -> Result<Comment> {
-        self.comments.resolve(id, conclusion, agent)
+        let branch = self.current_branch()?;
+        self.comments.resolve(&branch, id, conclusion, agent)
     }
 
     /// Export every branch's comments for push.

@@ -10,7 +10,7 @@ use anyhow::{Context, Result, bail};
 
 use crate::util::{lock_file, lock_path, write_atomic};
 
-use super::codec::{decode_comments, encode_comments};
+use super::codec::{decode_comments, decode_comments_as_recorded, encode_comments};
 use super::merge::merge_comments;
 use super::{Comment, CommentFilter, comment_on_branch, next_id, now};
 
@@ -145,8 +145,12 @@ impl CommentStore {
         })
     }
 
-    /// Bring a cleared comment back.
+    /// Bring a cleared comment back, on `branch`.
     ///
+    /// The comment is judged by the branch it is recorded under (`branch_is_visible`), the rule
+    /// the listings and [`Self::clear`] use: an id another branch's table holds is
+    /// refused instead of being changed, so a workspace cannot restore a comment it cannot
+    /// even list.
     /// `deleted` is the state written last, like every other field
     /// (reconcile), so a tombstone is not permanent: it is what one workspace
     /// wrote, and a newer write overrides it. That is what this is - a change of the
@@ -155,12 +159,19 @@ impl CommentStore {
     /// push carries to the other side - and it is why an accidental or hostile
     /// `clear` no longer erases a review comment from every copy of the store with
     /// no way back.
-    pub fn restore(&self, id: u64, by: &str) -> Result<Comment> {
+    pub fn restore(&self, branch: &str, id: u64, by: &str) -> Result<Comment> {
         self.update(|comments| {
             let comment = comments
                 .iter_mut()
                 .find(|comment| comment.id == id)
                 .with_context(|| format!("comment {id} not found"))?;
+            // The branch is judged here, in the same locked read-modify-write as the change:
+            // an id is global to the table, and a merge of another end's table can renumber
+            // it ([`super::merge::merge_comments`]), so a check made against an earlier read
+            // would guard a comment that is not the one this write lands on.
+            if !comment_on_branch(comment, branch) {
+                bail!("comment {id} is not on branch {branch}");
+            }
             comment.deleted = false;
             comment.updated_at = next_stamp(comment.updated_at);
             comment.updated_by = by.to_owned();
@@ -168,7 +179,9 @@ impl CommentStore {
         })
     }
 
-    pub fn resolve(&self, id: u64, conclusion: &str, agent: &str) -> Result<Comment> {
+    /// Mark a comment of `branch` resolved, recording `conclusion` and the `agent` that wrote
+    /// it.
+    pub fn resolve(&self, branch: &str, id: u64, conclusion: &str, agent: &str) -> Result<Comment> {
         let conclusion = conclusion.trim();
         if conclusion.is_empty() {
             bail!("comment conclusion must not be empty");
@@ -182,6 +195,10 @@ impl CommentStore {
                 .iter_mut()
                 .find(|comment| comment.id == id)
                 .with_context(|| format!("comment {id} not found"))?;
+            // Judged with the write, for the reason [`Self::restore`] gives.
+            if !comment_on_branch(comment, branch) {
+                bail!("comment {id} is not on branch {branch}");
+            }
             comment.resolved = true;
             comment.conclusion = conclusion.to_owned();
             comment.resolved_by = agent.to_owned();
@@ -229,7 +246,6 @@ impl CommentStore {
             // drops the answer.
             return Ok(before.unwrap_or_else(|| encode_comments(&merged)));
         }
-        drop(merged);
         self.update(|comments| {
             let (merged, _) =
                 merge_comments(std::mem::take(comments), &incoming, remote_authoritative)?;
@@ -278,7 +294,10 @@ impl CommentStore {
                 return Err(error).with_context(|| format!("read {}", self.path.display()));
             }
         };
-        Ok((decode_comments(&bytes)?, Some(bytes)))
+        // Read as recorded, not as a claim from another end: what this store wrote has to
+        // come back as it wrote it for a change to be newer than the state it replaces
+        // ([`decode_comments_as_recorded`]).
+        Ok((decode_comments_as_recorded(&bytes)?, Some(bytes)))
     }
 
     pub(super) fn load(&self) -> Result<Vec<Comment>> {
@@ -328,14 +347,43 @@ mod tests {
         let mut lock_permissions = fs::metadata(&store.lock).unwrap().permissions();
         lock_permissions.set_readonly(true);
         fs::set_permissions(&store.lock, lock_permissions).unwrap();
+        // A checkout is read-only when the directory cannot take a new name either: a
+        // publish is a `rename` into it, so the write bits on the directory are what would
+        // let a merge that wrongly published something leave a file behind. (A test running
+        // as root can write anyway, which is why the assertion below is about what the merge
+        // *did*, not about whether the kernel refused it.)
+        use std::os::unix::fs::PermissionsExt;
         let directory = fs::metadata(temp.path()).unwrap().permissions();
-        fs::set_permissions(temp.path(), directory).unwrap();
+        let writable = directory.mode();
+        let mut read_only = directory.clone();
+        read_only.set_mode(writable & !0o222);
+        fs::set_permissions(temp.path(), read_only).unwrap();
+
+        let tmp = temp.path().join("tmp");
+        let names = |dir: &Path| -> Vec<std::ffi::OsString> {
+            let mut names: Vec<_> = fs::read_dir(dir)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .collect();
+            names.sort();
+            names
+        };
+        let staged = names(&tmp);
 
         let bytes = encode_comments(std::slice::from_ref(&added));
         let merged = store.merge(&bytes, true).unwrap();
         assert_eq!(merged, bytes);
         let after = fs::metadata(&store.path).unwrap().modified().unwrap();
         assert_eq!(before, after, "a zero-change merge rewrote the store");
+        assert_eq!(
+            names(&tmp),
+            staged,
+            "a zero-change merge left a temporary file behind"
+        );
+
+        let mut restore = fs::metadata(temp.path()).unwrap().permissions();
+        restore.set_mode(writable);
+        fs::set_permissions(temp.path(), restore).unwrap();
     }
 
     /// A push writes the server's store back, and the answer is the state from the
@@ -353,7 +401,9 @@ mod tests {
         // What the server answers: the store it merged the push into.
         let answer = encode_comments(std::slice::from_ref(&comment));
         // The resolve written while that request was in flight.
-        let resolved = store.resolve(comment.id, "已完成", "developer").unwrap();
+        let resolved = store
+            .resolve("main", comment.id, "已完成", "developer")
+            .unwrap();
         assert!(resolved.resolved);
 
         store.merge(&answer, true).unwrap();
@@ -368,6 +418,38 @@ mod tests {
             "the answer reverted a resolve made while the push was in flight: {comments:?}"
         );
         assert_eq!(kept.conclusion, "已完成");
+    }
+
+    /// A comment is changed by the branch it is recorded under, the rule the listings and
+    /// `clear` use: an id another branch's table holds is refused instead of being changed,
+    /// and the refusal is made against the table the change is written to.
+    #[test]
+    fn a_change_of_a_comment_of_another_branch_is_refused() {
+        let temp = TempDir::new().unwrap();
+        let store = store(&temp);
+        let added = store
+            .add("main", "technical/app", "needs work", "reviewer")
+            .unwrap();
+
+        let error = store
+            .restore("topic", added.id, "developer")
+            .expect_err("a comment of another branch was restored");
+        assert!(
+            format!("{error:#}").contains("is not on branch topic"),
+            "{error:#}"
+        );
+        let error = store
+            .resolve("topic", added.id, "已完成", "developer")
+            .expect_err("a comment of another branch was resolved");
+        assert!(
+            format!("{error:#}").contains("is not on branch topic"),
+            "{error:#}"
+        );
+
+        // Neither change reached the table.
+        let kept = store.load().unwrap();
+        assert_eq!(kept.len(), 1);
+        assert!(!kept[0].deleted && !kept[0].resolved);
     }
 
     /// Every change to the store is a read-modify-write of one whole file, so

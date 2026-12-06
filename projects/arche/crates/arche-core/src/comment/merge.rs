@@ -26,8 +26,7 @@ pub(super) fn merge_comments(
 ) -> Result<(Vec<Comment>, bool)> {
     let mut store = MergeStore::new(local);
     let mut changed = false;
-    for remote in incoming.iter().cloned() {
-        let mut remote = remote;
+    for mut remote in incoming.iter().cloned() {
         if let Some(position) = store.find_same(&remote) {
             // Same comment on both sides: one record has to come out of the
             // merge, carrying the state written last.
@@ -505,7 +504,7 @@ mod tests {
         store
             .clear("main", Some("technical/app"), "reviewer")
             .unwrap();
-        let restored = store.restore(added.id, "developer").unwrap();
+        let restored = store.restore("main", added.id, "developer").unwrap();
         assert!(!restored.deleted);
         assert!(restored.updated_at > added.updated_at);
         assert_eq!(restored.updated_by, "developer");
