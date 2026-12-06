@@ -1,9 +1,14 @@
 use super::*;
 
 impl Repository {
+    /// The ref the linked-layout migration names the commit the workspace sits on by, so
+    /// the repository it builds can fetch that commit out of the cache behind the
+    /// worktree.
+    const MIGRATION_HEAD_REF: &'static str = "refs/arche/migration-head";
+
     pub(super) fn migrate_linked_source(&self, url: &str) -> Result<()> {
         let root_git = self.root().join(".git");
-        let dirty = self.source_git_text(self.root(), ["status", "--porcelain"])?;
+        let dirty = self.source_status_text(SourceRepo::Worktree(self.root()))?;
         if !dirty.trim().is_empty() {
             bail!(
                 "source worktree has uncommitted changes; commit or discard them before migration"
@@ -13,16 +18,131 @@ impl Repository {
             .source_git_text(self.root(), ["rev-parse", "HEAD"])?
             .trim()
             .to_owned();
-        fs::remove_file(&root_git)?;
-        self.init_normal_source(url)?;
+        let cache = self.source_cache();
+        if !cache.join("HEAD").is_file() {
+            bail!("source repository is missing; run `arche source fetch`");
+        }
+        // A linked worktree shares its object database with the cache behind it, so the
+        // commit the workspace sits on is in there even when no fetched ref names it: a
+        // commit made in the workspace, or one a force-push took away from the URL.
+        // Naming it lets the new repository fetch it by ref - git does not fetch a bare
+        // commit id - and carrying it over happens before the linked pointer is replaced,
+        // so a commit that cannot be carried leaves the workspace exactly as it was
+        // instead of half migrated: pointer replaced, files switched to a fetched branch.
+        let mut command = Command::new("git");
+        command
+            .arg("--git-dir")
+            .arg(&cache)
+            .args(["update-ref", Self::MIGRATION_HEAD_REF, &head]);
+        run_git(command, "name the source commit to keep")?;
+        let staged = self.dir().join(format!(
+            "source-migrate-{}-{}",
+            std::process::id(),
+            WORKTREE_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        if let Err(error) = self.stage_migrated_source(url, &cache, &head, &staged) {
+            let _ = fs::remove_dir_all(&staged);
+            return Err(error);
+        }
+        // Everything the new repository needs is in place and checked against the
+        // workspace; only now does the linked pointer go. It is renamed rather than
+        // removed, so a failure to move the new `.git` into its place puts the linked
+        // layout back byte for byte.
+        fs::create_dir_all(self.dir())?;
+        let staged_git = staged.join(".git");
+        let backup = self.dir().join(format!(
+            "source-linked-pointer-{}-{}",
+            std::process::id(),
+            WORKTREE_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::rename(&root_git, &backup)?;
+        if let Err(error) = fs::rename(&staged_git, &root_git) {
+            let _ = fs::rename(&backup, &root_git);
+            let _ = fs::remove_dir_all(&staged);
+            return Err(error).context("move the migrated source repository into place");
+        }
+        let _ = fs::remove_file(&backup);
+        let _ = fs::remove_dir_all(&staged);
+        let _ = fs::remove_dir_all(&cache);
+        self.ensure_source_exclude()?;
+        Ok(())
+    }
+
+    /// Build the repository that replaces a linked layout beside the workspace, and check
+    /// it against the workspace's files while the linked layout is still in place.
+    ///
+    /// Everything that can refuse the migration is answered here, before `<root>/.git` is
+    /// touched: the URL is fetched, the commit the workspace sits on is carried over from
+    /// the cache, and the workspace is read through the new repository - the index it
+    /// keeps has to describe the files that are there, or the workspace would be reported
+    /// as modified after the migration.
+    fn stage_migrated_source(
+        &self,
+        url: &str,
+        cache: &Path,
+        head: &str,
+        staged: &Path,
+    ) -> Result<()> {
+        if staged.exists() {
+            fs::remove_dir_all(staged)?;
+        }
+        fs::create_dir_all(staged)?;
+        // `git` resolves the directory it is given against its own working directory;
+        // absolute paths keep the staged commands independent of where the caller ran
+        // arche from.
+        let staged = fs::canonicalize(staged)?;
+        let work_tree = fs::canonicalize(self.root())?;
+        let git_dir = staged.join(".git");
+        let mut command = Command::new("git");
+        command.args(["init", "--quiet"]).arg(&staged);
+        run_git(command, "init migrated source")?;
         let mut command = Command::new("git");
         command
             .arg("-C")
-            .arg(self.root())
-            .args(["reset", "--hard", &head]);
-        run_git(command, "restore source commit")?;
-        let _ = fs::remove_dir_all(self.source_cache());
-        self.ensure_source_exclude()?;
+            .arg(&staged)
+            .args(["remote", "add", "origin", url]);
+        run_git(command, "configure migrated source remote")?;
+        let mut command = Command::new("git");
+        command.arg("-C").arg(&staged).args([
+            "fetch",
+            "--prune",
+            "--tags",
+            "origin",
+            "+refs/heads/*:refs/remotes/origin/*",
+        ]);
+        run_git(command, "fetch migrated source")?;
+        let mut command = Command::new("git");
+        command
+            .arg("-C")
+            .arg(&staged)
+            .arg("fetch")
+            .arg(cache)
+            .arg(Self::MIGRATION_HEAD_REF);
+        run_git(command, "fetch the source commit")
+            .with_context(|| format!("carry commit {head} into the migrated source"))?;
+        let mut command = Command::new("git");
+        command
+            .arg("-C")
+            .arg(&staged)
+            .args(["update-ref", "HEAD", head]);
+        run_git(command, "restore the source commit")?;
+        // The exclude rule first: the workspace holds `.arche/`, and both the index
+        // prepared below and the check after it must see the workspace the way git will
+        // see it once this repository is in place.
+        super::exclude::write_exclude_list(&git_dir)?;
+        let repo = SourceRepo::Staged {
+            git_dir: &git_dir,
+            work_tree: &work_tree,
+        };
+        let mut command = repo.command();
+        command.args(["read-tree", head]);
+        run_git(command, "prepare the migrated source index")?;
+        let dirty = self.source_status_text(repo)?;
+        if !dirty.trim().is_empty() {
+            bail!(
+                "source worktree has uncommitted changes; commit or discard them before migration"
+            );
+        }
         Ok(())
     }
 
@@ -163,7 +283,18 @@ impl Repository {
         fs::rename(&admin, &final_admin)?;
         let root_git = self.root().join(".git");
         fs::write(root_git, "gitdir: .arche/source.git/worktrees/root\n")?;
-        fs::write(final_admin.join("gitdir"), "../../../.git\n")?;
+        // This file is the other half of that pointer, and git takes it as a plain path:
+        // `git worktree add` writes the worktree's `.git` as an absolute path, while a
+        // relative one is not resolved against the admin directory - `git worktree list`
+        // reports `prunable gitdir file points to non-existent location` and `git
+        // worktree prune` (which `git gc` runs) then removes the admin directory this
+        // workspace's `.git` points at. The workspace root exists here, so the path git
+        // would have written is the one that cannot drift from the layout above it.
+        let pointer = fs::canonicalize(self.root())?.join(".git");
+        fs::write(
+            final_admin.join("gitdir"),
+            format!("{}\n", pointer.display()),
+        )?;
         let _ = fs::remove_dir_all(&temp);
         let _ = fs::remove_file(&marker);
         self.ensure_source_exclude()?;

@@ -33,6 +33,50 @@ mod exclude;
 mod sync;
 mod worktree;
 
+/// Which git directory a source command uses, and which worktree it treats as the
+/// files.
+///
+/// Almost every command runs in the worktree and uses its own `.git`. The migration of
+/// a linked layout builds the repository that replaces it in a directory beside the
+/// workspace and checks it against the workspace's files, before that repository takes
+/// the place of the linked pointer: that needs a git directory which is not the
+/// worktree's own yet.
+#[derive(Clone, Copy)]
+enum SourceRepo<'a> {
+    /// The worktree's own `.git` - a directory, or the file a linked worktree has.
+    Worktree(&'a Path),
+    /// A git directory built elsewhere, applied to the worktree that is to take it over.
+    Staged {
+        git_dir: &'a Path,
+        work_tree: &'a Path,
+    },
+}
+
+impl<'a> SourceRepo<'a> {
+    fn command(self) -> Command {
+        let mut command = Command::new("git");
+        match self {
+            Self::Worktree(path) => {
+                command.arg("-C").arg(path);
+            }
+            Self::Staged { git_dir, work_tree } => {
+                command.arg("-C").arg(work_tree);
+                command
+                    .env("GIT_DIR", git_dir)
+                    .env("GIT_WORK_TREE", work_tree);
+            }
+        }
+        command
+    }
+
+    fn work_tree(self) -> &'a Path {
+        match self {
+            Self::Worktree(path) => path,
+            Self::Staged { work_tree, .. } => work_tree,
+        }
+    }
+}
+
 impl Repository {
     pub fn source_fetch(&self) -> Result<()> {
         let url = self.source_url().context("repository has no source URL")?;
@@ -149,7 +193,7 @@ impl Repository {
             bail!("invalid git ref");
         }
         let worktree = self.source_worktree()?;
-        let dirty = self.source_git_text(&worktree, ["status", "--porcelain"])?;
+        let dirty = self.source_status_text(SourceRepo::Worktree(&worktree))?;
         if !dirty.trim().is_empty() {
             bail!("source worktree has uncommitted changes");
         }
@@ -189,7 +233,7 @@ impl Repository {
         if !root_git.is_dir() && !root_git.is_file() {
             return Ok("no source worktree\n".to_owned());
         }
-        self.source_git_text(self.root(), ["status", "--porcelain"])
+        self.source_status_text(SourceRepo::Worktree(self.root()))
     }
 
     pub fn source_changes(&self, base: Option<&str>) -> Result<String> {
@@ -299,8 +343,12 @@ impl Repository {
     }
 
     fn source_git_text<const N: usize>(&self, cwd: &Path, args: [&str; N]) -> Result<String> {
-        let mut command = Command::new("git");
-        command.arg("-C").arg(cwd).args(args);
+        self.run_source_git(SourceRepo::Worktree(cwd), &args)
+    }
+
+    fn run_source_git(&self, repo: SourceRepo<'_>, args: &[&str]) -> Result<String> {
+        let mut command = repo.command();
+        command.args(args);
         let output = command.output().context("run git")?;
         if !output.status.success() {
             bail!(
@@ -309,6 +357,79 @@ impl Repository {
             );
         }
         String::from_utf8(output.stdout).context("git output is not UTF-8")
+    }
+
+    /// What `git status --porcelain` reports, without the `.gitignore` change
+    /// [`Repository::ensure_source_exclude`] makes itself.
+    ///
+    /// The `.arche/` rule is arche's own write, and every path that judges the worktree
+    /// (checkout, status, the migration of a linked layout) asks for it first: counting
+    /// it would report a freshly fetched checkout as modified, and `source checkout` -
+    /// the step `help/source.md` takes after `source fetch` - would refuse to run. A
+    /// `.gitignore` change that goes beyond that one rule is the user's own and is
+    /// reported as before.
+    fn source_status_text(&self, repo: SourceRepo<'_>) -> Result<String> {
+        let mut text = self.run_source_git(
+            repo,
+            &["status", "--porcelain", "--", ".", ":(exclude).gitignore"],
+        )?;
+        let ignore = self.run_source_git(repo, &["status", "--porcelain", "--", ".gitignore"])?;
+        if ignore.trim().is_empty() || self.source_gitignore_is_only_the_arche_rule(repo)? {
+            return Ok(text);
+        }
+        if !text.is_empty() && !text.ends_with('\n') {
+            text.push('\n');
+        }
+        text.push_str(&ignore);
+        Ok(text)
+    }
+
+    /// Whether the worktree's `.gitignore` differs from the one the repository holds
+    /// only by the `.arche/` rule arche writes there.
+    fn source_gitignore_is_only_the_arche_rule(&self, repo: SourceRepo<'_>) -> Result<bool> {
+        let tracked = !self
+            .run_source_git(repo, &["ls-files", "--", ".gitignore"])?
+            .trim()
+            .is_empty();
+        if !tracked {
+            // An untracked `.gitignore` is arche's own as long as it holds nothing but
+            // the rule: anything else in it is the user's uncommitted work.
+            let text = fs::read_to_string(repo.work_tree().join(".gitignore")).unwrap_or_default();
+            return Ok(text
+                .lines()
+                .all(|line| line.trim().is_empty() || line.trim() == ".arche/"));
+        }
+        for args in [
+            &["diff", "--no-color", "--unified=0", "--", ".gitignore"][..],
+            &[
+                "diff",
+                "--cached",
+                "--no-color",
+                "--unified=0",
+                "--",
+                ".gitignore",
+            ][..],
+        ] {
+            let diff = self.run_source_git(repo, args)?;
+            for line in diff.lines() {
+                if line.starts_with("diff ")
+                    || line.starts_with("index ")
+                    || line.starts_with("---")
+                    || line.starts_with("+++")
+                    || line.starts_with("@@")
+                    || line.starts_with('\\')
+                {
+                    continue;
+                }
+                match line.strip_prefix('+') {
+                    Some(added) if added.trim_end() == ".arche/" => {}
+                    Some(_) => return Ok(false),
+                    None if line.starts_with('-') => return Ok(false),
+                    None => {}
+                }
+            }
+        }
+        Ok(true)
     }
 
     fn source_git_bytes<const N: usize>(&self, cwd: &Path, args: [&str; N]) -> Result<Vec<u8>> {
