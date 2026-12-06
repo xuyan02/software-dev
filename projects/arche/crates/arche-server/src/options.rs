@@ -129,8 +129,8 @@ impl ServerOptions {
     }
 
     /// Set the second credential: the token that may move a protected branch, and one that is
-    /// accepted for every other request too ([`Self::admin_token`] the field says what a server
-    /// with an admin token and no [`Self::token`] is).
+    /// accepted for every other request as well ([`Self::admin_token`] says what a server with
+    /// an admin token and no [`Self::token`] is).
     pub fn admin_token(mut self, token: Option<String>) -> Self {
         self.admin_token = token;
         self

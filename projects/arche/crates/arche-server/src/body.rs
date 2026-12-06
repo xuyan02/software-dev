@@ -185,10 +185,9 @@ pub(crate) const MAX_ANSWER_BODY: usize = MAX_BUNDLE_BODY;
 /// [`MAX_ANSWER_BODY`] bounds one answer, and [`crate::options::MAX_CONNECTIONS`] bounds how
 /// many answers are being written at once - their product is what the process would hold if
 /// only the first bound existed, which is the same 16 GiB that [`MAX_IN_FLIGHT_BODIES`] exists
-/// for, on the
-/// side a request does not have to send anything to reach. So an answer is counted here as
-/// it is read or built, and the count goes back down when it has been written; a request that
-/// finds the process full of answers is answered `503` and can be sent again.
+/// for, on the side a request does not have to send anything to reach. So an answer is counted
+/// here as it is read or built, and the count goes back down when it has been written; a
+/// request that finds the process full of answers is answered `503` and can be sent again.
 pub(crate) const MAX_IN_FLIGHT_ANSWERS: usize = 2 * MAX_ANSWER_BODY;
 
 /// Bytes the process holds against one bound.

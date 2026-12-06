@@ -538,10 +538,11 @@ fn write_record(
     // published or given up ([`PushSessions::stage`]).
     match repositories.sessions.stage(repo, &name, relative, ask.body) {
         Ok(()) => Ok(Answer::Body(AnswerBody::bounded(Vec::new()))),
-        // Which of the four outcomes this write has it is - too large for one upload (`413`),
-        // an upload that was given up (`409`), the request's own name (`400`, and three error
-        // types make it one), or this server failing to write the area (`Err`, which the
-        // transport answers `500`) - is [`staging_answer`]'s, by the error's type.
+        // Which of the four outcomes this write has - too large for one upload (`413`), an
+        // upload that was given up (`409`), the request's own errors (`400`: a session name
+        // this server never opened, or a record in the bundle that does not parse), or this
+        // server failing to write the area (`Err`, which the transport answers `500`) - is
+        // [`staging_answer`]'s, by the error's type.
         Err(error) => staging_answer(error),
     }
 }
