@@ -1,9 +1,27 @@
 # code_review_l3_full:reviewer
 #
-# A fixed node chooses the batch: files at the lowest score, padded from the
-# previous tier to ten, or ten random files when every file is at the cap.
-# The LLM only reviews the files it is given; the gate awards the same batch
-# and loops until the starting tier is exhausted.
+# One round reviews one score tier of the whole repository, at level 3.
+#
+# The batch rule (the same in `select` and `gate`, the two deterministic nodes):
+# read the project branch and this level's per-file scores; if every file is at
+# the score cap (25 points), take 10 random files; otherwise take at most
+# 10 files from the lowest score tier, sorted by path. The "padded from the
+# previous tier" step that used to be described here never ran: the scan yields
+# the minimum of *all* files, so the neighbouring tier is empty by construction.
+#
+# select <-> gate protocol: the first round starts at `select`, whose input is
+# the caller's instruction. `gate` answers `"done"` when the reviewed tier was
+# the last one, or `"tier=<score>"` for the next round, where `<score>` is one
+# tier step (5 points) above the tier just reviewed; `select` stops
+# (`"completed"`, and sends the stage's `review:done`) on `"done"` or when every
+# remaining file has reached that threshold. Only `"completed"` leaves through
+# the `select -> exit` edge.
+#
+# `gate` recomputes the batch instead of reading the model's message: the batch
+# is a pure function of the branch and the score table, only the gate may award
+# points, and it runs after the model, so the review cannot change which files
+# are awarded. `code prune_scores` then drops scores of blobs that are no longer
+# in the tree, so a renamed or deleted file cannot keep a stale score.
 
 import "../agent.lib"
 
@@ -11,6 +29,11 @@ def fn foundry.agent.review.full.select.l3 {
   input lang.string
   output lang.string
   script lang.string """
+  -- `tier_step` belongs to `gate` alone: this node only compares against the
+  -- threshold the gate hands it and never advances a tier itself.
+  local score_cap = 25
+  local batch_size = 10
+
   local project = tool("project", { action = "get" })
   local branch = project.git_branch
   local function rng(seed)
@@ -44,59 +67,49 @@ def fn foundry.agent.review.full.select.l3 {
   if input == "done" then
     return done()
   end
-  local stop = nil
+  -- The gate hands the next round its stopping threshold as `tier=<score>`;
+  -- the first round arrives with the caller's instruction and has no threshold.
+  local tier_limit
   if string.sub(input, 1, 5) == "tier=" then
-    stop = tonumber(string.sub(input, 6))
+    tier_limit = tonumber(string.sub(input, 6))
   end
   local files = tool("code", { action = "files", level = 3, revision = branch })
   local entries = files.entries or {}
   if #entries == 0 then
     return done()
   end
-  local minimum = 25
+  -- The lowest score of every file: the tier this round reviews, and (under
+  -- `score_cap` below) also the "all files are at the cap" test.
+  local lowest_score = score_cap
   for _, entry in ipairs(entries) do
-    if entry.score < minimum then
-      minimum = entry.score
+    if entry.score < lowest_score then
+      lowest_score = entry.score
     end
   end
-  if stop ~= nil and minimum >= stop then
+  if tier_limit ~= nil and lowest_score >= tier_limit then
     return done()
   end
   local random = rng(seed_of(tostring(ctx.state.task_id)))
   local selected = {}
-  if minimum == 25 then
+  if lowest_score == score_cap then
     local pool = {}
     for _, entry in ipairs(entries) do
       pool[#pool + 1] = entry
     end
     shuffle(pool, random)
-    for index = 1, math.min(10, #pool) do
+    for index = 1, math.min(batch_size, #pool) do
       selected[#selected + 1] = pool[index]
     end
   else
     local tier = {}
     for _, entry in ipairs(entries) do
-      if entry.score == minimum then
+      if entry.score == lowest_score then
         tier[#tier + 1] = entry
       end
     end
     table.sort(tier, function(left, right) return left.path < right.path end)
-    for index = 1, math.min(10, #tier) do
+    for index = 1, math.min(batch_size, #tier) do
       selected[#selected + 1] = tier[index]
-    end
-    if #selected < 10 and minimum >= 5 then
-      local previous = {}
-      for _, entry in ipairs(entries) do
-        if entry.score == minimum - 5 then
-          previous[#previous + 1] = entry
-        end
-      end
-      shuffle(previous, random)
-      local index = 1
-      while #selected < 10 and index <= #previous do
-        selected[#selected + 1] = previous[index]
-        index = index + 1
-      end
     end
   end
   if #selected == 0 then
@@ -106,11 +119,13 @@ def fn foundry.agent.review.full.select.l3 {
   for _, entry in ipairs(selected) do
     lines[#lines + 1] = string.format("%s (score %d)", entry.path, entry.score)
   end
-  local task = ""
-  if stop == nil then
-    task = input .. "\n\n"
+  -- The original instruction goes to the model on the first round only; later
+  -- rounds get the batch alone so the review does not restart from scratch.
+  local instruction = ""
+  if tier_limit == nil then
+    instruction = input .. "\n\n"
   end
-  return "本轮要审查的文件：\n" .. table.concat(lines, "\n") .. "\n\n" .. task
+  return "本轮要审查的文件：\n" .. table.concat(lines, "\n") .. "\n\n" .. instruction
   """
 }
 
@@ -133,6 +148,12 @@ def fn foundry.agent.review.full.gate.l3 {
   input foundry.agent.result
   output lang.string
   script foundry.agent.result """
+  local score_cap = 25
+  local tier_step = 5
+  local batch_size = 10
+
+  -- Same computation as `select`: this node awards the files it recomputes,
+  -- not the files the model says it read (see the header).
   local project = tool("project", { action = "get" })
   local branch = project.git_branch
   local function rng(seed)
@@ -160,47 +181,33 @@ def fn foundry.agent.review.full.gate.l3 {
 
   local files = tool("code", { action = "files", level = 3, revision = branch })
   local entries = files.entries or {}
-  local minimum = 25
+  local lowest_score = score_cap
   for _, entry in ipairs(entries) do
-    if entry.score < minimum then
-      minimum = entry.score
+    if entry.score < lowest_score then
+      lowest_score = entry.score
     end
   end
   local random = rng(seed_of(tostring(ctx.state.task_id)))
   local selected = {}
-  if minimum == 25 then
+  if lowest_score == score_cap then
     local pool = {}
     for _, entry in ipairs(entries) do
       pool[#pool + 1] = entry
     end
     shuffle(pool, random)
-    for index = 1, math.min(10, #pool) do
+    for index = 1, math.min(batch_size, #pool) do
       selected[#selected + 1] = pool[index]
     end
   else
     local tier = {}
     for _, entry in ipairs(entries) do
-      if entry.score == minimum then
+      if entry.score == lowest_score then
         tier[#tier + 1] = entry
       end
     end
     table.sort(tier, function(left, right) return left.path < right.path end)
-    for index = 1, math.min(10, #tier) do
+    for index = 1, math.min(batch_size, #tier) do
       selected[#selected + 1] = tier[index]
-    end
-    if #selected < 10 and minimum >= 5 then
-      local previous = {}
-      for _, entry in ipairs(entries) do
-        if entry.score == minimum - 5 then
-          previous[#previous + 1] = entry
-        end
-      end
-      shuffle(previous, random)
-      local index = 1
-      while #selected < 10 and index <= #previous do
-        selected[#selected + 1] = previous[index]
-        index = index + 1
-      end
     end
   end
   if #selected > 0 then
@@ -211,13 +218,15 @@ def fn foundry.agent.review.full.gate.l3 {
         blob_sha = entry.blob_sha,
       }
     end
+    -- One review round moves each reviewed file one tier step; the server
+    -- clamps the stored score at `score_cap`.
     tool("code", { action = "scores", level = 3, revision = branch, files = files_to_score })
   end
   tool("code", { action = "prune_scores", revision = branch })
-  if minimum == 25 then
+  if lowest_score == score_cap then
     return "done"
   end
-  return "tier=" .. tostring(minimum + 5)
+  return "tier=" .. tostring(lowest_score + tier_step)
   """
 }
 

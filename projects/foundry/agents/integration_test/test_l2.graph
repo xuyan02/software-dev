@@ -15,7 +15,7 @@ def llm foundry.agent.integrationtest.testl2 {
   output foundry.agent.result
   llm foundry.agent.result
   system "../prompts/context.md"
-  system "../../services/control-plane/prompts/integration-test-l2/system.md"
+  system "../prompts/control-plane/integration-test-l2/system.md"
   user lang.string """
   {{input}}
   """

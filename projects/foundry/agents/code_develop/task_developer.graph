@@ -1,10 +1,28 @@
 # code_develop:task_developer
+#
+# The `prepare_workspace` node turns the agent's home into the task's checkout
+# before the model runs. It is the only node that may destroy `/home/project`,
+# so its choices are spelled out:
+#
+# - the repository URL comes from `/run/foundry/git_url`, which the runtime
+#   writes from the project's repository; the model never names the remote;
+# - the branch comes from the task's merge request (`get_for_task`), so a run
+#   cannot prepare a branch another task owns;
+# - an existing `.git` is reused and only its `origin` URL is set, which keeps
+#   fetches incremental; a directory that is not a Git checkout is removed
+#   because `git clone` refuses a non-empty destination and a half-cloned tree
+#   is worse than a fresh one;
+# - the abort/reset pair clears a merge/rebase/cherry-pick a previous run left
+#   in progress (see the comment in the script);
+# - when the clone or checkout fails the node returns an error and
+#   `execute_task` reports it; the workspace may be left missing or partial, and
+#   the next attempt starts over from the `rm -rf` branch.
 
 capsule shell
 
 import "../agent.lib"
 
-def fn foundry.agent.code.prepare {
+def fn foundry.agent.code.prepare.workspace {
   input lang.string
   output lang.string
   script lang.string """
@@ -109,11 +127,11 @@ def fn foundry.agent.code.publish {
   """
 }
 
-node foundry.agent.code.prepare prepare
+node foundry.agent.code.prepare.workspace prepare_workspace
 node foundry.agent.code.developer agent
 node foundry.agent.code.publish publish
-entry prepare
+entry prepare_workspace
 exit foundry.agent.result
-edge prepare -> agent
+edge prepare_workspace -> agent
 edge agent -> publish
 edge publish -> exit

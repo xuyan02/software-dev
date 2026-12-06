@@ -49,7 +49,7 @@ async fn every_agent_graph_builds() {
     graph_files(&root, &mut paths);
     paths.sort();
 
-    assert_eq!(paths.len(), 31, "every current-task role needs a graph");
+    assert_eq!(paths.len(), 43, "every current-task role needs a graph");
 
     // The roles whose shipped instructions call `shell`/`read_image` declare
     // `capsule shell`; the agentd test
@@ -61,14 +61,26 @@ async fn every_agent_graph_builds() {
         "code_develop/resolver.graph",
         "development_iteration/inspector.graph",
         "requirement_design/designer.graph",
+        "requirement_design/l2_reviewer.graph",
+        "requirement_design/l3_reviewer.graph",
+        "requirement_design/l4_reviewer.graph",
+        "requirement_design/l5_reviewer.graph",
+        "interaction_design/designer.graph",
+        "interaction_design/l2_reviewer.graph",
+        "interaction_design/l3_reviewer.graph",
+        "interaction_design/l4_reviewer.graph",
+        "interaction_design/l5_reviewer.graph",
         "visual_design/designer.graph",
         "visual_design/l2_reviewer.graph",
         "visual_design/l3_reviewer.graph",
         "visual_design/l4_reviewer.graph",
         "visual_design/l5_reviewer.graph",
+        "architecture_design/designer.graph",
+        "architecture_design/l2_reviewer.graph",
         "architecture_design/l3_reviewer.graph",
         "architecture_design/l4_reviewer.graph",
         "architecture_design/l5_reviewer.graph",
+        "detailed_design/designer.graph",
         "detailed_design/l2_reviewer.graph",
         "detailed_design/l3_reviewer.graph",
         "detailed_design/l4_reviewer.graph",

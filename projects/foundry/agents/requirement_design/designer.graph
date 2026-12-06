@@ -19,7 +19,7 @@ def llm foundry.agent.requirement.designer {
   output foundry.agent.result
   llm foundry.agent.result
   system "../prompts/context.md"
-  system "../../services/control-plane/prompts/requirement-designer/system.md"
+  system "../prompts/control-plane/requirement-designer/system.md"
   user lang.string """
   {{input}}
   """

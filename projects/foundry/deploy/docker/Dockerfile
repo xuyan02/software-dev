@@ -62,6 +62,10 @@ COPY --from=builder /src/target/release/arche /usr/local/bin/arche
 COPY projects/foundry/deploy/docker/capsule-setup.sh /usr/local/bin/foundry-capsule-setup
 COPY --from=editor /src/web/workflow-editor/dist /usr/local/share/foundry-editor
 COPY projects/foundry/workflows /usr/local/share/foundry-workflows
+# The agent graphs and the role prompts they attach with `system` both live
+# under `agents/` (`agents/prompts/control-plane/<role>/system.md`), and the
+# paths are relative to the graph file, so this one COPY is enough: no second
+# prompt directory has to be kept in step with it.
 COPY projects/foundry/agents /usr/local/share/foundry-agents
 # Both binaries read `~/.foundry/foundry.toml`; the compose file mounts a volume
 # here so the Arche repositories, agent workspaces and the credential master key

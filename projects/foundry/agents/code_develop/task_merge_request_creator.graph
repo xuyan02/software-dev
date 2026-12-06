@@ -1,13 +1,20 @@
 # code_develop:task_merge_request_creator
+#
+# The role key, the prompt file and the node definition all name the same
+# object: the resource is a merge request, never `mr` or `MR`.
+#
+# A graph name is a dotted lowercase name (graph-lang accepts no underscore in a
+# segment), so the definition cannot spell `merge_request_creator`; the words
+# are the segments: `foundry.agent.code.merge.request.creator`.
 
 import "../agent.lib"
 
-def llm foundry.agent.code.mrcreator {
+def llm foundry.agent.code.merge.request.creator {
   input lang.string
   output foundry.agent.result
   llm foundry.agent.result
   system "../prompts/context.md"
-  system "../prompts/code_task_mr_creator.md"
+  system "../prompts/code_task_merge_request_creator.md"
   user lang.string """
   {{input}}
   """
@@ -16,7 +23,7 @@ def llm foundry.agent.code.mrcreator {
   }
 }
 
-node foundry.agent.code.mrcreator agent
+node foundry.agent.code.merge.request.creator agent
 entry agent
 exit foundry.agent.result
 edge agent -> exit

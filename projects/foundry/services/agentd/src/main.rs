@@ -1074,6 +1074,17 @@ async fn scan_assigned_tasks(
         .await
         {
             tracing::warn!(task_id = %task.task_id, error = %error, "agent task execution failed");
+            // A round that could not start (no credentials, no workspace) is
+            // the same silent stop as a node failure: report it the same way.
+            let client =
+                FoundryClient::new(&config.foundry_url, token, task.project_id.to_string());
+            report_task_failure(
+                &client,
+                task.task_id,
+                task.stage.as_deref(),
+                &error.to_string(),
+            )
+            .await;
         }
         let _ = store.agent_process_idle(definition.id).await;
     }
@@ -1168,9 +1179,10 @@ async fn execute_task(
                     // to be reported the same way: `write_git_credential` refuses an entry
                     // without a url/token and `shell_ok` fails when the container refuses the
                     // `mkdir`/`chmod`/`rm`, so a task can reach the run with no usable
-                    // credential. Answering that with a warn left the task in its stage with
-                    // no operation and no comment, while the sibling branch below sent
-                    // `{stage}:failed`.
+                    // credential. Returning the error lets `scan_assigned_tasks` report it
+                    // with `report_task_failure`, which writes the task comment and sends
+                    // `{stage}:failed`; answering with a warn left the task in its stage with
+                    // no operation and no comment.
                     return Err(error);
                 }
                 credential_refresh = start_git_credential_refresh(
@@ -1234,6 +1246,13 @@ async fn execute_task(
                 error = %task_error_log_field(&error.to_string()),
                 "agent task failed"
             );
+            report_task_failure(
+                &client,
+                task.task_id,
+                task.stage.as_deref(),
+                &error.to_string(),
+            )
+            .await;
         }
     }
 
@@ -1242,6 +1261,87 @@ async fn execute_task(
         clear_task_credentials(shell.as_ref()).await;
     }
     Ok(())
+}
+
+/// Report a failed agent round where the task can see it.
+///
+/// Two paths reach this: a graph run that ends in an error (a node's own
+/// `error(...)` in a `def fn`, a graph build error, a tool bridge error) and an
+/// `execute_task` that returns before the run starts (no credentials, no
+/// workspace). Neither reaches a stage operation on its own: nothing in the
+/// runtime sends one for the role. Logging alone left the task in its stage
+/// with no comment and no operation, and the fingerprint in
+/// `scan_assigned_tasks`' `handled` map keeps the worker from looking at the
+/// same task again - the silent stop `skills/arche.md` and the interaction
+/// reviewer prompts tell the model the runtime handles.
+///
+/// The report is the task comment: it carries `reason` through
+/// [`redact_log_line`] (it can quote a failed `shell` call), so the reason always
+/// lands where the task can see it. Before writing it this sends the
+/// stage-qualified `{stage}:failed`, because the comment has to state what the
+/// platform actually did with it - `{stage}:failed` is not a command every
+/// workflow accepts:
+///
+/// - a workflow that declares `failed` in this stage runs that failure exit:
+///   `code_develop`'s `merge_request`, `merge` and `resolve` and the four
+///   `code_review_lN_full` workflows' `review` do;
+/// - a schema-v1 workflow (`crates/domain/src/task/definitions/*.json`, which is
+///   what the design flows use) declares no stage `failed`, so the platform
+///   reads the qualified name as the reserved task-state command: it parks the
+///   task in `failed`, keeps the stage and a `retry` resumes it;
+/// - a `.workflow` file (schema v2) whose stage declares no `failed` - e.g.
+///   `code_develop`'s `develop`, `review` and `verify`, or every stage of
+///   `development_iteration`, `software_development` and `triage` - refuses the
+///   operation (`InvalidOperation`), and the comment is then the visible stop.
+///
+/// Either way a comment lands, which is what keeps a failed round from looking
+/// like an idle one.
+/// `stage_failed_follows_the_workflow_on_v2_and_parks_the_task_on_v1` pins all
+/// three answers against the real transition rules.
+async fn report_task_failure(
+    client: &FoundryClient,
+    task_id: Uuid,
+    stage: Option<&str>,
+    reason: &str,
+) {
+    let reason = redact_log_line(reason);
+    let stage_name = stage.unwrap_or("unknown");
+    // The operation goes first so that the comment can state its real outcome
+    // instead of promising a `failed` state (and a `retry`) the platform may
+    // refuse. `retry` is only accepted on a failed task, so a refused operation
+    // means the task needs a human.
+    let outcome = match stage {
+        Some(stage) => {
+            let operation = format!("{stage}:{}", foundry_domain::FAILED_OPERATION);
+            let key = Uuid::now_v7().to_string();
+            match client.send_task_operation(task_id, &operation, &key).await {
+                Ok(_) => format!(
+                    "平台接受了 `{operation}`：本阶段若声明了失败出口，任务已按它转移；否则任务被置为 `failed`，阶段不变，`retry` 从本阶段续跑。"
+                ),
+                Err(operation_error) => {
+                    tracing::warn!(
+                        task_id = %task_id,
+                        operation = %operation,
+                        error = %operation_error,
+                        "cannot send the failure operation"
+                    );
+                    format!(
+                        "平台未接受 `{operation}`（{}）：任务留在阶段 `{stage}`，`retry` 只对 `failed` 状态的任务有效，因此需要人工处理。",
+                        redact_log_line(&operation_error.to_string())
+                    )
+                }
+            }
+        }
+        None => "任务没有阶段，阶段限定的失败操作无从发送。".to_string(),
+    };
+    let body = format!("本轮在阶段 `{stage_name}` 运行时失败。{outcome}\n\n失败原因：{reason}");
+    if let Err(comment_error) = client.comment_task(task_id, &body).await {
+        tracing::warn!(
+            task_id = %task_id,
+            error = %comment_error,
+            "cannot write the failure comment"
+        );
+    }
 }
 
 ///
@@ -1859,6 +1959,7 @@ mod tests {
         "structure_survey",
         "structure_synthesis",
         "style_inspection",
+        "task_merge_request_creator",
     ];
 
     /// Single-word tool names that the shape rule below could not recognise on
@@ -1971,8 +2072,8 @@ mod tests {
 
     /// Every shipped instruction the runtime reads, labelled with what an
     /// assertion should print for it: the skills from the runtime's own table,
-    /// the prompt files under `agents/prompts`, the control-plane role prompts
-    /// (the system prompts written into agent definitions) and
+    /// the prompt files under `agents/prompts` (including the role prompts in
+    /// `agents/prompts/control-plane`, which the graphs name as `system`) and
     /// `workflows/agents.md`.
     ///
     /// The skills come from `skills::all()` instead of walking
@@ -1993,7 +2094,6 @@ mod tests {
         // directly, so they have no table to derive them from.
         let mut files = Vec::new();
         markdown_files(&foundry.join("agents/prompts"), &mut files);
-        markdown_files(&foundry.join("services/control-plane/prompts"), &mut files);
         files.push(foundry.join("workflows/agents.md"));
         for file in files {
             let source = std::fs::read_to_string(&file)
@@ -2087,19 +2187,18 @@ mod tests {
     }
 
     /// The coverage test is only as wide as its source list, and the role
-    /// prompts under `services/control-plane/prompts` are the instructions the
-    /// control plane writes into an agent definition. This MR edits those files
-    /// (`integration-test-l2..l5`), so the scan has to read them: a tool name
-    /// that moves in a role prompt is otherwise invisible to the registry test.
+    /// prompts under `agents/prompts/control-plane` are the instructions the
+    /// graphs attach with `system`. The scan has to read them: a tool name that
+    /// moves in a role prompt is otherwise invisible to the registry test.
     #[test]
-    fn the_scan_reads_the_role_prompts_the_control_plane_writes() {
+    fn the_scan_reads_the_shipped_role_prompts() {
         let labels: Vec<String> = instruction_sources()
             .into_iter()
             .map(|(label, _)| label)
             .collect();
         for prompt in [
-            "services/control-plane/prompts/integration-test-l2/system.md",
-            "services/control-plane/prompts/visual-designer/system.md",
+            "agents/prompts/control-plane/integration-test-l2/system.md",
+            "agents/prompts/control-plane/visual-designer/system.md",
         ] {
             assert!(
                 labels.iter().any(|label| label.ends_with(prompt)),
@@ -2926,7 +3025,7 @@ mod tests {
     /// to read, and that is exactly the case this scan has to catch, so the
     /// directory convention is the fallback.
     fn shipped_role_prompt(foundry: &Path, workflow: &str, role: &str) -> Option<PathBuf> {
-        let prompts = foundry.join("services/control-plane/prompts");
+        let prompts = foundry.join("agents/prompts/control-plane");
         if workflow == "integration_test" {
             if let Some(level) = role.strip_prefix("test_l") {
                 return Some(prompts.join(format!("integration-test-l{level}/system.md")));
@@ -2954,14 +3053,42 @@ mod tests {
         Some(prompts.join(format!("{stage}-{suffix}/system.md")))
     }
 
-    /// The skills a role composes. The shipped docs pin `test-execution` to the
-    /// product verification roles; every other role's skill list lives in the
-    /// platform's agent definition, which this repository does not write.
-    fn role_skills(workflow: &str) -> &'static [&'static str] {
-        match workflow {
-            "integration_test" => &["test-execution"],
-            _ => &[],
+    /// The five workflows that write a design space and grade it with the
+    /// review ladder.
+    const DESIGN_WORKFLOWS: &[&str] = &[
+        "requirement_design",
+        "interaction_design",
+        "visual_design",
+        "architecture_design",
+        "detailed_design",
+    ];
+
+    /// The agent roles of a design workflow that the platform completes
+    /// deterministically, so they run no graph (`docs/domain/builtin-workflows.md`,
+    /// "确定性运行时（不调用 LLM）").
+    const DETERMINISTIC_DESIGN_ROLES: &[&str] = &["finalizer", "merge_request_creator"];
+
+    /// The skills a role composes.
+    ///
+    /// The shipped docs pin `test-execution` to the product verification roles.
+    /// A design workflow's designer and level reviewers work through the `arche`
+    /// CLI: their prompts say the workspace and reading discipline live in the
+    /// `arche` skill, and that skill names `shell` (one call returns only the
+    /// first 64 KiB), so those roles need a `capsule shell` even when their own
+    /// prompt never spells the tool name.
+    ///
+    /// The role list is explicit because the platform's agent definitions record
+    /// an empty skill list; a new LLM role in a design workflow therefore has to
+    /// be added here, and the completeness assertion in the test below fails when
+    /// it is not.
+    fn role_skills(workflow: &str, role: &str) -> &'static [&'static str] {
+        if workflow == "integration_test" {
+            return &["test-execution"];
         }
+        if DESIGN_WORKFLOWS.contains(&workflow) && !DETERMINISTIC_DESIGN_ROLES.contains(&role) {
+            return &["arche"];
+        }
+        &[]
     }
 
     /// The complement of `every_role_graph_gets_the_capsule_tools_its_capsules_declare`:
@@ -3007,7 +3134,7 @@ mod tests {
                         .unwrap_or_else(|error| panic!("read {}: {error}", path.display()));
                     sources.push((display(&path), text));
                 }
-                for skill_id in role_skills(id) {
+                for skill_id in role_skills(id, &role.name) {
                     let skill = foundry_agent_runtime::skills::skill(skill_id)
                         .unwrap_or_else(|| panic!("{id}: no shipped skill {skill_id}"));
                     sources.push((format!("skills/{}", skill.id), skill.prompt.to_string()));
@@ -3060,14 +3187,56 @@ mod tests {
              does not declare `capsule shell`:\n{}",
             failures.join("\n")
         );
+
+        // A new LLM role in a design workflow must not fall out of this scan: a
+        // role without a skill list is never checked, so the test would stay
+        // green while the role has no graph. Every agent role that is not a
+        // documented deterministic runtime role has to compose a skill.
+        let mut unaccounted = Vec::new();
+        for workflow in foundry_domain::builtin_workflows() {
+            let id = workflow.id();
+            if !DESIGN_WORKFLOWS.contains(&id) {
+                continue;
+            }
+            for role in &workflow.body_ref().roles {
+                if role.kind != RoleKind::Agent
+                    || DETERMINISTIC_DESIGN_ROLES.contains(&role.name.as_str())
+                {
+                    continue;
+                }
+                if role_skills(id, &role.name).is_empty() {
+                    unaccounted.push(format!("{id}:{}", role.name));
+                }
+            }
+        }
+        assert!(
+            unaccounted.is_empty(),
+            "design-workflow roles with no declared skill list, so their graph and capsule are \
+             never checked: {unaccounted:?}"
+        );
+
         for role in [
             "integration_test:test_l2",
             "integration_test:test_l3",
             "integration_test:test_l4",
             "integration_test:test_l5",
             "integration_test:finalizer",
+            "requirement_design:designer",
+            "requirement_design:l2_reviewer",
+            "requirement_design:l3_reviewer",
+            "requirement_design:l4_reviewer",
+            "requirement_design:l5_reviewer",
+            "interaction_design:designer",
+            "interaction_design:l2_reviewer",
+            "interaction_design:l3_reviewer",
+            "interaction_design:l4_reviewer",
+            "interaction_design:l5_reviewer",
             "visual_design:designer",
             "visual_design:l2_reviewer",
+            "architecture_design:designer",
+            "architecture_design:l2_reviewer",
+            "detailed_design:designer",
+            "detailed_design:l2_reviewer",
         ] {
             assert!(
                 checked.iter().any(|name| name == role),
@@ -3080,9 +3249,8 @@ mod tests {
     /// operations: `prepare_worker` runs the graph and nothing in the runtime
     /// sends a role's stage operation for it. The review ladder
     /// (`review_l2..l5`) and the `design` stage are exactly that shape, and the
-    /// visual/requirement designer and the visual/architecture/detailed
-    /// reviewers ship graphs for them, so each of those graphs has to name the
-    /// operation it sends:
+    /// five design workflows' designers and level reviewers ship graphs for
+    /// them, so each of those graphs has to name the operation it sends:
     ///
     /// - a review graph carries the deterministic decision node
     ///   (`docs/domain/quality-grading.md` §6: no comment approves, a comment
@@ -3093,9 +3261,10 @@ mod tests {
     /// The operation may also come from the role's instructions, but only for a
     /// stage whose prompt tells the model to send it: `integration_test`'s
     /// `test_l2:passed` / `failed` and `finalize:done` are written in the role
-    /// prompts, not in the graphs. A role without a graph is out of scope here
-    /// (it cannot run at all, so its stage has no sender either way); Issue
-    /// `01a2499d` tracks those.
+    /// prompts, not in the graphs. A role without a graph is out of scope here:
+    /// `roles_whose_instructions_need_a_shell_declare_capsule_shell` requires a
+    /// graph for every design-workflow LLM role, so a missing graph fails there
+    /// first.
     #[test]
     fn the_graphs_of_a_single_role_stage_name_the_operation_they_send() {
         use foundry_domain::{RoleKind, TaskWorkflow};
@@ -3197,14 +3366,22 @@ mod tests {
         );
         for role in [
             "requirement_design:designer",
+            "requirement_design:l2_reviewer",
+            "requirement_design:l5_reviewer",
+            "interaction_design:designer",
+            "interaction_design:l2_reviewer",
+            "interaction_design:l5_reviewer",
             "visual_design:designer",
             "visual_design:l2_reviewer",
             "visual_design:l3_reviewer",
             "visual_design:l4_reviewer",
             "visual_design:l5_reviewer",
+            "architecture_design:designer",
+            "architecture_design:l2_reviewer",
             "architecture_design:l3_reviewer",
             "architecture_design:l4_reviewer",
             "architecture_design:l5_reviewer",
+            "detailed_design:designer",
             "detailed_design:l2_reviewer",
             "detailed_design:l3_reviewer",
             "detailed_design:l4_reviewer",
@@ -3215,6 +3392,413 @@ mod tests {
                 "the scan no longer finds {role} as a stage's only agent role: {checked:?}"
             );
         }
+    }
+
+    /// Copy one directory tree, so a test can treat it as the image's
+    /// `FOUNDRY_AGENT_DIR`.
+    fn copy_tree(from: &Path, to: &Path) {
+        std::fs::create_dir_all(to)
+            .unwrap_or_else(|error| panic!("create {}: {error}", to.display()));
+        for entry in std::fs::read_dir(from)
+            .unwrap_or_else(|error| panic!("read {}: {error}", from.display()))
+        {
+            let entry = entry.expect("directory entry");
+            let target = to.join(entry.file_name());
+            if entry.file_type().expect("file type").is_dir() {
+                copy_tree(&entry.path(), &target);
+            } else {
+                std::fs::copy(entry.path(), &target).unwrap_or_else(|error| {
+                    panic!(
+                        "copy {} to {}: {error}",
+                        entry.path().display(),
+                        target.display()
+                    )
+                });
+            }
+        }
+    }
+
+    /// Resolve `..` and `.` lexically: the path may not exist (yet), so
+    /// `canonicalize` is not an option, and the question is only whether the
+    /// path stays inside the agent directory.
+    fn normalize_path(path: &Path) -> PathBuf {
+        use std::path::Component;
+        let mut normalized = PathBuf::new();
+        for component in path.components() {
+            match component {
+                Component::ParentDir => {
+                    normalized.pop();
+                }
+                Component::CurDir => {}
+                other => normalized.push(other.as_os_str()),
+            }
+        }
+        normalized
+    }
+
+    /// The deploy image ships only `agents/`: `deploy/docker/Dockerfile` copies
+    /// that one directory and sets `FOUNDRY_AGENT_DIR`. A graph's `system "..."`
+    /// path is resolved relative to the graph file and nothing rewrites it at
+    /// deploy time, so a prompt that lives outside `agents/` makes the worker
+    /// fail to build the graph in the image - a failure the repository checkout
+    /// cannot show, because `services/control-plane/prompts` sits next to it.
+    ///
+    /// The check is the image, not the checkout: copy `agents/` to a temporary
+    /// directory, require every file-backed `system` path to stay inside the
+    /// copy, and build every graph from there. A prompt that is still outside
+    /// `agents/` fails the first assertion and the build.
+    #[tokio::test]
+    async fn every_graph_builds_from_a_copy_of_the_agent_directory() {
+        let agents = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../agents");
+        let copy = std::env::temp_dir().join(format!("foundry-agentd-image-{}", Uuid::now_v7()));
+        copy_tree(&agents, &copy);
+        let copy_root = std::fs::canonicalize(&copy).expect("resolve the copied agent directory");
+
+        let mut shipped = Vec::new();
+        graph_files(&agents, &mut shipped);
+        let mut graphs = Vec::new();
+        graph_files(&copy, &mut graphs);
+        assert_eq!(
+            graphs.len(),
+            shipped.len(),
+            "the copy of {} does not hold the same graphs",
+            agents.display()
+        );
+        assert!(graphs.len() >= 31, "found {} graphs", graphs.len());
+
+        for graph in graphs {
+            for prompt in graph_prompt_files(&graph) {
+                let resolved = normalize_path(&prompt);
+                assert!(
+                    resolved.starts_with(&copy_root),
+                    "{}: `system` path {} leaves the agent directory, so the image does not \
+                     ship it",
+                    graph.display(),
+                    resolved.display()
+                );
+                assert!(
+                    resolved.is_file(),
+                    "{}: `system` path {} is missing from the image copy",
+                    graph.display(),
+                    resolved.display()
+                );
+            }
+            foundry_agent_runtime::graph_runtime::graph_capsules(&graph)
+                .await
+                .unwrap_or_else(|error| {
+                    panic!(
+                        "{}: the image copy cannot build this graph: {error}",
+                        graph.display()
+                    )
+                });
+        }
+
+        std::fs::remove_dir_all(&copy).expect("cleanup");
+    }
+
+    /// Answer `count` requests with `{"ok":true}` and hand the raw requests back.
+    async fn answer_requests(count: usize) -> (String, tokio::task::JoinHandle<Vec<String>>) {
+        answer_requests_with(vec![("200 OK", "{\"ok\":true}"); count]).await
+    }
+
+    /// Answer one request per `(status, body)` pair, in order, and hand the raw
+    /// requests back. The failure reporter has to cope with the API refusing its
+    /// operation while accepting its comment, so the stub has to answer two
+    /// different statuses in one round.
+    async fn answer_requests_with(
+        answers: Vec<(&'static str, &'static str)>,
+    ) -> (String, tokio::task::JoinHandle<Vec<String>>) {
+        use tokio::io::AsyncWriteExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind the stub listener");
+        let address = listener.local_addr().expect("stub address");
+        let handle = tokio::spawn(async move {
+            let mut requests = Vec::new();
+            for (status, body) in answers {
+                let (mut socket, _) = listener.accept().await.expect("accept the request");
+                requests.push(read_http_request(&mut socket).await);
+                let response = format!(
+                    "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                socket
+                    .write_all(response.as_bytes())
+                    .await
+                    .expect("write the stub response");
+                let _ = socket.shutdown().await;
+            }
+            requests
+        });
+        (format!("http://{address}"), handle)
+    }
+
+    /// Read one HTTP request: the headers, then as many body bytes as
+    /// `content-length` announces.
+    async fn read_http_request(socket: &mut tokio::net::TcpStream) -> String {
+        use tokio::io::AsyncReadExt;
+        let mut data = Vec::new();
+        let mut buffer = [0u8; 4096];
+        loop {
+            let read = socket.read(&mut buffer).await.expect("read the request");
+            if read == 0 {
+                break;
+            }
+            data.extend_from_slice(&buffer[..read]);
+            let text = String::from_utf8_lossy(&data).to_string();
+            let Some(headers_end) = text.find("\r\n\r\n") else {
+                continue;
+            };
+            let content_length = text[..headers_end]
+                .lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("content-length")
+                        .then(|| value.trim().parse::<usize>().ok())?
+                })
+                .unwrap_or(0);
+            if data.len() >= headers_end + 4 + content_length {
+                break;
+            }
+        }
+        String::from_utf8_lossy(&data).to_string()
+    }
+
+    /// A graph node that fails leaves no operation behind, so the task sits in
+    /// its stage for ever unless the runtime reports it. `report_task_failure`
+    /// is that report: the stage-qualified `{stage}:failed` and one comment
+    /// carrying the (redacted) reason together with the operation's outcome.
+    /// No capsule or podman is involved: the task API is a local stub.
+    #[tokio::test]
+    async fn a_failed_agent_round_reports_a_comment_and_the_failed_operation() {
+        let task_id = Uuid::now_v7();
+        let project_id = Uuid::now_v7();
+        // A command failure can quote a credential, so the comment goes through
+        // the same redaction as the log line. Use a value long enough for
+        // `remember_secret`.
+        let secret = "sk-live-0123456789abcdef0123456789abcdef";
+        remember_secret(secret);
+
+        let (base, handle) = answer_requests(2).await;
+        let client = FoundryClient::new(&base, "token", project_id.to_string());
+        let reason =
+            format!("agent graph error: cannot snapshot the open review comments: {secret}");
+        report_task_failure(&client, task_id, Some("review"), &reason).await;
+        let requests = handle.await.expect("the stub answered");
+
+        assert_eq!(requests.len(), 2, "{requests:?}");
+        assert!(
+            requests[0].starts_with(&format!("POST /api/v1/tasks/{task_id}/operations ")),
+            "{}",
+            requests[0]
+        );
+        assert!(
+            requests[0].contains("\"operation\":\"review:failed\""),
+            "the task has to be sent the platform-level failed operation: {}",
+            requests[0]
+        );
+        assert!(
+            requests[1].starts_with(&format!("POST /api/v1/tasks/{task_id}/comments ")),
+            "{}",
+            requests[1]
+        );
+        assert!(
+            requests[1].contains("`review`") && requests[1].contains("agent graph error"),
+            "the task comment has to name the stage and the failure: {}",
+            requests[1]
+        );
+        assert!(
+            requests[1].contains("平台接受了"),
+            "the comment has to say what the platform did with the operation: {}",
+            requests[1]
+        );
+        assert!(
+            !requests[1].contains(secret) && requests[1].contains("***"),
+            "the failure comment leaks a secret: {}",
+            requests[1]
+        );
+    }
+
+    /// The other half of the same report: a workflow whose stage declares no
+    /// `failed` refuses the operation (see
+    /// `stage_failed_follows_the_workflow_on_v2_and_parks_the_task_on_v1`).
+    /// The task then keeps its stage and `retry` is not available, so the
+    /// comment has to say that instead of promising a retry - and it still has
+    /// to land, otherwise the round is the silent stop this reports.
+    #[tokio::test]
+    async fn a_rejected_failure_operation_still_leaves_a_visible_comment() {
+        let task_id = Uuid::now_v7();
+        let project_id = Uuid::now_v7();
+        let (base, handle) = answer_requests_with(vec![
+            (
+                "400 Bad Request",
+                "{\"error\":\"invalid_operation\",\"message\":\"develop:failed\"}",
+            ),
+            ("200 OK", "{\"ok\":true}"),
+        ])
+        .await;
+        let client = FoundryClient::new(&base, "token", project_id.to_string());
+        report_task_failure(&client, task_id, Some("develop"), "agent graph error: boom").await;
+        let requests = handle.await.expect("the stub answered");
+
+        assert_eq!(requests.len(), 2, "{requests:?}");
+        assert!(
+            requests[0].contains("\"operation\":\"develop:failed\""),
+            "{}",
+            requests[0]
+        );
+        assert!(
+            requests[1].starts_with(&format!("POST /api/v1/tasks/{task_id}/comments ")),
+            "{}",
+            requests[1]
+        );
+        let comment = &requests[1];
+        assert!(
+            comment.contains("平台未接受") && comment.contains("develop:failed"),
+            "the comment has to name the refused operation: {comment}"
+        );
+        assert!(
+            comment.contains("需要人工处理") && !comment.contains("从本阶段续跑"),
+            "a refused operation leaves the task without retry, and the comment has to say so: \
+             {comment}"
+        );
+        assert!(
+            comment.contains("agent graph error: boom"),
+            "the reason has to reach the task: {comment}"
+        );
+    }
+
+    /// `report_task_failure` states the platform's answer instead of promising
+    /// one, and that answer follows the transition rules, not the operation
+    /// name. Pinning them here keeps the comment text (`services/agentd`) and
+    /// `agents/README.md` honest when the definitions change. Nothing is
+    /// stubbed: these are the real transition rules, so the three answers are
+    /// the three cases `report_task_failure` has to describe.
+    #[tokio::test]
+    async fn stage_failed_follows_the_workflow_on_v2_and_parks_the_task_on_v1() {
+        let foundry = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+
+        // 1. A v2 stage that declares `failed` runs that exit: the review
+        //    workflows move the task into their `failed` stage.
+        let review = file_workflow(&foundry, "code_review_l2_full");
+        let review_task = task_at_stage("code_review_l2_full", "review");
+        let review_task_id = review_task.id;
+        let exited = send_from_role(&review, review_task, "reviewer", "review:failed")
+            .await
+            .expect("a review stage declares `failed`");
+        assert_eq!(exited.task.id, review_task_id);
+        assert_eq!(exited.task.state, foundry_domain::TaskState::Failed);
+        assert_eq!(exited.task.stage.as_deref(), Some("failed"));
+
+        // 2. A v2 stage that declares no `failed` refuses it: `develop` has no
+        //    failure operation, so nothing about the task changes.
+        let code_develop = file_workflow(&foundry, "code_develop");
+        let refused = send_from_role(
+            &code_develop,
+            task_at_stage("code_develop", "develop"),
+            "task_developer",
+            "develop:failed",
+        )
+        .await;
+        match refused {
+            // The stage prefix is stripped before the stage is looked up, so the
+            // error names the bare `failed`: `develop` has no such operation.
+            Err(foundry_domain::TaskError::InvalidOperation(operation)) => {
+                assert_eq!(operation, "failed")
+            }
+            Err(other) => panic!("unexpected error: {other:?}"),
+            Ok(mutation) => panic!(
+                "a v2 stage without `failed` accepted the operation and moved the task to {:?}",
+                mutation.task.stage
+            ),
+        }
+
+        // 3. A schema-v1 workflow declares no stage `failed` either, but the
+        //    platform reads the qualified name as the task-state command: the
+        //    task is `failed` and keeps its stage.
+        use foundry_domain::TaskWorkflow as _;
+        let design = foundry_domain::builtin_workflows()
+            .iter()
+            .find(|workflow| workflow.id() == "interaction_design")
+            .expect("the interaction_design definition is built in")
+            .clone();
+        let parked = send_from_role(
+            &design,
+            task_at_stage("interaction_design", "design"),
+            "designer",
+            "design:failed",
+        )
+        .await
+        .expect("a schema-v1 workflow accepts the platform-level failed operation");
+        assert_eq!(parked.task.state, foundry_domain::TaskState::Failed);
+        assert_eq!(parked.task.stage.as_deref(), Some("design"));
+    }
+
+    /// Parse one `.workflow` file into the definition the platform would run.
+    fn file_workflow(foundry: &Path, name: &str) -> foundry_domain::task::DefinitionWorkflow {
+        let source = std::fs::read_to_string(foundry.join(format!("workflows/{name}.workflow")))
+            .unwrap_or_else(|error| panic!("read the {name} workflow: {error}"));
+        let parsed = foundry_domain::task::definition::dsl::parse_workflow(&source)
+            .unwrap_or_else(|error| panic!("parse the {name} workflow: {error}"));
+        foundry_domain::task::DefinitionWorkflow::new(parsed.id, parsed.body)
+    }
+
+    /// Send `operation` from an active actor holding `role`, and return the
+    /// transition. The transition timestamp is the task's own `created_at`, so
+    /// the helper never has to name the `time` type (which this binary does not
+    /// depend on).
+    async fn send_from_role(
+        workflow: &dyn foundry_domain::TaskWorkflow,
+        task: foundry_domain::TaskDAO,
+        role: &str,
+        operation: &str,
+    ) -> Result<foundry_domain::TaskMutation, foundry_domain::TaskError> {
+        let now = task.created_at;
+        let account_id = Uuid::now_v7();
+        let actor = foundry_domain::TaskActorDAO {
+            task_id: task.id,
+            role_key: foundry_domain::RoleKey::new(role),
+            account_id,
+            active: true,
+            work: None,
+        };
+        foundry_domain::task::apply(
+            workflow,
+            foundry_domain::TaskAggregate {
+                task,
+                actors: vec![actor],
+                dependencies: Vec::new(),
+                children: Vec::new(),
+            },
+            foundry_domain::TaskEvent::Operation {
+                operation: foundry_domain::OperationName::new(operation),
+                actor_id: account_id,
+            },
+            None,
+            now,
+        )
+        .await
+    }
+
+    /// A running task at `stage`. Built from the aggregate's own JSON shape
+    /// rather than `TaskDAO::new`, whose `now: OffsetDateTime` parameter would
+    /// make this binary depend on the `time` crate for one test line: the
+    /// deserialized `created_at` is the timestamp the transitions get.
+    fn task_at_stage(workflow: &str, stage: &str) -> foundry_domain::TaskDAO {
+        serde_json::from_value(serde_json::json!({
+            "id": Uuid::now_v7(),
+            "project_id": Uuid::now_v7(),
+            "parent_id": null,
+            "workflow": workflow,
+            "workflow_version": 1,
+            "title": "Task",
+            "state": "in_progress",
+            "stage": stage,
+            "result": null,
+            "created_at": "2026-01-01T00:00:00Z",
+            "updated_at": "2026-01-01T00:00:00Z",
+        }))
+        .expect("build a task at a stage")
     }
 
     fn graph_files(dir: &Path, files: &mut Vec<PathBuf>) {
