@@ -197,8 +197,9 @@ pub struct CommitHash(pub Hash32);
 
 impl CommitHash {
     /// The zero hash: the "no value" sentinel. A commit with no parent is written as zero
-    /// ([`crate::commit::Commit`]), and [`Default`] returns it too, so a default value
-    /// means "no commit" rather than a freshly computed name.
+    /// ([`crate::commit::Commit`]), which is the one way this value arises: unlike the other
+    /// newtypes here, `CommitHash` does not implement `Default` - "no commit" is carried by
+    /// [`crate::commit::Commit::parent`] being `None`, not by a default value.
     pub const ZERO: Self = Self(Hash32::ZERO);
 
     pub fn is_zero(self) -> bool {
