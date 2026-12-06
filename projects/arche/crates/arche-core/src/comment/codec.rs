@@ -199,7 +199,7 @@ impl Comment {
     /// the epoch, the same floor every stamp has.
     ///
     /// `created_at` is *not* bounded by the read clock, because it is part of the
-    /// record's [`CommentIdentity`] - what makes two copies of one comment the same
+    /// record's `CommentIdentity` - what makes two copies of one comment the same
     /// comment - and an identity has to be decided by the bytes: clamping it to
     /// `read_at + MAX_CLOCK_SKEW` gives each read of the same bytes a different value,
     /// so a copy whose author's clock is ahead no longer pairs with the copy next to

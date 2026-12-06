@@ -76,12 +76,12 @@ pub(super) fn comment_on_branch(comment: &Comment, branch: &str) -> bool {
 /// The id a new comment gets: one past the largest id in the table.
 ///
 /// An id is not a number this process counted up to: it is read out of a table that
-/// another end wrote ([`super::codec::decode_comments_at`] reads it verbatim, and
-/// [`super::merge::merge_comments`] keeps the remote id), so the largest one can be
+/// another end wrote ([`codec::decode_comments_at`] reads it verbatim, and
+/// [`merge::merge_comments`] keeps the remote id), so the largest one can be
 /// [`u64::MAX`]. Adding one to that is not a new id - in a debug build it panics, in a
 /// release build it wraps to zero and hands the next comment an id the table already
 /// uses - so the one past the largest is asked for with [`id_after`], which reports
-/// the exhausted space instead. [`super::merge::MergeStore::next_id`] is the same
+/// the exhausted space instead. `MergeStore::next_id` is the same
 /// question asked of a merge in progress, and answers it the same way.
 pub(super) fn next_id(comments: &[Comment]) -> Result<u64> {
     id_after(comments.iter().map(|comment| comment.id).max())
@@ -90,7 +90,7 @@ pub(super) fn next_id(comments: &[Comment]) -> Result<u64> {
 /// One past `largest`, the largest id a table or a merge holds.
 ///
 /// The single answer both id allocators use ([`next_id`] and
-/// [`super::merge::MergeStore::next_id`]): `None` is an empty table, whose first id is
+/// `MergeStore::next_id`): `None` is an empty table, whose first id is
 /// one, and `Some(u64::MAX)` is a table no new id can follow. The error is the read
 /// answer rather than a panic or a wrapped id, because the largest id arrived in a
 /// table written by another end and puts no bound on what this workspace may write

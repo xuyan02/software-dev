@@ -17,8 +17,8 @@ use super::{Comment, id_after};
 /// becomes one record, a comment only the incoming snapshot has is added, and a
 /// collision on an id is settled by the side that assigns ids. The table is consumed
 /// rather than copied, because a merge that changes nothing does not need the old one
-/// afterwards - [`CommentStore::merge`] compares the encoded result with the bytes it
-/// read.
+/// afterwards - [`crate::comment::CommentStore::merge`] compares the encoded result with the
+/// bytes it read.
 pub(super) fn merge_comments(
     local: Vec<Comment>,
     incoming: &[Comment],
@@ -60,8 +60,8 @@ pub(super) fn merge_comments(
 /// Reconcile the two copies of one comment.
 ///
 /// A comment is one record on both sides ([`CommentIdentity`]), and every command
-/// that changes it - [`CommentStore::add`], `resolve`, `clear`, `restore` - writes a
-/// newer `updated_at` and records who wrote it ([`Comment::updated_by`]). Which
+/// that changes it - [`crate::comment::CommentStore::add`], `resolve`, `clear`, `restore` -
+/// writes a newer `updated_at` and records who wrote it ([`Comment::updated_by`]). Which
 /// state was written last is therefore what the merge has to answer; it cannot be
 /// answered by letting one whole copy win:
 ///
@@ -79,8 +79,8 @@ pub(super) fn merge_comments(
 ///
 /// `resolved` is one-way: no command un-resolves a comment, so a resolution either
 /// side wrote is kept even when the other copy is newer as a whole. `deleted` is
-/// not one-way - [`CommentStore::restore`] writes the live state - so it follows the
-/// copy written last, and a tombstone is overridden by a newer write instead of
+/// not one-way - [`crate::comment::CommentStore::restore`] writes the live state - so it
+/// follows the copy written last, and a tombstone is overridden by a newer write instead of
 /// surviving every merge for ever. The one exception is a tie: two workspaces can
 /// clear and restore in the same second, and the tombstone is the state whose loss is
 /// invisible (a cleared comment would simply be listed again), so an equal stamp
@@ -232,13 +232,13 @@ impl MergeStore {
             .find(|position| self.comments[*position].is_some())
     }
 
-    /// Next free ID: the maximum live ID plus one, like [`next_id`].
+    /// Next free ID: the maximum live ID plus one, like [`super::next_id`].
     ///
     /// The IDs in a merge are the ones the two tables carry, and a remote table's IDs
-    /// come from the other end ([`next_id`]). A collision on the last id there is
+    /// come from the other end ([`super::next_id`]). A collision on the last id there is
     /// ([`u64::MAX`]) therefore cannot be renumbered by adding one - that panics in a
     /// debug build and wraps to zero in a release one - so the answer is
-    /// [`super::id_after`]'s, the same one [`next_id`] gives the store.
+    /// [`super::id_after`]'s, the same one [`super::next_id`] gives the store.
     fn next_id(&self) -> Result<u64> {
         id_after(self.live_ids.keys().next_back().copied())
     }

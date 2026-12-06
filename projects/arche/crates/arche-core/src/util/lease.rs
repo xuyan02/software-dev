@@ -409,12 +409,12 @@ fn lease_names_lock(tmp_dir: &Path) -> PathBuf {
 ///
 /// Held shared by [`crate::Repository::open`] for as long as the value that opened it lives, by
 /// [`crate::lifecycle::Initialisation::claim`] for as long as its build fills the directory, and alone for the length
-/// of a removal ([`crate::lifecycle::CloneLeftover::take_back`], [`crate::lifecycle::take_back_a_build_nobody_is_using`],
+/// of a removal ([`crate::lifecycle::clone::CloneLeftover::take_back`], [`crate::lifecycle::take_back_a_build_nobody_is_using`],
 /// [`crate::lifecycle::Initialisation`]'s `Drop`).
 ///
 /// A removal is the one user whose whole subject is the directory's own end, and it is the use that
 /// covers the whole of it: the removal moves the tree away in one step and empties it under the name
-/// it was moved to ([`crate::lifecycle::take_the_directory_away`]), so a command or a build that was inside would be
+/// it was moved to ([`crate::lifecycle::removal::take_the_directory_away`]), so a command or a build that was inside would be
 /// working in a directory that is gone from its path - while the names in the tree say nothing about
 /// the window, because they go with it. That is why a claim takes this use before it publishes its
 /// name.

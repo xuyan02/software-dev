@@ -148,7 +148,7 @@ impl CommentStore {
     /// Bring a cleared comment back.
     ///
     /// `deleted` is the state written last, like every other field
-    /// ([`reconcile`]), so a tombstone is not permanent: it is what one workspace
+    /// (reconcile), so a tombstone is not permanent: it is what one workspace
     /// wrote, and a newer write overrides it. That is what this is - a change of the
     /// record with a stamp strictly newer than the tombstone
     /// ([`next_stamp`], so a restore in the same second still wins), which the next
@@ -202,14 +202,14 @@ impl CommentStore {
     /// must be renumbered around ids already assigned by the server (push).
     ///
     /// There is one rule for a comment both sides already have: the record keeps
-    /// the state written last ([`reconcile`]). Two rules - the remote copy always
+    /// the state written last (reconcile). Two rules - the remote copy always
     /// wins, or the local copy always wins - are both wrong, because neither side
     /// is the newest everywhere: a `fetch` during a review would revert a local
     /// `resolve`/`clear` that has not been pushed yet, and a `pull` after another
     /// workspace closed a comment would never carry that resolution here. The
     /// store's `updated_at` is what both commands write on every change and what
     /// travels with the record, so it is the judgement the merge was missing; the
-    /// stamps themselves are bounded by [`MAX_CLOCK_SKEW`], so a peer cannot win
+    /// stamps themselves are bounded by [`crate::comment::MAX_CLOCK_SKEW`], so a peer cannot win
     /// that judgement for ever.
     ///
     /// A merge that changes nothing is a read: it takes no writer lock and writes

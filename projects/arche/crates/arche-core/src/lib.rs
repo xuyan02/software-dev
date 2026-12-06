@@ -1,3 +1,34 @@
+//! Arche's storage and engine library: the record format, the stores that hold it, the
+//! domain objects it stores, and the directory lifecycle that fills a repository.
+//!
+//! A repository is a directory of records - objects, symbols and commits - plus the tables
+//! and refs that name them. Every read and write of those records lives in this crate; the
+//! CLI and the server are the composition roots around it and add no format of their own.
+//!
+//! The modules are laid out by what they own:
+//!
+//! - `codec`, `data` and `io`: the record format - the byte-level reader and writer
+//!   (`codec`), the typed traits a store hands to a codec (`data`), and the object records
+//!   themselves (`io`, with its version and legacy read paths);
+//! - `hash` and `commit`: the newtypes that name records, and the commit record that ties a
+//!   snapshot of the object tables to its parent;
+//! - `store` and `pack`: the two places records are kept - loose files and packs - and what
+//!   moves a record set between them;
+//! - `snapshot`, `listing`, `refs`, `protocol`, `ancestry` and `records`: the tables, refs
+//!   and walks that name and account for records;
+//! - `object`, `property` and `requirement_check`: the domain objects, their properties, and
+//!   the checks their ids and references pass;
+//! - `lifecycle`: claiming, filling, cloning and taking back the `.arche` directory of a
+//!   repository;
+//! - `util`: the locks, leases and atomic writes everything else is built on;
+//! - `comment` and `source_git`: the side records - review comments, and the git working
+//!   tree a source tree is read from and synced with;
+//! - `frequency`, `function_type` and `priority`: the level tables shared by the objects
+//!   that carry them.
+//!
+//! `levels`, `maintenance`, `race` and the `*_tests` modules are internals of this crate and
+//! are not part of the public surface.
+
 pub mod ancestry;
 pub mod codec;
 pub mod comment;
@@ -21,8 +52,6 @@ pub(crate) mod race;
 pub mod records;
 pub mod refs;
 pub mod requirement_check;
-
-pub use object::{construct, io, property, repo};
 pub mod snapshot;
 pub mod source;
 pub mod store;
@@ -49,6 +78,7 @@ pub use object::{
     RequirementSystem, RequirementUser, Root, TechnicalDirectory, TechnicalFile, TechnicalModule,
     TechnicalRoot, TechnicalSystem,
 };
+pub use object::{construct, io, property, repo};
 pub use priority::{
     PRIORITY_LEVELS, parse_priority, priority_display, priority_label, priority_slug,
 };

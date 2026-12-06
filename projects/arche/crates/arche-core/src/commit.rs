@@ -6,14 +6,37 @@ use crate::hash::{CommitHash, Hash32, ObjectHash, SymbolHash};
 pub const COMMIT_MAGIC: &[u8; 4] = b"CMT2";
 const COMMIT_VERSION: u8 = 2;
 
+/// One commit record: the object table it publishes, named by its own bytes.
+///
+/// The record is `magic + version + parent + root + message + author + timestamp +
+/// (qname, object hash)*` ([`Self::encode`]), and the commit name is the hash of exactly
+/// those bytes ([`Self::hash`]); the fields below are therefore all part of the name, and
+/// none of them may be changed without producing a different commit.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Commit {
+    /// The commit this one follows, or `None` for a commit with no parent.
+    ///
+    /// `None` and a zero hash mean the same thing on the wire: the record always writes a
+    /// 32-byte parent field and leaves it zero when there is no parent, and [`Self::decode`]
+    /// turns that zero back into `None`.
     pub parent: Option<CommitHash>,
+    /// The object this commit's tree starts at - the `root` object of the snapshot, kept
+    /// here so a walk that collects what a branch needs can start from the commit alone.
     pub root: ObjectHash,
+    /// The commit message, written verbatim as text.
     pub message: String,
+    /// Who made the commit, written verbatim as text.
     pub author: String,
+    /// When the commit was made, as Unix seconds (seconds since the epoch). It is written as
+    /// a `u64` and read back as an `i64`, so a value before 1970 survives the round trip as
+    /// its two's-complement counterpart.
     pub timestamp: i64,
-    /// Current qname -> object hash snapshot for this commit.
+    /// The ordered `(qname, object hash)` table this commit publishes.
+    ///
+    /// This is a table, not a set: [`Self::encode`] writes the entries in this order, so the
+    /// order takes part in the record hash and the same entries in a different order are a
+    /// different commit. Duplicate qnames are neither merged nor rejected - every entry is
+    /// written and every entry is decoded.
     pub objects: Vec<(SymbolHash, ObjectHash)>,
 }
 
@@ -49,6 +72,8 @@ impl Commit {
         Ok((!parent.is_zero()).then_some(CommitHash(parent)))
     }
 
+    /// The record bytes of this commit. Everything the commit name covers is written here,
+    /// in a fixed order, so [`Self::hash`] is the hash of this output.
     pub fn encode(&self) -> Vec<u8> {
         let mut writer = Writer::new();
         writer.raw(COMMIT_MAGIC);
@@ -69,6 +94,8 @@ impl Commit {
         writer.finish()
     }
 
+    /// Read a commit record, rejecting a wrong magic, a version this build does not know,
+    /// and any trailing bytes after the entry table.
     pub fn decode(bytes: &[u8]) -> Result<Self> {
         let mut reader = Reader::new(bytes);
         if reader.bytes(4)? != COMMIT_MAGIC {
@@ -100,6 +127,8 @@ impl Commit {
         })
     }
 
+    /// The name of this commit: the SHA-256 of [`Self::encode`], so it covers every field
+    /// including the order of [`Self::objects`].
     pub fn hash(&self) -> CommitHash {
         CommitHash(Hash32::sha256(&self.encode()))
     }
