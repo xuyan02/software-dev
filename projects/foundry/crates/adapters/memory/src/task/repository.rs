@@ -351,6 +351,26 @@ impl TaskRepository for InMemoryStore {
     }
 
     async fn add_comment(&self, comment: &TaskCommentDAO) -> Result<(), RepoError> {
+        // `task_comments.author_account_id ... references accounts (id)` (`0006_tasks.sql`).
+        // The write never looked at the author, so a comment naming an account that is not there
+        // was stored and then read back with an empty `author_display_name` and a default
+        // `author_kind` - `comments()` resolves the author and falls back when it is missing.
+        // Postgres refuses the row; here it is `NotFound`, the crate's answer for a write that
+        // names a missing row (see `lib.rs`).
+        //
+        // The check goes through `account_by_id`, so the read guard is dropped before it returns:
+        // binding an `RwLockReadGuard` here and taking `tasks` below while it is still alive would
+        // make this write path `accounts -> tasks`, the reverse of the `tasks -> accounts` order of
+        // `actors()`, `actors_many()`, `comments()` and `comments_many()`. With an account write
+        // queued on `accounts` (`AccountRepository` writes it alone), a path that holds `tasks`
+        // while it waits for `accounts` closes the cycle. Nothing is lost by re-reading: the
+        // account rows have no delete path (`insert`, `insert_first_admin` and
+        // `save_keeping_an_active_admin` only add or replace), so a row that was there when it was
+        // checked cannot be gone by the time the comment is stored - unlike the task row checked
+        // below, which `DELETE /projects/{id}` can remove in between.
+        if self.account_by_id(comment.author_account_id).is_none() {
+            return Err(RepoError::NotFound);
+        }
         let mut state = self.tasks.write().expect("lock poisoned");
         // The comment points at a task, and `task_comments.task_id references tasks (id) on
         // delete cascade` in Postgres: `TaskService::add_comment` loads the task and then
@@ -361,6 +381,13 @@ impl TaskRepository for InMemoryStore {
         if !state.tasks.contains_key(&comment.task_id) {
             return Err(RepoError::NotFound);
         }
+        // `task_comments.id` is the table's primary key: a second write of a stored id is
+        // SQLSTATE 23505 in Postgres - `RepoError::Duplicate` - and keeps the first row. The
+        // rows are held per task, so the check is against the id index, not this task's list:
+        // the id is unique across the whole table.
+        if state.comment_ids.contains_key(&comment.id) {
+            return Err(RepoError::Duplicate(format!("task comment {}", comment.id)));
+        }
         // Kept ordered by `(created_at, id)` on insert, so `comments()` reads a window instead of
         // sorting this task's whole history per page.
         let rows = state.comments.entry(comment.task_id).or_default();
@@ -368,6 +395,7 @@ impl TaskRepository for InMemoryStore {
             (existing.created_at, existing.id) <= (comment.created_at, comment.id)
         });
         rows.insert(at, comment.clone());
+        state.comment_ids.insert(comment.id, comment.task_id);
         Ok(())
     }
 }

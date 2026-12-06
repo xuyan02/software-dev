@@ -148,7 +148,6 @@ openai_model = "deepseek-chat"
 | `github_app_private_key_file` | 无 | GitHub App 私钥路径；私钥不会写入数据库或交给 agent |
 | `github_api_base` | `https://api.github.com` | GitHub API 地址；GitHub Enterprise 用 `https://host/api/v3` |
 | `shell_image` | `localhost/foundry-shell:1` | agent 常驻 shell；CLI/API/Web 产物测试胶囊使用的镜像 |
-| `desktop_image` | `localhost/linux-capsule:1` | 桌面 GUI 产物测试使用的桌面胶囊镜像 |
 
 引导规则：
 

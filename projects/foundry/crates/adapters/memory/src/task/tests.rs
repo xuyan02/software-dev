@@ -40,6 +40,24 @@ async fn delete_project(store: &InMemoryStore, project: &Project) {
         .expect("the project is deleted");
 }
 
+/// An account row, stored: the author of a comment has to name one
+/// (`task_comments.author_account_id references accounts (id)`).
+async fn account_in(store: &InMemoryStore, handle: &str) -> foundry_domain::Account {
+    let account = foundry_domain::Account::new(
+        handle,
+        handle,
+        foundry_domain::AccountKind::Human,
+        foundry_domain::AccountRole::Member,
+        None,
+        Some("hash".to_string()),
+    )
+    .expect("valid account");
+    foundry_app::AccountRepository::insert(store, &account, &[])
+        .await
+        .expect("the account is stored");
+    account
+}
+
 fn running_task(project_id: Uuid, parent_id: Option<Uuid>, workflow: &str, stage: &str) -> TaskDAO {
     let mut task = TaskDAO::new(
         project_id,
@@ -535,7 +553,7 @@ async fn a_page_of_comments_is_named_by_any_pair_of_numbers() {
     TaskRepository::insert(&*store, &task, &[], &[])
         .await
         .expect("the task the comments belong to is inserted");
-    let author = Uuid::now_v7();
+    let author = account_in(&store, "page-author").await;
     let task_id = task.id;
     let start = OffsetDateTime::now_utc();
     for index in 0..3_i64 {
@@ -543,7 +561,7 @@ async fn a_page_of_comments_is_named_by_any_pair_of_numbers() {
             .add_comment(&TaskCommentDAO {
                 id: Uuid::now_v7(),
                 task_id,
-                author_account_id: author,
+                author_account_id: author.id,
                 body: format!("comment {index}"),
                 created_at: start + time::Duration::seconds(index),
             })
@@ -707,11 +725,12 @@ async fn a_comment_is_not_written_for_a_task_that_is_gone() {
     TaskRepository::insert(&*store, &task, &[], &[])
         .await
         .unwrap();
+    let author = account_in(&store, "late-author").await;
     let at = OffsetDateTime::now_utc();
     let comment = |id: Uuid, body: &str| TaskCommentDAO {
         id,
         task_id: task.id,
-        author_account_id: Uuid::now_v7(),
+        author_account_id: author.id,
         body: body.to_string(),
         created_at: at,
     };
@@ -828,11 +847,12 @@ async fn a_partition_view_holds_only_the_rows_the_task_reads() {
         TaskRepository::insert(&*store, &task, &[], &[])
             .await
             .unwrap();
+        let comment_author = account_in(&store, "view-author").await;
         store
             .add_comment(&TaskCommentDAO {
                 id: Uuid::now_v7(),
                 task_id: task.id,
-                author_account_id: Uuid::now_v7(),
+                author_account_id: comment_author.id,
                 body: "not part of the partition".to_string(),
                 created_at: OffsetDateTime::now_utc(),
             })
@@ -934,11 +954,12 @@ async fn a_page_of_comments_is_taken_from_that_task_rows_only() {
     TaskRepository::insert(&*store, &other, &[], &[])
         .await
         .unwrap();
+    let author = account_in(&store, "rows-author").await;
     let at = OffsetDateTime::now_utc();
     let comment = |task_id: Uuid, body: &str, created_at: OffsetDateTime| TaskCommentDAO {
         id: Uuid::now_v7(),
         task_id,
-        author_account_id: Uuid::now_v7(),
+        author_account_id: author.id,
         body: body.to_string(),
         created_at,
     };
@@ -1064,4 +1085,134 @@ async fn a_duplicate_task_id_is_a_conflict() {
         TaskRepository::insert(&*store, &task, &[], &[]).await,
         Err(RepoError::Duplicate(_))
     ));
+}
+
+/// `task_comments.id` is a primary key in Postgres (`0006_tasks.sql`), so a second comment with
+/// a stored id is SQLSTATE 23505 there - `RepoError::Duplicate` - and keeps the first row.
+///
+/// The in-memory write never looked at the id: `MemoryTasks.comments` is a `Vec` per task, so a
+/// replayed or retried comment was stored a second time, appeared twice in `comments()` and
+/// could not be removed by id.
+#[tokio::test]
+async fn two_comments_cannot_share_an_id() {
+    let (store, project) = store_with_project().await;
+    let task = running_task(project.id, None, "code_develop", "work");
+    TaskRepository::insert(&*store, &task, &[], &[])
+        .await
+        .unwrap();
+    let author = account_in(&store, "comment-author").await;
+    let at = OffsetDateTime::now_utc();
+    let first = TaskCommentDAO {
+        id: Uuid::now_v7(),
+        task_id: task.id,
+        author_account_id: author.id,
+        body: "first body".to_string(),
+        created_at: at,
+    };
+    store.add_comment(&first).await.unwrap();
+
+    let mut second = first.clone();
+    second.body = "second body".to_string();
+    assert!(
+        matches!(
+            store.add_comment(&second).await,
+            Err(RepoError::Duplicate(_))
+        ),
+        "a comment id that is already stored was accepted"
+    );
+    let rows = store.comments(task.id, 10, 0).await.unwrap();
+    assert_eq!(rows.len(), 1, "the refused write stored a second row");
+    assert_eq!(rows[0].body, "first body");
+}
+
+/// `task_comments.author_account_id ... references accounts (id)` (`0006_tasks.sql`).
+///
+/// The write only checked the task row, so a comment naming an account that is not there was
+/// stored - and read back with an empty `author_display_name` and a default `author_kind`,
+/// because `comments()` resolves the author and falls back when the account is missing. Postgres
+/// refuses the write; here it is `NotFound`, the crate's answer for a write that names a missing
+/// row (see `lib.rs`).
+#[tokio::test]
+async fn a_comment_is_not_stored_against_an_author_that_is_gone() {
+    let (store, project) = store_with_project().await;
+    let task = running_task(project.id, None, "code_develop", "work");
+    TaskRepository::insert(&*store, &task, &[], &[])
+        .await
+        .unwrap();
+
+    let orphan = TaskCommentDAO {
+        id: Uuid::now_v7(),
+        task_id: task.id,
+        author_account_id: Uuid::now_v7(),
+        body: "written by nobody".to_string(),
+        created_at: OffsetDateTime::now_utc(),
+    };
+    assert!(
+        matches!(store.add_comment(&orphan).await, Err(RepoError::NotFound)),
+        "a comment of an account that does not exist was accepted"
+    );
+    assert!(
+        store.comments(task.id, 10, 0).await.unwrap().is_empty(),
+        "the refused comment was stored"
+    );
+}
+
+/// A replayed send is idempotent on both adapters, not a conflict.
+///
+/// `task_operations` (renamed from `task_inputs` in 0008) has `unique (task_id,
+/// idempotency_key)`, and `PostgresTaskDispatcher::apply_command` answers `Ok(())` when the key
+/// is already stored instead of letting the unique violation come back as `Duplicate`: the key
+/// exists so a retried delivery is answered once. This store's `inputs` set is the same rule.
+/// Answering `Duplicate` here would make the ordinary replay a 409 on one backend and a 200 on
+/// the other, which is the difference the two are meant not to have.
+#[tokio::test]
+async fn a_replayed_send_is_idempotent() {
+    let (store, project) = store_with_project().await;
+    store.seed_builtin_workflows().unwrap();
+    let account = account_in(&store, "sender").await;
+    let task = running_task(project.id, None, "development_iteration", "dispatch");
+    TaskRepository::insert(&*store, &task, &[], &[])
+        .await
+        .unwrap();
+    // The stage's `dispatched` operation is open to an active `dispatcher` of the task.
+    store
+        .tasks
+        .write()
+        .expect("lock poisoned")
+        .insert_actors(&[foundry_domain::TaskActorDAO {
+            task_id: task.id,
+            role_key: foundry_domain::RoleKey::new("dispatcher"),
+            account_id: account.id,
+            active: true,
+            work: None,
+        }])
+        .unwrap();
+    let dispatcher = InMemoryTaskDispatcher::new(Arc::clone(&store));
+    let send = || foundry_app::TaskCommand::SendOperation {
+        actor_id: account.id,
+        operation: foundry_domain::OperationName::new("dispatched"),
+        idempotency_key: "the-same-delivery".to_string(),
+    };
+
+    dispatcher
+        .process(task.id, Some(send()))
+        .await
+        .expect("the first send is accepted");
+    dispatcher
+        .process(task.id, Some(send()))
+        .await
+        .expect("a replayed send is answered once, not refused");
+
+    let state = store.tasks.read().expect("lock poisoned");
+    assert_eq!(
+        state.inputs.len(),
+        1,
+        "the replay stored a second input row for the same key"
+    );
+    let sends = state
+        .events
+        .iter()
+        .filter(|(_, event)| event.kind == DomainEventKind::OperationReceived)
+        .count();
+    assert_eq!(sends, 1, "the replayed send applied the operation twice");
 }

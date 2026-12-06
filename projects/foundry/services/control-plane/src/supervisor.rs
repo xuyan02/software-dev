@@ -39,7 +39,6 @@ pub struct AgentSupervisor {
     /// Platform model API key from config/env. Never persisted.
     api_key: String,
     shell_image: String,
-    desktop_image: String,
     agent_logs: Arc<AgentLogFiles>,
     running: Mutex<HashSet<Uuid>>,
     stopping: Mutex<HashSet<Uuid>>,
@@ -78,7 +77,6 @@ impl AgentSupervisor {
         session_ttl_hours: i64,
         api_key: String,
         shell_image: String,
-        desktop_image: String,
         agent_logs: Arc<AgentLogFiles>,
     ) -> Arc<Self> {
         Arc::new(Self {
@@ -88,7 +86,6 @@ impl AgentSupervisor {
             session_ttl_hours,
             api_key,
             shell_image,
-            desktop_image,
             agent_logs,
             running: Mutex::new(HashSet::new()),
             stopping: Mutex::new(HashSet::new()),
@@ -583,8 +580,6 @@ impl AgentSupervisor {
             .arg(&socket)
             .arg("--shell-image")
             .arg(&self.shell_image)
-            .arg("--desktop-image")
-            .arg(&self.desktop_image)
             .kill_on_drop(true)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());

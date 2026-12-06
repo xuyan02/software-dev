@@ -17,17 +17,17 @@ use foundry_adapter_postgres::{
 };
 use foundry_app::{
     AccountRepository, CodeCommentRepository, EventSink, FileQualityScoreRepository,
-    GitMergeRequestRepository, IssueFilter, IssueRepository, MergeRequestRepository,
-    ProjectRepository, RepoError, TaskDispatcher, TaskFilter, TaskRelationRepository,
-    TaskRepository, TaskService, TaskViewer, WorkflowCatalog,
+    GitMergeRequestRepository, IssueFilter, IssueRepository, MergeRequestHead,
+    MergeRequestRepository, ProjectRepository, RepoError, TaskDispatcher, TaskFilter,
+    TaskRelationRepository, TaskRepository, TaskService, TaskViewer, WorkflowCatalog,
 };
 use foundry_domain::{
     Account, AccountKind, AccountRole, Actor, ArcheMergeRequestDAO, CodeCommentDAO,
-    CodeCommentState, CreateAgentDefinition, DomainEvent, DomainEventKind, GitMergeRequestCheckDAO,
-    GitMergeRequestDAO, GitMergeRequestDiffDAO, GitMergeRequestStatus, GitReviewAnchor,
-    GitReviewCommentDAO, GitReviewThreadDAO, GitReviewThreadStatus, Issue, IssueComment, IssueKind,
-    IssueSource, IssueSourceKind, OperationName, Project, ProjectRole, RoleKey, StageKey, TaskDAO,
-    TaskState, WorkflowId,
+    CodeCommentReplyDAO, CodeCommentState, CreateAgentDefinition, DomainEvent, DomainEventKind,
+    GitMergeRequestCheckDAO, GitMergeRequestDAO, GitMergeRequestDiffDAO, GitMergeRequestStatus,
+    GitReviewAnchor, GitReviewCommentDAO, GitReviewThreadDAO, GitReviewThreadStatus, Issue,
+    IssueComment, IssueKind, IssueSource, IssueSourceKind, OperationName, Project, ProjectRole,
+    RoleKey, StageKey, TaskCommentDAO, TaskDAO, TaskState, WorkflowId,
 };
 use serde_json::json;
 use std::sync::Arc;
@@ -1466,4 +1466,387 @@ async fn a_level_outside_one_to_four_is_refused() {
             .await
             .unwrap();
     assert_eq!(stored, 1);
+}
+
+/// The memory adapter's `a_line_outside_the_schema_and_an_unknown_author_kind_are_refused` and
+/// `a_state_needs_the_account_that_sets_it`: `0088_code_comments.sql` has
+/// `check (line >= 1)` and `check (author_kind in ('human', 'agent'))` on both comment tables,
+/// and `resolved_by`/`closed_by` are `references accounts (id)`. A value or a reference the
+/// schema refuses is SQLSTATE 23514/23503, which `map_write_error` answers `Invalid`/`NotFound` -
+/// the classes the memory adapter answers - instead of `Backend`.
+#[tokio::test]
+async fn a_code_comment_outside_the_schema_check_is_refused() {
+    let Some(store) = test_store().await else {
+        eprintln!("TEST_DATABASE_URL is unset; skipping Postgres integration test");
+        return;
+    };
+
+    let owner = account("comment-check-owner");
+    AccountRepository::insert(&store, &owner, &[])
+        .await
+        .unwrap();
+    let project = Project::new(
+        format!("Comment check project {}", suffix()),
+        None,
+        "git@example.com:test/repo.git",
+        owner.id,
+    )
+    .unwrap();
+    ProjectRepository::insert(&store, &project).await.unwrap();
+
+    let now = OffsetDateTime::now_utc();
+    let comment = |line: u32, author_kind: &str| CodeCommentDAO {
+        id: Uuid::now_v7(),
+        project_id: project.id,
+        branch: project.git_branch.clone(),
+        path: "src/lib.rs".to_string(),
+        line,
+        body: "outside the schema".to_string(),
+        author_id: owner.id,
+        author_kind: author_kind.to_string(),
+        state: CodeCommentState::Open,
+        created_at: now,
+        updated_at: now,
+        resolved_by: None,
+        resolved_at: None,
+        closed_by: None,
+        closed_at: None,
+    };
+
+    for (line, author_kind) in [(0u32, "human"), (1, "robot")] {
+        assert!(
+            matches!(
+                CodeCommentRepository::insert_comment(&store, &comment(line, author_kind)).await,
+                Err(RepoError::Invalid(_))
+            ),
+            "line {line} of author kind {author_kind} was accepted"
+        );
+    }
+
+    let kept = comment(1, "human");
+    CodeCommentRepository::insert_comment(&store, &kept)
+        .await
+        .expect("a comment inside the schema is accepted");
+
+    let reply = CodeCommentReplyDAO {
+        id: Uuid::now_v7(),
+        comment_id: kept.id,
+        author_id: owner.id,
+        author_kind: "robot".to_string(),
+        body: "outside the schema".to_string(),
+        created_at: now,
+    };
+    assert!(
+        matches!(
+            CodeCommentRepository::insert_reply(&store, &reply).await,
+            Err(RepoError::Invalid(_))
+        ),
+        "a reply of an unknown author kind was accepted"
+    );
+
+    assert!(
+        matches!(
+            CodeCommentRepository::save_state(
+                &store,
+                kept.id,
+                CodeCommentState::Resolved,
+                Uuid::now_v7(),
+                now
+            )
+            .await,
+            Err(RepoError::NotFound)
+        ),
+        "a state was set by an account that does not exist"
+    );
+
+    let stored: i64 =
+        sqlx::query_scalar("select count(*) from code_comments where project_id = $1")
+            .bind(project.id)
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+    assert_eq!(stored, 1, "a refused comment must not be stored");
+    let replies: i64 =
+        sqlx::query_scalar("select count(*) from code_comment_replies where comment_id = $1")
+            .bind(kept.id)
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+    assert_eq!(replies, 0, "a refused reply must not be stored");
+}
+
+/// The memory adapter's `a_request_needs_the_account_that_created_it`,
+/// `a_request_whose_branches_are_the_same_is_refused` and
+/// `a_commit_head_against_its_own_branch_is_refused`: `0048_design_space_merge_requests.sql`
+/// has `created_by uuid not null references accounts (id)` and
+/// `check (source_branch <> target_branch)`, on the insert and on `update_commits` (which writes
+/// the same branch pair). They are SQLSTATE 23503/23514 there, which `map_write_error` answers
+/// `NotFound`/`Invalid` - the classes the memory adapter answers.
+#[tokio::test]
+async fn an_arche_request_outside_0048_is_refused() {
+    let Some(store) = test_store().await else {
+        eprintln!("TEST_DATABASE_URL is unset; skipping Postgres integration test");
+        return;
+    };
+
+    let owner = account("arche-check-owner");
+    AccountRepository::insert(&store, &owner, &[])
+        .await
+        .unwrap();
+    let project = Project::new(
+        format!("Arche check project {}", suffix()),
+        None,
+        "git@example.com:test/repo.git",
+        owner.id,
+    )
+    .unwrap();
+    ProjectRepository::insert(&store, &project).await.unwrap();
+    let task = TaskDAO::new(
+        project.id,
+        None,
+        WorkflowId::new("project"),
+        1,
+        "Arche check goal",
+        OffsetDateTime::now_utc(),
+    );
+    TaskRepository::insert(&store, &task, &[], &[])
+        .await
+        .unwrap();
+
+    let now = OffsetDateTime::now_utc();
+    let request = |created_by: Uuid, source: &str, target: &str| ArcheMergeRequestDAO {
+        id: Uuid::now_v7(),
+        project_id: project.id,
+        title: "Outside the schema".to_string(),
+        description: String::new(),
+        source_branch: source.to_string(),
+        target_branch: target.to_string(),
+        source_commit: "a".repeat(64),
+        target_commit: "b".repeat(64),
+        task_id: task.id,
+        merge_commit: None,
+        approved_content_digest: None,
+        approved_source_commit: None,
+        approved_by: None,
+        approved_at: None,
+        created_by,
+        created_at: now,
+        updated_at: now,
+    };
+
+    assert!(
+        matches!(
+            MergeRequestRepository::insert(&store, &request(Uuid::now_v7(), "code/task", "master"))
+                .await,
+            Err(RepoError::NotFound)
+        ),
+        "a request created by an account that does not exist was accepted"
+    );
+    assert!(
+        matches!(
+            MergeRequestRepository::insert(&store, &request(owner.id, "feature", "feature")).await,
+            Err(RepoError::Invalid(_))
+        ),
+        "a request against its own branch was accepted"
+    );
+
+    let kept = request(owner.id, "code/task", "master");
+    MergeRequestRepository::insert(&store, &kept)
+        .await
+        .expect("a request inside 0048 is accepted");
+    let head = MergeRequestHead {
+        source_branch: "feature".to_string(),
+        target_branch: "feature".to_string(),
+        source_commit: "c".repeat(64),
+        target_commit: "d".repeat(64),
+    };
+    assert!(
+        matches!(
+            MergeRequestRepository::update_commits(&store, project.id, kept.id, &head, now).await,
+            Err(RepoError::Invalid(_))
+        ),
+        "a commit head against its own branch was stored"
+    );
+    let stored = MergeRequestRepository::get(&store, project.id, kept.id)
+        .await
+        .unwrap()
+        .expect("the request is still stored");
+    assert_eq!(stored.source_branch, kept.source_branch);
+    assert_eq!(stored.target_branch, kept.target_branch);
+
+    let stored: i64 =
+        sqlx::query_scalar("select count(*) from arche_merge_requests where project_id = $1")
+            .bind(project.id)
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+    assert_eq!(stored, 1, "a refused request must not be stored");
+}
+
+/// The memory adapter's `a_review_thread_and_a_comment_take_a_known_author_kind`:
+/// `0072_git_merge_requests.sql` has `check (author_kind in ('human', 'agent', 'system'))` on
+/// `git_review_threads` and `git_review_comments`, so a review row of another kind is SQLSTATE
+/// 23514 and `map_write_error` answers `Invalid` - the class the memory adapter answers.
+#[tokio::test]
+async fn git_review_rows_outside_0072_are_refused() {
+    let Some(store) = test_store().await else {
+        eprintln!("TEST_DATABASE_URL is unset; skipping Postgres integration test");
+        return;
+    };
+
+    let (owner, project, request) = project_with_request(&store, "review-kind-owner").await;
+    let now = OffsetDateTime::now_utc();
+    let thread = |author_kind: &str| GitReviewThreadDAO {
+        id: Uuid::now_v7(),
+        project_id: project.id,
+        merge_request_id: request.id,
+        anchor_commit: request.head_commit.clone(),
+        anchor: GitReviewAnchor::General,
+        status: GitReviewThreadStatus::Open,
+        author_kind: author_kind.to_string(),
+        author_id: owner.id,
+        blocking: false,
+        created_at: now,
+        resolved_by: None,
+        resolved_at: None,
+        resolution: None,
+    };
+    let comment = |thread: &GitReviewThreadDAO, author_kind: &str| GitReviewCommentDAO {
+        id: Uuid::now_v7(),
+        project_id: project.id,
+        merge_request_id: request.id,
+        thread_id: thread.id,
+        author_kind: author_kind.to_string(),
+        author_id: owner.id,
+        body: "outside the schema".to_string(),
+        created_at: now,
+    };
+
+    let unknown_thread_kind = thread("robot");
+    assert!(
+        matches!(
+            GitMergeRequestRepository::insert_thread(
+                &store,
+                &unknown_thread_kind,
+                &comment(&unknown_thread_kind, "human")
+            )
+            .await,
+            Err(RepoError::Invalid(_))
+        ),
+        "a thread of an unknown author kind was accepted"
+    );
+    let known_thread = thread("human");
+    assert!(
+        matches!(
+            GitMergeRequestRepository::insert_thread(
+                &store,
+                &known_thread,
+                &comment(&known_thread, "robot")
+            )
+            .await,
+            Err(RepoError::Invalid(_))
+        ),
+        "a first comment of an unknown author kind was accepted"
+    );
+    let threads: i64 =
+        sqlx::query_scalar("select count(*) from git_review_threads where merge_request_id = $1")
+            .bind(request.id)
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+    assert_eq!(threads, 0, "a refused thread must not be stored");
+
+    GitMergeRequestRepository::insert_thread(
+        &store,
+        &known_thread,
+        &comment(&known_thread, "human"),
+    )
+    .await
+    .expect("a thread inside 0072 is accepted");
+    let reply = comment(&known_thread, "robot");
+    assert!(
+        matches!(
+            GitMergeRequestRepository::add_comment(&store, &reply).await,
+            Err(RepoError::Invalid(_))
+        ),
+        "a reply of an unknown author kind was accepted"
+    );
+    let comments: i64 =
+        sqlx::query_scalar("select count(*) from git_review_comments where merge_request_id = $1")
+            .bind(request.id)
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+    assert_eq!(comments, 1, "a refused reply must not be stored");
+}
+
+/// The memory adapter's `two_comments_cannot_share_an_id` and
+/// `a_comment_is_not_stored_against_an_author_that_is_gone`: `task_comments.id` is the primary
+/// key and `author_account_id references accounts (id)` (`0006_tasks.sql`), so a replayed id is
+/// SQLSTATE 23505 (`Duplicate`) and a missing author 23503 (`NotFound`) - the classes the memory
+/// adapter answers.
+#[tokio::test]
+async fn task_comments_refuse_a_replayed_id_and_a_missing_author() {
+    let Some(store) = test_store().await else {
+        eprintln!("TEST_DATABASE_URL is unset; skipping Postgres integration test");
+        return;
+    };
+
+    let owner = account("task-comment-owner");
+    AccountRepository::insert(&store, &owner, &[])
+        .await
+        .unwrap();
+    let project = Project::new(
+        format!("Task comment project {}", suffix()),
+        None,
+        "git@example.com:test/repo.git",
+        owner.id,
+    )
+    .unwrap();
+    ProjectRepository::insert(&store, &project).await.unwrap();
+    let task = TaskDAO::new(
+        project.id,
+        None,
+        WorkflowId::new("project"),
+        1,
+        "Task comment goal",
+        OffsetDateTime::now_utc(),
+    );
+    TaskRepository::insert(&store, &task, &[], &[])
+        .await
+        .unwrap();
+
+    let comment = |author_account_id: Uuid| TaskCommentDAO {
+        id: Uuid::now_v7(),
+        task_id: task.id,
+        author_account_id,
+        body: "first body".to_string(),
+        created_at: OffsetDateTime::now_utc(),
+    };
+
+    assert!(
+        matches!(
+            TaskRepository::add_comment(&store, &comment(Uuid::now_v7())).await,
+            Err(RepoError::NotFound)
+        ),
+        "a comment of an account that does not exist was accepted"
+    );
+
+    let first = comment(owner.id);
+    TaskRepository::add_comment(&store, &first).await.unwrap();
+    let mut second = first.clone();
+    second.body = "second body".to_string();
+    assert!(
+        matches!(
+            TaskRepository::add_comment(&store, &second).await,
+            Err(RepoError::Duplicate(_))
+        ),
+        "a comment id that is already stored was accepted"
+    );
+
+    let rows = TaskRepository::comments(&store, task.id, 10, 0)
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 1, "the refused write stored a second row");
+    assert_eq!(rows[0].body, "first body");
 }

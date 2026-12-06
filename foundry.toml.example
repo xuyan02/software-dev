@@ -69,8 +69,6 @@ openai_model = "deepseek-chat"          # FOUNDRY_OPENAI_MODEL
 # Build it with projects/foundry/deploy/shell/install.sh, or set this to the tag
 # that script produced.
 # shell_image = "localhost/foundry-shell:1"             # FOUNDRY_SHELL_IMAGE
-# Desktop capsule image used when a project's test capsule is `desktop`.
-# desktop_image = "localhost/linux-capsule:1"           # FOUNDRY_DESKTOP_IMAGE
 
 # Send `Secure` on the console's session cookies. Leave it off only for the
 # plain-HTTP deployments this file's defaults describe (`127.0.0.1:8080`, or the
@@ -83,7 +81,7 @@ openai_model = "deepseek-chat"          # FOUNDRY_OPENAI_MODEL
 
 # Read straight from the environment by the control plane (no file key):
 #   FOUNDRY_GIT_GATEWAY_ROOT  bare repositories served by the git gateway
-#                             (default `<arche_root>/git`)
+#                             (default `<foundry dir>/git`, i.e. `~/.foundry/git`)
 #   FOUNDRY_WORKFLOW_DIR      file-system workflow-definition directory; when
 #                             unset, `<cwd>/workflows` if it exists, otherwise
 #                             `projects/foundry/workflows`. The chosen path is

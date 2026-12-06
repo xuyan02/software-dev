@@ -1,5 +1,27 @@
 use super::*;
 
+/// Append the `.arche/` rule to the local exclude list of `git_dir`.
+///
+/// This is the list git reads without a tracked file changing, so it is the rule that
+/// keeps `.arche/` out of the checkout whatever the project's `.gitignore` holds. It is
+/// also what the migration writes into the repository it stages: that repository has no
+/// `.gitignore` of its own yet, and the workspace holds `.arche/`, so without the rule
+/// the staged repository would report the workspace as dirty for arche's own directory.
+pub(super) fn write_exclude_list(git_dir: &Path) -> Result<()> {
+    let info = git_dir.join("info");
+    fs::create_dir_all(&info)?;
+    let path = info.join("exclude");
+    let mut text = fs::read_to_string(&path).unwrap_or_default();
+    if !text.lines().any(|line| line.trim() == ".arche/") {
+        if !text.is_empty() && !text.ends_with('\n') {
+            text.push('\n');
+        }
+        text.push_str(".arche/\n");
+    }
+    fs::write(path, text)?;
+    Ok(())
+}
+
 impl Repository {
     pub(super) fn ensure_source_exclude(&self) -> Result<()> {
         let root_git = self.root().join(".git");
@@ -8,17 +30,7 @@ impl Repository {
         } else {
             self.source_cache()
         };
-        let info = git_dir.join("info");
-        fs::create_dir_all(&info)?;
-        let path = info.join("exclude");
-        let mut text = fs::read_to_string(&path).unwrap_or_default();
-        if !text.lines().any(|line| line.trim() == ".arche/") {
-            if !text.is_empty() && !text.ends_with('\n') {
-                text.push('\n');
-            }
-            text.push_str(".arche/\n");
-        }
-        fs::write(path, text)?;
+        write_exclude_list(&git_dir)?;
 
         // `.gitignore` is the tracked, project-visible place for this rule.
         let gitignore = self.root().join(".gitignore");

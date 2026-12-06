@@ -260,7 +260,6 @@ async fn main() -> anyhow::Result<()> {
         config.session_ttl_hours,
         config.openai_api_key.clone().unwrap_or_default(),
         config.shell_image.clone(),
-        config.desktop_image.clone(),
         Arc::clone(&agent_logs),
     );
     supervisor.reap_orphans().await;

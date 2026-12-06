@@ -21,7 +21,8 @@ use foundry_agent_runtime::{
     TaskGetTool, TaskHistoryTool, TaskLinksListTool, TaskOperationTool, TaskSpawnChildrenTool,
     TaskTool, Tool, ToolError, ToolRegistry,
 };
-use foundry_domain::{AgentDefinition, AgentdCommand, AgentdReply, CapsuleProfile};
+use foundry_domain::{AgentDefinition, AgentdCommand, AgentdReply};
+use graph_lang::def::CapsuleKind;
 use graph_lang::llm::{OpenAiCompatibleConfig, OpenAiCompatibleModel, ProviderProfile};
 use linux_capsule::{Input as CapsuleInput, LinuxCapsule};
 use services::{
@@ -62,8 +63,6 @@ struct Cli {
     control_socket: Option<PathBuf>,
     #[arg(long)]
     shell_image: String,
-    #[arg(long)]
-    desktop_image: String,
     /// The platform model key. Also readable from `FOUNDRY_AGENTD_API_KEY`.
     #[arg(long)]
     api_key: Option<String>,
@@ -74,7 +73,6 @@ struct Config {
     database_url: String,
     foundry_url: String,
     shell_image: String,
-    desktop_image: String,
     api_key: String,
     control_socket: Option<PathBuf>,
     /// One-agent mode only. Control mode receives tokens over the socket.
@@ -124,7 +122,6 @@ impl Config {
             database_url: secret(cli.database_url, "FOUNDRY_AGENTD_DATABASE_URL")?,
             foundry_url: cli.foundry_url,
             shell_image: cli.shell_image,
-            desktop_image: cli.desktop_image,
             api_key: secret(cli.api_key, "FOUNDRY_AGENTD_API_KEY")?,
             control_socket: cli.control_socket,
             single_agent,
@@ -471,21 +468,28 @@ async fn prepare_worker(
 
     let relative = foundry_agent_runtime::graph_file_for_role(&definition.role)
         .ok_or_else(|| anyhow::anyhow!("role {} has no agent graph", definition.role))?;
-    let capsules =
-        foundry_agent_runtime::graph_runtime::graph_capsules(&agents_dir().join(relative)).await?;
-    let needs_shell = capsules.contains(&graph_lang::def::CapsuleKind::Shell);
+    let graph = agents_dir().join(relative);
+    let capsules = foundry_agent_runtime::graph_runtime::graph_capsules(&graph).await?;
+    // `capsule browser` and `capsule desktop` are declarations this runtime has
+    // no implementation for. Building a headless shell for them anyway would
+    // make "declared a desktop capsule" and "declared nothing" indistinguishable
+    // at run time, so the worker fails here where the role author can read it
+    // instead of degrading silently.
+    if let Some(refused) = refused_capsule(&capsules, &definition.role, &graph) {
+        return Err(refused);
+    }
+    let needs_shell = capsules.contains(&CapsuleKind::Shell);
     // A graph may ask for the service capsule on its own: the service tools
     // only need the agent's workspace and the configured image, not the shell
     // container they are reached through.
-    let needs_services = needs_shell || capsules.contains(&graph_lang::def::CapsuleKind::Service);
-    let capsule_profile = CapsuleProfile::Cli;
+    let needs_services = needs_shell || capsules.contains(&CapsuleKind::Service);
     // Both capsule kinds mount the same agent home, so it is created once here,
     // 0700, before either capsule can see it: a graph that only declares
     // `capsule service` must not get a world-readable workspace just because the
     // shell path was the one that used to call `ensure_private_dir`.
     let workspace = agent_workspace(agent_id, needs_services)?;
     let shell = if needs_shell {
-        let shell = create_shell(&config, agent_id, capsule_profile, &workspace).await?;
+        let shell = create_shell(&config, agent_id, &workspace).await?;
         install_arche_credential(&config, &definition, &token, &shell).await?;
         install_git_credential(&config, &definition, &token, &shell).await?;
         Some(shell)
@@ -568,34 +572,26 @@ fn private_workspace(workspace: &Path) -> anyhow::Result<()> {
     })
 }
 
+/// Create the headless shell capsule an agent's workspace lives in.
+///
+/// `capsule shell` is the only declaration this builds; `capsule browser` and
+/// `capsule desktop` are refused in [`refused_capsule`] before this is called.
 async fn create_shell(
     config: &Config,
     agent_id: Uuid,
-    capsule_profile: CapsuleProfile,
     workspace: &Path,
 ) -> anyhow::Result<Arc<dyn Shell>> {
     let labels = vec![("foundry.agent_id".to_string(), agent_id.to_string())];
-    let cargo_volumes = cargo_cache_volumes();
-    let capsule = if capsule_profile == CapsuleProfile::Desktop {
-        LinuxCapsule::desktop_with_image_workspace_labels_and_volumes(
-            config.desktop_image.clone(),
-            workspace,
-            labels,
-            cargo_volumes,
-        )
-        .await?
-    } else {
-        LinuxCapsule::headless_with_image_workspace_labels_and_volumes(
-            config.shell_image.clone(),
-            workspace,
-            labels,
-            cargo_volumes,
-        )
-        .await?
-    };
+    let capsule = LinuxCapsule::headless_with_image_workspace_labels_and_volumes(
+        config.shell_image.clone(),
+        workspace,
+        labels,
+        cargo_cache_volumes(),
+    )
+    .await?;
     tracing::info!(
         agent_id = %agent_id,
-        capsule = capsule_profile.as_str(),
+        capsule = "headless",
         "capsule created"
     );
     Ok(Arc::new(CapsuleShell { capsule }))
@@ -648,6 +644,39 @@ fn cargo_cache_volumes() -> Vec<(std::path::PathBuf, String)> {
         volumes.push((global, "/usr/local/cargo/.global-cache".to_string()));
     }
     volumes
+}
+
+/// The capsule kinds this runtime cannot honour, as an error a role author can
+/// act on.
+///
+/// The graph language knows `capsule browser` and `capsule desktop`, but agentd
+/// implements neither: it builds headless shell capsules (`capsule shell`) and
+/// service capsules (`capsule service`). Before this check existed, a graph
+/// that declared one of them silently got a headless shell capsule, so the
+/// declaration had no observable effect. Returning an error keeps the
+/// declaration honest: it fails at worker preparation, naming the role, the
+/// kind and the graph, and the graph has to change or the capability has to be
+/// built.
+fn refused_capsule(capsules: &[CapsuleKind], role: &str, graph: &Path) -> Option<anyhow::Error> {
+    let refused: Vec<&str> = capsules
+        .iter()
+        .filter(|kind| matches!(kind, CapsuleKind::Browser | CapsuleKind::Desktop))
+        .map(|kind| kind.as_str())
+        .collect();
+    if refused.is_empty() {
+        return None;
+    }
+    let declared = refused
+        .iter()
+        .map(|kind| format!("`capsule {kind}`"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    Some(anyhow::anyhow!(
+        "role {role} declares {declared} in {}, which this runtime does not provide: agentd \
+         builds headless shell capsules (`capsule shell`) and service capsules \
+         (`capsule service`) only",
+        graph.display()
+    ))
 }
 
 const RUNTIME_DIR: &str = "/run/foundry";
@@ -1614,6 +1643,17 @@ fn build_runtime(
 /// of `spawn_children`; the individual task tools stay registered because the
 /// role prompts and skills still name them.
 ///
+/// The graph side is covered the same way: `agents/**/*.graph` calls tools by
+/// name (`tool("shell", ...)`), and a name that this function no longer
+/// registers makes the whole graph fail at run time. So the regression net has
+/// two halves that use the same registry: the instruction scan above
+/// (`the_registry_covers_every_tool_name_the_instructions_use`) and the graph
+/// scan in `every_role_graph_gets_the_capsule_tools_its_capsules_declare`,
+/// which reads each graph's `tool("...")` calls - including the shared
+/// libraries it imports - and asserts that every one is in the registry that
+/// graph's own capsule declarations produce. Renaming or deleting a tool means
+/// updating the skills, the prompts **and** the graphs in the same change.
+///
 /// The trigger tools were deleted together with the instruction that named
 /// them: `skills/design-consistency.md` told the maintenance roles to create the
 /// periodic-scan trigger for `design_consistency_maintenance`, but that workflow
@@ -1714,6 +1754,7 @@ fn register_all(registrations: Vec<Arc<dyn Tool>>) -> anyhow::Result<ToolRegistr
 #[cfg(test)]
 mod tests {
     use super::*;
+    use graph_lang::def::FnNodeDef;
     use std::collections::BTreeSet;
 
     /// A shell that never runs anything: the registry test only needs the
@@ -2007,6 +2048,12 @@ mod tests {
     /// shipped skill, prompt or `workflows/agents.md` tells a model to call must
     /// resolve in the registry `build_tools` gives the graph. A misspelt or
     /// unregistered name fails here instead of at the model's first call.
+    ///
+    /// The other half of the same net is
+    /// `every_role_graph_gets_the_capsule_tools_its_capsules_declare`, which
+    /// checks the names in `agents/**/*.graph` against the registry that each
+    /// graph's own capsule declarations produce. This test cannot cover that:
+    /// it has no graph, so it uses the widest registry (shell and services).
     #[test]
     fn the_registry_covers_every_tool_name_the_instructions_use() {
         let registered = registered_names(true);
@@ -2466,11 +2513,18 @@ mod tests {
 
     /// The registry test above runs `build_tools` with a fabricated shell; these
     /// assertions check the real roles instead. Every graph under `agents/` is
-    /// one role, and its capsule declarations decide which capsule-backed tools
-    /// exist: `shell`/`read_image` follow `capsule shell`, the `service_*` tools
-    /// follow `capsule shell` or `capsule service`. An instruction that needs
-    /// one and is composed for a role without it fails here rather than at the
-    /// model's first call.
+    /// one role, and it is read the way the runtime reads it:
+    ///
+    /// - its capsule declarations decide which capsule-backed tools exist
+    ///   (`shell`/`read_image` follow `capsule shell`, the `service_*` tools
+    ///   follow `capsule shell` or `capsule service`), and
+    /// - every `tool("...")` call in its script blocks and in the libraries it
+    ///   imports has to resolve in that registry, so a tool that was deleted or
+    ///   renamed fails here instead of at the model's first call.
+    ///
+    /// A shipped graph may declare only the capsule kinds this runtime
+    /// implements: [`refused_capsule`] turns `capsule browser`/`capsule desktop`
+    /// into an error before a worker is built.
     #[tokio::test]
     async fn every_role_graph_gets_the_capsule_tools_its_capsules_declare() {
         let agents = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../agents");
@@ -2482,12 +2536,20 @@ mod tests {
             agents.display()
         );
 
+        let mut calls = 0usize;
+        let mut libraries_seen: BTreeSet<PathBuf> = BTreeSet::new();
         for graph in graphs {
             let capsules = foundry_agent_runtime::graph_runtime::graph_capsules(&graph)
                 .await
                 .unwrap_or_else(|error| panic!("read {}: {error}", graph.display()));
-            let has_shell = capsules.contains(&graph_lang::def::CapsuleKind::Shell);
-            let has_service = capsules.contains(&graph_lang::def::CapsuleKind::Service);
+            assert!(
+                refused_capsule(&capsules, "shipped graph", &graph).is_none(),
+                "{}: a shipped graph may declare only the capsules this runtime implements; \
+                 `capsule browser` and `capsule desktop` make worker preparation fail",
+                graph.display()
+            );
+            let has_shell = capsules.contains(&CapsuleKind::Shell);
+            let has_service = capsules.contains(&CapsuleKind::Service);
             let registered = registered_names_for(has_shell, has_shell || has_service);
             for name in ["shell", "read_image"] {
                 assert_eq!(
@@ -2511,6 +2573,329 @@ mod tests {
                     graph.display(),
                     registered.contains(name)
                 );
+            }
+
+            let mut visited = BTreeSet::new();
+            let scan = graph_reachable_tool_calls(&graph, &mut visited);
+            libraries_seen.extend(visited);
+            assert!(
+                scan.dynamic.is_empty(),
+                "{}: a `tool(...)` call whose first argument is not a string literal cannot be \
+                 checked against the registry; pass the tool name as a string literal: {:?}",
+                graph.display(),
+                scan.dynamic
+            );
+            let missing: Vec<String> = scan
+                .names
+                .difference(&registered)
+                .map(|name| format!("({}, {name})", graph.display()))
+                .collect();
+            assert!(
+                missing.is_empty(),
+                "the graph calls tools its capsule declarations do not register \
+                 (graph, name): {missing:?}\nregistered: {registered:?}"
+            );
+            calls += scan.names.len();
+        }
+
+        // A scanner that silently stopped matching would leave every assertion
+        // above vacuously true, so the scan has to have found calls at all.
+        assert!(
+            calls > 0,
+            "the graph scan found no (graph, tool) pair under {}; the per-graph assertions above \
+             would pass on any typo",
+            agents.display()
+        );
+
+        // A shared library that no graph imports is outside the scan, so its
+        // calls would not be checked either.
+        let mut libraries = Vec::new();
+        library_files(&agents, &mut libraries);
+        for library in libraries {
+            let canonical = std::fs::canonicalize(&library)
+                .unwrap_or_else(|error| panic!("resolve {}: {error}", library.display()));
+            assert!(
+                libraries_seen.contains(&canonical),
+                "{} is not imported by any graph, so its tool calls are outside this scan",
+                library.display()
+            );
+        }
+    }
+
+    /// The tool calls one graph or library source makes, as far as a test can
+    /// tell without running the graph.
+    #[derive(Debug, Default)]
+    struct GraphToolScan {
+        /// Names the first argument of a `tool("...")` call.
+        names: BTreeSet<String>,
+        /// `line: text` for every `tool(...)` whose first argument is not a
+        /// string literal. Nothing can say which tool it names, so the scan
+        /// reports it instead of dropping it: a silent skip would let the
+        /// caller believe a dynamic call was checked.
+        dynamic: Vec<String>,
+    }
+
+    /// The tool names one script body asks the runtime to call.
+    ///
+    /// A script body is plain Lua, so this follows Lua's lexical rules instead
+    /// of searching for `tool(`: `--` line comments, `--[[ ... ]]` block
+    /// comments, `"..."`/`'...'` strings (escapes included) and `[[...]]` long
+    /// strings are skipped. A commented-out call and the text `tool("...")`
+    /// inside a string are therefore not calls, which is what lets the caller
+    /// treat every name it collects as a real one.
+    ///
+    /// The walk works on bytes and never slices the source at an arbitrary
+    /// index, so a non-ASCII byte inside a script body (in a comment, say) can
+    /// neither be read as a call nor split a `&str` at a char boundary.
+    fn script_tool_calls(source: &str) -> GraphToolScan {
+        let bytes = source.as_bytes();
+        let mut scan = GraphToolScan::default();
+        let mut index = 0;
+        let mut line = 1;
+        while index < bytes.len() {
+            let byte = bytes[index];
+            if byte == b'\n' {
+                line += 1;
+                index += 1;
+                continue;
+            }
+            if bytes[index..].starts_with(b"--") {
+                index = if lua_long_bracket(bytes, index + 2).is_some() {
+                    skip_lua_long_bracket(bytes, index + 2, &mut line)
+                } else {
+                    skip_lua_line(bytes, index)
+                };
+                continue;
+            }
+            if byte == b'"' || byte == b'\'' {
+                index = skip_lua_short_string(bytes, index, &mut line);
+                continue;
+            }
+            if byte == b'[' && lua_long_bracket(bytes, index).is_some() {
+                index = skip_lua_long_bracket(bytes, index, &mut line);
+                continue;
+            }
+            if byte.is_ascii_alphabetic() || byte == b'_' {
+                let start = index;
+                while index < bytes.len()
+                    && (bytes[index].is_ascii_alphanumeric() || bytes[index] == b'_')
+                {
+                    index += 1;
+                }
+                if &bytes[start..index] == b"tool" {
+                    let call_line = line;
+                    match tool_call_argument(bytes, index) {
+                        ToolCallArgument::NoCall => {}
+                        ToolCallArgument::Name { name, end } => {
+                            scan.names.insert(name);
+                            index = end;
+                            continue;
+                        }
+                        ToolCallArgument::Dynamic => scan.dynamic.push(format!(
+                            "{call_line}: {}",
+                            source.lines().nth(call_line - 1).unwrap_or_default().trim()
+                        )),
+                    }
+                }
+                continue;
+            }
+            index += 1;
+        }
+        scan
+    }
+
+    /// What follows the `tool` identifier in a script body.
+    enum ToolCallArgument {
+        /// Not a call: the identifier is not followed by `(`.
+        NoCall,
+        /// A `tool(...)` whose first argument is a string literal, with the
+        /// index just past that literal.
+        Name { name: String, end: usize },
+        /// A `tool(...)` whose first argument is not a string literal.
+        Dynamic,
+    }
+
+    fn tool_call_argument(bytes: &[u8], after_identifier: usize) -> ToolCallArgument {
+        let mut probe = after_identifier;
+        while probe < bytes.len() && bytes[probe].is_ascii_whitespace() {
+            probe += 1;
+        }
+        if bytes.get(probe) != Some(&b'(') {
+            return ToolCallArgument::NoCall;
+        }
+        probe += 1;
+        while probe < bytes.len() && bytes[probe].is_ascii_whitespace() {
+            probe += 1;
+        }
+        let Some(&quote) = bytes
+            .get(probe)
+            .filter(|byte| **byte == b'"' || **byte == b'\'')
+        else {
+            return ToolCallArgument::Dynamic;
+        };
+        let mut cursor = probe + 1;
+        let mut name = String::new();
+        while cursor < bytes.len() {
+            match bytes[cursor] {
+                byte if byte == quote => {
+                    return ToolCallArgument::Name {
+                        name,
+                        end: cursor + 1,
+                    };
+                }
+                // A tool name is a plain identifier; an escape, a space or any
+                // other byte means this literal is not a tool name.
+                byte if byte.is_ascii_alphanumeric() || byte == b'_' => {
+                    name.push(byte as char);
+                    cursor += 1;
+                }
+                _ => return ToolCallArgument::Dynamic,
+            }
+        }
+        ToolCallArgument::Dynamic
+    }
+
+    /// The level of a Lua long bracket (`[[` is 0, `[=[` is 1, ...) at `index`.
+    fn lua_long_bracket(bytes: &[u8], index: usize) -> Option<usize> {
+        if bytes.get(index) != Some(&b'[') {
+            return None;
+        }
+        let mut cursor = index + 1;
+        while bytes.get(cursor) == Some(&b'=') {
+            cursor += 1;
+        }
+        (bytes.get(cursor) == Some(&b'[')).then_some(cursor - index - 1)
+    }
+
+    fn skip_lua_long_bracket(bytes: &[u8], index: usize, line: &mut usize) -> usize {
+        let level = lua_long_bracket(bytes, index).expect("the caller checked the bracket");
+        let mut cursor = index + level + 2;
+        while cursor < bytes.len() {
+            if bytes[cursor] == b'\n' {
+                *line += 1;
+            }
+            if bytes[cursor] == b']' {
+                let mut probe = cursor + 1;
+                while bytes.get(probe) == Some(&b'=') {
+                    probe += 1;
+                }
+                if probe - cursor - 1 == level && bytes.get(probe) == Some(&b']') {
+                    return probe + 1;
+                }
+            }
+            cursor += 1;
+        }
+        bytes.len()
+    }
+
+    fn skip_lua_short_string(bytes: &[u8], index: usize, line: &mut usize) -> usize {
+        let quote = bytes[index];
+        let mut cursor = index + 1;
+        while cursor < bytes.len() {
+            match bytes[cursor] {
+                b'\\' => cursor += 2,
+                b'\n' => {
+                    *line += 1;
+                    cursor += 1;
+                }
+                byte if byte == quote => return cursor + 1,
+                _ => cursor += 1,
+            }
+        }
+        bytes.len()
+    }
+
+    fn skip_lua_line(bytes: &[u8], index: usize) -> usize {
+        let mut cursor = index;
+        while cursor < bytes.len() && bytes[cursor] != b'\n' {
+            cursor += 1;
+        }
+        cursor
+    }
+
+    /// The tool calls and the `import` paths of one graph or library source.
+    ///
+    /// The source is parsed by the same `graph_lang::def::parse_graph` /
+    /// `parse_library` the runtime uses, so only `script """..."""` bodies are
+    /// scanned. A `system """..."""` / `user ... """..."""` block is a prompt
+    /// for the model, not Lua: a `tool("x")` written inside one is not a call,
+    /// and a non-ASCII prompt is never walked as Lua. The imports come from the
+    /// same parse, so a commented-out `# import "..."` is not followed.
+    fn definition_tool_calls(source: &str, path: &Path) -> (Vec<String>, GraphToolScan) {
+        let is_library = path.extension().and_then(|extension| extension.to_str()) == Some("lib");
+        let (imports, node_defs) = if is_library {
+            let library = graph_lang::def::parse_library(source, path.to_path_buf())
+                .unwrap_or_else(|error| panic!("parse {}: {error}", path.display()));
+            (library.imports, library.node_defs)
+        } else {
+            let graph = graph_lang::def::parse_graph(source, path.to_path_buf())
+                .unwrap_or_else(|error| panic!("parse {}: {error}", path.display()));
+            (graph.imports, graph.node_defs)
+        };
+
+        let mut scan = GraphToolScan::default();
+        for node in node_defs {
+            // Only `def fn` bodies are Lua. A `def llm` body holds prompts and
+            // a transform, and a prompt is never executed as a script.
+            let Some(function) = node.as_any().downcast_ref::<FnNodeDef>() else {
+                continue;
+            };
+            for script in &function.scripts {
+                let calls = script_tool_calls(&script.source);
+                scan.names.extend(calls.names);
+                scan.dynamic.extend(
+                    calls
+                        .dynamic
+                        .into_iter()
+                        .map(|call| format!("{} script line {call}", path.display())),
+                );
+            }
+        }
+        (imports, scan)
+    }
+
+    /// Every `tool("...")` call a graph can reach: its own script blocks plus
+    /// every shared library it imports, transitively. `visited` collects the
+    /// files that were read, so the caller can check that no library under
+    /// `agents/` stays outside the scan.
+    fn graph_reachable_tool_calls(graph: &Path, visited: &mut BTreeSet<PathBuf>) -> GraphToolScan {
+        let mut scan = GraphToolScan::default();
+        collect_graph_tool_calls(graph, visited, &mut scan);
+        scan
+    }
+
+    fn collect_graph_tool_calls(
+        path: &Path,
+        visited: &mut BTreeSet<PathBuf>,
+        scan: &mut GraphToolScan,
+    ) {
+        let path = std::fs::canonicalize(path)
+            .unwrap_or_else(|error| panic!("resolve {}: {error}", path.display()));
+        if !visited.insert(path.clone()) {
+            return;
+        }
+        let source = std::fs::read_to_string(&path)
+            .unwrap_or_else(|error| panic!("read {}: {error}", path.display()));
+        let (imports, calls) = definition_tool_calls(&source, &path);
+        scan.names.extend(calls.names);
+        scan.dynamic.extend(calls.dynamic);
+        for import in imports {
+            let base = path.parent().unwrap_or_else(|| Path::new("."));
+            collect_graph_tool_calls(&base.join(import), visited, scan);
+        }
+    }
+
+    /// Shared graph-library sources (`*.lib`) under `agents/`: the libraries a
+    /// graph can import. A `.lib` is graph DSL, so the same parser reads it.
+    fn library_files(dir: &Path, files: &mut Vec<PathBuf>) {
+        for entry in
+            std::fs::read_dir(dir).unwrap_or_else(|error| panic!("read {}: {error}", dir.display()))
+        {
+            let path = entry.expect("directory entry").path();
+            if path.is_dir() {
+                library_files(&path, files);
+            } else if path.extension().and_then(|extension| extension.to_str()) == Some("lib") {
+                files.push(path);
             }
         }
     }
@@ -2701,6 +3086,125 @@ mod tests {
             } else if path.extension().and_then(|extension| extension.to_str()) == Some("graph") {
                 files.push(path);
             }
+        }
+    }
+
+    /// The graph scan is only as good as its lexer and its notion of "script",
+    /// so it has its own cases: a real call in a `script """..."""` body is a
+    /// name; a `--` line comment, a `--[[ ]]` block comment, the inside of a
+    /// `"..."`/`'...'` string, a `#` DSL comment and a `tool("ghost")` written
+    /// inside an inline `system """..."""` prompt are not; a non-ASCII comment
+    /// inside a script neither panics nor becomes a name; a commented-out
+    /// `# import` is not followed; and a call whose first argument is not a
+    /// literal is reported instead of being dropped. No podman and no real
+    /// graph file is involved.
+    #[test]
+    fn the_graph_scanner_reads_calls_and_skips_comments_and_strings() {
+        let source = r#"
+# code_develop:reviewer  # tool("ghost", {})
+# import "ghost.lib"
+schema foundry.code.task { "type": "object" }
+schema foundry.code.result { "type": "object" }
+capsule shell
+def fn foundry.code.verify {
+  input foundry.code.task
+  output foundry.code.result
+  script foundry.code.task """
+  local a = tool("shell", { command = "true" })
+  -- tool("commented_out", {})
+  -- 中文注释里的 tool("also_commented_out") 不是调用
+  --[[ tool("block_commented_out", {}) ]]
+  local b = "tool(\"in_a_string\")"
+  local c = 'tool(\'single_quoted\')'
+  local d = tool('service_start', {})
+  """
+}
+def llm foundry.code.review {
+  input foundry.code.task
+  output foundry.code.result
+  system """
+  这段提示词里写着 tool("ghost")，它是给模型看的文字，不是调用。
+  """
+}
+node foundry.code.verify verify
+node foundry.code.review review
+entry verify
+exit foundry.code.result
+edge verify -> review
+edge review -> exit
+"#;
+        let (imports, scan) = definition_tool_calls(source, Path::new("agents/example/main.graph"));
+        assert!(
+            imports.is_empty(),
+            "a commented-out `# import` is not an import: {imports:?}"
+        );
+        assert_eq!(
+            scan.names,
+            BTreeSet::from(["service_start".to_string(), "shell".to_string()]),
+            "{scan:?}"
+        );
+        assert!(scan.dynamic.is_empty(), "{scan:?}");
+
+        let dynamic_source = r#"
+schema foundry.code.task { "type": "object" }
+schema foundry.code.result { "type": "object" }
+def fn foundry.code.verify {
+  input foundry.code.task
+  output foundry.code.result
+  script foundry.code.task """
+  tool(name, {})
+  """
+}
+node foundry.code.verify verify
+entry verify
+exit foundry.code.result
+edge verify -> exit
+"#;
+        let (_, dynamic) =
+            definition_tool_calls(dynamic_source, Path::new("agents/example/main.graph"));
+        assert!(dynamic.names.is_empty(), "{dynamic:?}");
+        assert_eq!(dynamic.dynamic.len(), 1, "{dynamic:?}");
+        assert!(dynamic.dynamic[0].contains("tool(name"), "{dynamic:?}");
+    }
+
+    /// `capsule browser` and `capsule desktop` are declarations this runtime has
+    /// no implementation for: `prepare_worker` refuses them instead of building
+    /// a headless shell capsule and pretending the declaration was honoured.
+    /// `capsule shell` and `capsule service` keep working.
+    #[test]
+    fn the_capsules_the_runtime_does_not_implement_are_refused() {
+        let graph = Path::new("agents/code_develop/task_developer.graph");
+        for kind in [CapsuleKind::Browser, CapsuleKind::Desktop] {
+            let refused = refused_capsule(&[kind], "code_develop:task_developer", graph)
+                .unwrap_or_else(|| panic!("capsule {} must be refused", kind.as_str()));
+            let message = refused.to_string();
+            assert!(message.contains(kind.as_str()), "{message}");
+            assert!(message.contains("code_develop:task_developer"), "{message}");
+            assert!(message.contains(&graph.display().to_string()), "{message}");
+            assert!(message.contains("does not provide"), "{message}");
+        }
+
+        // Declaring a supported capsule next to an unsupported one still fails:
+        // the graph cannot be run as declared.
+        assert!(
+            refused_capsule(
+                &[CapsuleKind::Shell, CapsuleKind::Desktop],
+                "code_develop:task_developer",
+                graph
+            )
+            .is_some()
+        );
+
+        for accepted in [
+            vec![],
+            vec![CapsuleKind::Shell],
+            vec![CapsuleKind::Service],
+            vec![CapsuleKind::Shell, CapsuleKind::Service],
+        ] {
+            assert!(
+                refused_capsule(&accepted, "code_develop:task_developer", graph).is_none(),
+                "{accepted:?} is implemented, so it must be accepted"
+            );
         }
     }
 

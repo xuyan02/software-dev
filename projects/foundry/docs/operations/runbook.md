@@ -234,7 +234,6 @@ editor_dir = "web/workflow-editor/dist"
 | `FOUNDRY_EDITOR_DIR` | `editor_dir` = `web/workflow-editor/dist` | 流程编辑器构建产物；缺失时 `/workflows/editor/` 返回 503 |
 | `FOUNDRY_AGENT_DIR` | agentd 默认 `agents` | graph-lang 智能体图目录；按 `agents/<workflow>/<role>.graph` 加载 |
 | `FOUNDRY_SHELL_IMAGE` | `shell_image` = `localhost/foundry-shell:1` | agent 常驻 shell 镜像，用 `deploy/shell/install.sh` 构建 |
-| `FOUNDRY_DESKTOP_IMAGE` | `desktop_image` = `localhost/linux-capsule:1` | `test_capsule = desktop` 时使用的镜像 |
 | `FOUNDRY_ARCHE_ROOT` / `FOUNDRY_ARCHE_SSH_URL` | `arche_root` / `arche_ssh_url` | 设计空间仓库根目录与 agent 的 SSH 入口 |
 | `OPENAI_API_KEY` / `FOUNDRY_OPENAI_BASE_URL` / `FOUNDRY_OPENAI_MODEL` | `openai_api_key` / `openai_base_url` / `openai_model` | 平台模型 |
 | `FOUNDRY_GIT_GATEWAY_ROOT` | 无文件键，默认 `~/.foundry/git` | git 网关托管的裸仓库根 |

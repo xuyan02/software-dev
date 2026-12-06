@@ -7,7 +7,11 @@
 //! guard is held), so it is not a link in that chain. A write re-checks the rows it points at
 //! under that same critical section, the way Postgres' foreign keys would, and refuses an id
 //! that is already stored - `code_comments` and `code_comment_replies` both have the id as
-//! their primary key.
+//! their primary key. The `check`s of `0088_code_comments.sql` are refused as well: `line >= 1`
+//! and `author_kind in ('human', 'agent')` on both tables are `RepoError::Invalid`, and the
+//! `resolved_by`/`closed_by` columns of a state change are `references accounts (id)` like the
+//! author, so a missing account is `NotFound`. A value or a reference Postgres refuses is never
+//! stored here either.
 
 use crate::InMemoryStore;
 use async_trait::async_trait;
@@ -44,6 +48,24 @@ impl CodeCommentRepository for InMemoryStore {
         // A missing row is refused as `RepoError::NotFound` (404) here, and Postgres answers
         // the same write the same way: `map_write_error` maps the 23503 foreign-key violation
         // to `NotFound`, so both adapters answer 404.
+        //
+        // Two values of the row are `check`s rather than keys (`0088`): `line integer not null
+        // check (line >= 1)` and `author_kind text not null check (author_kind in ('human',
+        // 'agent'))`. Postgres refuses such a row with SQLSTATE 23514, which `map_write_error`
+        // answers as `Invalid`; the same value is refused here with the same class before
+        // anything is stored. Written without the check, `thread_view` read a thread anchored at
+        // line 0, or written by a kind the service cannot produce, back unchanged.
+        if comment.line == 0 {
+            return Err(RepoError::Invalid(
+                "code comment line must be at least 1".to_string(),
+            ));
+        }
+        if !matches!(comment.author_kind.as_str(), "human" | "agent") {
+            return Err(RepoError::Invalid(format!(
+                "code comment author kind {}",
+                comment.author_kind
+            )));
+        }
         let projects = self.projects.read().expect("lock poisoned");
         let mut comments = self.code_comments.write().expect("lock poisoned");
         if !projects.contains_key(&comment.project_id) {
@@ -67,6 +89,16 @@ impl CodeCommentRepository for InMemoryStore {
         // second reply with the same id is `Duplicate`, not an overwrite. A missing comment or
         // author is `NotFound` here, and Postgres' 23503 mapping answers it the same way - see
         // the note in `insert_comment` above.
+        //
+        // `0088` holds `author_kind` on this table to the same two values as the comment's
+        // (`check (author_kind in ('human', 'agent'))`); another kind is SQLSTATE 23514 there and
+        // `Invalid` here, before the reply is stored.
+        if !matches!(reply.author_kind.as_str(), "human" | "agent") {
+            return Err(RepoError::Invalid(format!(
+                "code comment reply author kind {}",
+                reply.author_kind
+            )));
+        }
         let comments = self.code_comments.read().expect("lock poisoned");
         let mut replies = self.code_comment_replies.write().expect("lock poisoned");
         if !comments.contains_key(&reply.comment_id) {
@@ -162,9 +194,8 @@ impl CodeCommentRepository for InMemoryStore {
     }
 
     /// `resolved_by` and `closed_by` are `references accounts (id)` in Postgres, where
-    /// `map_write_error` answers a missing account as `RepoError::NotFound`; this store records
-    /// the actor id it is given instead. The crate contract lists this foreign key among the
-    /// ones this adapter does not re-check yet.
+    /// `map_write_error` answers a missing account as `RepoError::NotFound`; this store refuses
+    /// the same actor the same way, before it changes the comment.
     async fn save_state(
         &self,
         id: Uuid,
@@ -172,6 +203,14 @@ impl CodeCommentRepository for InMemoryStore {
         actor_id: Uuid,
         at: OffsetDateTime,
     ) -> Result<(), RepoError> {
+        // `code_comments.resolved_by` and `.closed_by` are `references accounts (id)` (`0088`),
+        // so the audit columns are only written for an account that is there: a state change by
+        // a missing account is 23503 in Postgres (`map_write_error` -> `NotFound`) and is refused
+        // here the same way, before the comment is touched, so a refused call changes nothing.
+        // `open` clears both columns and stores no reference, so it needs no account.
+        if !matches!(state, CodeCommentState::Open) && self.account_by_id(actor_id).is_none() {
+            return Err(RepoError::NotFound);
+        }
         let mut comments = self.code_comments.write().expect("lock poisoned");
         let comment = comments.get_mut(&id).ok_or(RepoError::NotFound)?;
         comment.state = state;
@@ -460,5 +499,96 @@ mod tests {
             store.get_thread(dangling.id).await.unwrap().is_none(),
             "a comment whose author is gone is returned as a thread"
         );
+    }
+
+    /// `0088_code_comments.sql` refuses `line = 0` and an `author_kind` outside
+    /// `('human', 'agent')`, and the reply table holds the same `check` on its author kind.
+    ///
+    /// The in-memory write copied both values through: a comment anchored at line 0, or written
+    /// by a kind the service cannot produce, was stored and read back by `thread_view`
+    /// unchanged, although Postgres refuses the row (SQLSTATE 23514 on the `check`). Here the
+    /// refusal is `RepoError::Invalid`, the crate's answer for a value the schema's `check` does
+    /// not allow (see `lib.rs`), and no row is stored.
+    #[tokio::test]
+    async fn a_line_outside_the_schema_and_an_unknown_author_kind_are_refused() {
+        let (store, project, _task, author) = store_with_task().await;
+
+        let mut zero_line = comment(project.id, author.id, "line 0");
+        zero_line.line = 0;
+        assert!(
+            matches!(
+                store.insert_comment(&zero_line).await,
+                Err(RepoError::Invalid(_))
+            ),
+            "a comment anchored at line 0 was accepted"
+        );
+
+        let mut unknown_kind = comment(project.id, author.id, "robot author");
+        unknown_kind.author_kind = "robot".to_string();
+        assert!(
+            matches!(
+                store.insert_comment(&unknown_kind).await,
+                Err(RepoError::Invalid(_))
+            ),
+            "a comment of an unknown author kind was accepted"
+        );
+        assert!(
+            store.code_comments.read().unwrap().is_empty(),
+            "a refused comment was stored"
+        );
+
+        let kept = comment(project.id, author.id, "kept");
+        store.insert_comment(&kept).await.unwrap();
+        let mut unknown_reply_kind = reply(kept.id, author.id, "robot reply");
+        unknown_reply_kind.author_kind = "robot".to_string();
+        assert!(
+            matches!(
+                store.insert_reply(&unknown_reply_kind).await,
+                Err(RepoError::Invalid(_))
+            ),
+            "a reply of an unknown author kind was accepted"
+        );
+        assert!(
+            store.code_comment_replies.read().unwrap().is_empty(),
+            "the refused reply was stored"
+        );
+    }
+
+    /// `code_comments.resolved_by` / `.closed_by` are `references accounts (id)` (`0088`).
+    ///
+    /// `save_state` wrote the acting account id into the column without looking, so a state
+    /// change by an account that is not there left a reference Postgres refuses the write for.
+    /// The whole call is refused here (`NotFound`) before the comment is touched, and a state
+    /// change by a stored account still goes through.
+    #[tokio::test]
+    async fn a_state_needs_the_account_that_sets_it() {
+        let (store, project, _task, author) = store_with_task().await;
+        let comment = comment(project.id, author.id, "body");
+        store.insert_comment(&comment).await.unwrap();
+        let at = OffsetDateTime::now_utc();
+
+        assert!(
+            matches!(
+                store
+                    .save_state(comment.id, CodeCommentState::Resolved, Uuid::now_v7(), at)
+                    .await,
+                Err(RepoError::NotFound)
+            ),
+            "a state was set by an account that does not exist"
+        );
+        let stored = store.get_comment(comment.id).await.unwrap().unwrap();
+        assert_eq!(stored.state, CodeCommentState::Open);
+        assert_eq!(
+            stored.resolved_by, None,
+            "the refused write set resolved_by"
+        );
+
+        store
+            .save_state(comment.id, CodeCommentState::Resolved, author.id, at)
+            .await
+            .expect("a state change by a stored account is accepted");
+        let stored = store.get_comment(comment.id).await.unwrap().unwrap();
+        assert_eq!(stored.state, CodeCommentState::Resolved);
+        assert_eq!(stored.resolved_by, Some(author.id));
     }
 }
