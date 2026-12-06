@@ -1,8 +1,11 @@
 //! One agent's graph runtime.
 //!
-//! graph-lang's runtime uses `Rc` and `?Send`. The graph is awaited directly,
-//! so it must run on a single-threaded executor (`LocalSet`), which is how
-//! agentd runs its workers; it never blocks or moves to another thread.
+//! graph-lang's runtime uses `Rc` and `?Send`. `AgentRuntime::run` awaits the
+//! graph directly instead of spawning it, so the graph stays on the caller's
+//! task: it must run on a single-threaded executor (`LocalSet`), which is how
+//! agentd runs its workers, and it never blocks a thread or migrates to
+//! another one. Callers that need a `Send` future must run it on their own
+//! dedicated thread; this crate never moves the graph for them.
 
 use crate::{ContextBundle, RunError};
 use async_trait::async_trait;
@@ -15,9 +18,11 @@ use std::sync::Arc;
 
 /// The graph file for a role, relative to the agent graph directory.
 ///
-/// A role key is `{workflow}:{role}`, so the graph is
-/// `agents/{workflow}/{role}.graph`. The workflow's role declaration is the
-/// only place a role is named; there is no separate role-to-graph table.
+/// A role key is `{workflow}:{role}`, so the answer is
+/// `{workflow}/{role}.graph`: the agent graph directory (set by
+/// `FORNAX_AGENT_DIR`) is the root, and `agents/` is not part of the answer.
+/// The workflow's role declaration is the only place a role is named; there is
+/// no separate role-to-graph table.
 pub fn graph_file_for_role(role: &str) -> Option<String> {
     let (workflow, role_name) = role.split_once(':')?;
     if workflow.is_empty() || role_name.is_empty() {
@@ -112,7 +117,8 @@ impl AgentRuntime {
         // The graph future is `!Send` (it holds `Rc` and a Lua state). Awaiting
         // it directly keeps it on the caller's task: agentd runs its workers on
         // one current-thread runtime with `LocalSet`, so this never blocks a
-        // thread and never migrates to another one.
+        // thread and never migrates to another one. This is the crate's
+        // execution contract; `README.md` points here instead of restating it.
         let graph_tools =
             crate::graph_runtime::tools_for_graph_with(&self.tools, Arc::clone(&self.redact_log));
         crate::graph_runtime::run_graph(

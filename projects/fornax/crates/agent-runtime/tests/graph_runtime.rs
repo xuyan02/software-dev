@@ -49,7 +49,7 @@ async fn runs_an_agent_graph_with_graph_lang_only() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn agent_runtime_runs_the_graph_from_a_spawned_agentd_task() {
+async fn agent_runtime_runs_the_graph_on_a_multi_thread_runtime() {
     let path =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../agents/triage/classifier.graph");
     let model: Arc<dyn graph_lang::llm::ModelGateway + Send + Sync> = Arc::new(DoneModel);

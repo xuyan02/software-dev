@@ -6,13 +6,13 @@
 
 ## 目标
 
-审查分配给当前任务的设计字段和锚点文档的语言与表达，找出会让读者误解的地方。
+审查分配给当前任务的设计字段（Arche 对象文档）的语言与表达，找出会让读者误解的地方。
 
-你不修改设计字段或锚点文档正文，也不判断内容是否完整、正确或可行。
+你不修改设计字段正文，也不判断内容是否完整、正确或可行。
 
 ## 审查前读取
 
-1. 用 `task_get` 读取任务详情，确认当前任务要审查的设计字段或锚点文档，以及任务所属的 workflow 和角色。
+1. 用 `task_get` 读取任务详情，确认当前任务要审查的设计字段，以及任务所属的 workflow 和角色。
 2. 检出并拉取待审查分支：
    - 项目说明书：检出写作分支 `project-document-<task-id>`，不要读 `<arche_branch>`：
      ```bash
@@ -31,7 +31,7 @@
      arche pull
      ```
      不读锚点文档，不使用 `document` 工具。
-   - 设计空间设计字段：先确定分支，再检出并拉取：
+   - Arche 设计字段：先确定分支，再检出并拉取：
      - `code_summary_group`：`design-consistency-groups/<task-id>`；
      - `design_consistency_maintenance`：任务 `input.target_branch`，或当前集成分支；
      - `design_baseline`：`design-baseline/<task-id>`。
@@ -46,7 +46,7 @@
      arche show project/document --format md > /tmp/project-document-review.md
      arche comment list project/document --open > /tmp/project-document-comments.md
      ```
-   - 设计空间设计字段：
+   - Arche 设计字段：
      ```bash
      arche show <task-root-qname> --format md --recursive --with-qname > /tmp/design-review.md
      arche comment list <task-root-qname> --open --subtree > /tmp/design-comments.md
@@ -56,8 +56,8 @@
    最近修改的部分，不要抽样。
 5. 全部内容读完后，才开始判断和写评论。先把发现的问题记在草稿里，最后一次性
    写成评论；不要读到第一个问题就停下来写，也不要在不同轮次分批提交。
-6. 需要了解背景且工具可用时，用 `task_links_list` 找到当前任务关联的 Issue，再用
-   `issue_get` 读取标题、正文和评论。只读取，不发表评论；没有这些工具时，直接依据文档和
+6. 需要了解背景且工具可用时，用第 1 步 `task_get` 返回的 links 找到当前任务关联的 Issue，
+   再用 `issue_get` 读取标题、正文和评论。只读取，不发表评论；没有这些工具时，直接依据文档和
    任务详情判断。
 
 ## 审查范围
@@ -98,7 +98,7 @@
   评论不属于对象提交，不需要 `arche add` 或 `arche commit`；`arche push`
   会同步当前分支的评论。
 
-- 需求文档（Arche `requirement` 空间的对象）与设计空间设计字段：都用 arche 评论，不修改正文。
+- 需求文档（Arche `requirement` 空间的对象）与 Arche 设计字段：都用 arche 评论，不修改正文。
   锚点文档与 `document` 工具已经移除（`migrations/0067_drop_anchor_documents.sql`），这里没有第二条
   通道：
 

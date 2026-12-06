@@ -815,7 +815,7 @@ impl FornaxClient {
                 self.base_url.trim_end_matches('/'),
                 self.project_id
             ),
-            Value::Object(Default::default()),
+            serde_json::json!({}),
             None,
         )
         .await
@@ -861,12 +861,14 @@ impl FornaxClient {
         .await
     }
 
-    /// The open merge request of one task, answered by the server.
+    /// The server's list of open merge requests for one task.
     ///
-    /// `get_for_task` used to download the project's whole list and search it for `task_id`
-    /// in memory, on every review round. The list only grows (a task keeps its merged
-    /// requests), so the cost of starting a review was the project's delivery history.
-    pub async fn find_git_merge_request_for_task(
+    /// The answer is a JSON array: the server filters by `task_id`, so callers
+    /// take the first entry. It is a list, not one object, because a task can
+    /// keep the requests of earlier rounds. Filtering here instead of
+    /// downloading the project's whole list keeps a review from paying the
+    /// project's delivery history on every round.
+    pub async fn list_git_merge_requests_for_task(
         &self,
         task_id: Uuid,
     ) -> Result<Value, FornaxError> {
@@ -936,7 +938,7 @@ impl FornaxClient {
                 self.base_url.trim_end_matches('/'),
                 self.project_id
             ),
-            Value::Object(Default::default()),
+            serde_json::json!({}),
             None,
         )
         .await
@@ -1107,17 +1109,9 @@ impl FornaxClient {
     }
 }
 
+/// Percent-encode one URL path (slashes stay literal).
 fn encode_component(value: &str) -> String {
-    let mut encoded = String::new();
-    for byte in value.bytes() {
-        match byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'/' => {
-                encoded.push(byte as char)
-            }
-            _ => encoded.push_str(&format!("%{byte:02X}")),
-        }
-    }
-    encoded
+    crate::tool::percent_encode(value, true)
 }
 
 async fn parse_response(response: reqwest::Response) -> Result<Value, FornaxError> {

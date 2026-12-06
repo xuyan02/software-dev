@@ -1,8 +1,8 @@
-# 设计空间需求分析技能
+# Arche 需求分析技能
 
 ## 目标
 
-在 Arche 设计空间的 `requirement` 空间，把项目说明书、澄清 Issue 和现有源码转成结构化需求对象。
+在 Arche 的 `requirement` 空间，把项目说明书、澄清 Issue 和现有源码转成结构化需求对象。
 
 需求不再写锚点文档。不要使用 `document` 工具。
 
@@ -68,7 +68,7 @@ arche checkout requirements/<task-id> || arche checkout -b requirements/<task-id
 arche status
 ```
 
-修改只在 `requirements/<task-id>` 分支进行，不直接写 `main`。
+修改只在 `requirements/<task-id>` 分支进行，不直接写 `<arche_branch>`。
 
 提交（结构检查是提交门禁，必须按退出码判断：`arche check` 发现问题时逐条打印并以非零退出，非零即先修好再提交）：
 
@@ -123,11 +123,11 @@ arche update <qname> --function <function-qname> --function <function-qname>
 
 - User：字段、`display_name`、`situations`、`needs` 的完整写作规则以
   `arche help requirement-user` 为准；写用户前先执行该命令并遵守。
-- Story：`display_name`, `protagonist`, `supporters`, `preconditions`, `frequency`, `narrative`, `functions`, `requirement`
-- System：`display_name`, `position`, `app_form`, `users`, `modules`
-- Module：`display_name`, `position`, `functions`
-- Function：`display_name`, `type`, `position`, `preconditions`, `inputs`, `outputs`, `effects`
-- Interaction：`description`, `ui`
+- Story：`display_name`、`protagonist`、`supporters`、`preconditions`、`frequency`、`narrative`、`functions`、`requirement`
+- System：`display_name`、`position`、`app_form`、`users`、`modules`
+- Module：`display_name`、`position`、`functions`
+- Function：`display_name`、`type`、`position`、`preconditions`、`inputs`、`outputs`、`effects`
+- Interaction：`description`、`ui`
 
 ## 需求故事
 

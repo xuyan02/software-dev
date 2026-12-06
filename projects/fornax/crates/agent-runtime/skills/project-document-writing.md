@@ -11,7 +11,7 @@
 每一轮开始前重新确认以下信息，不能依赖上一轮的记忆：
 
 1. **澄清 Issue**
-   - `task_links_list` 找到当前任务的 Issue。
+   - `task_links_list` 找到当前任务的 Issue（工具直接读当前任务，不需要参数）。
    - `issue_get` 读取标题、正文和全部评论。
 
 2. **项目信息**
@@ -19,36 +19,13 @@
 
 3. **Arche 工作区**
    - 写作分支固定为 `project-document-<task-id>`，不要直接写 `<arche_branch>`。
-   - 不存在时：
-
-     ```bash
-     mkdir -p /home/project
-     arche clone <arche_url> /home/project \
-       --branch <arche_branch>
-     cd /home/project
-     arche fetch
-     arche checkout project-document-<task-id> \
-       || arche checkout -b project-document-<task-id>
-     ```
-
-     源码地址由设计空间记录，clone 自动继承。
-
-   - 已存在时：
+   - 工作区与源码准备按 `arche` 技能的「工作区准备」一节执行（先校验 `/home/project` 归属，
+     再按项目 `git_branch` 检出源码）；不要直接对已有工作区执行 `arche clone`。
+   - 工作区就绪后进入写作分支（已存在则检出，不存在则创建）：
 
      ```bash
      cd /home/project
      arche fetch
-     arche status
-     ```
-
-     当前分支不是 `arche_branch` 时先切回：
-     ```bash
-     arche checkout <arche_branch>
-     arche pull
-     ```
-
-     然后进入写作分支（已存在则检出，不存在则创建）：
-     ```bash
      arche checkout project-document-<task-id> \
        || arche checkout -b project-document-<task-id>
      ```
@@ -173,7 +150,7 @@ arche commit -m "Write the project specification"
 arche push
 ```
 
-`arche push` 只推送当前写作分支，不要推送或强制推送 `main`。
+`arche push` 只推送当前写作分支，不要推送或强制推送 `<arche_branch>`。
 
 然后调用 `task_allowed_operations`，再调用 `task_operation`，operation 使用 `task_allowed_operations` 返回的 `completed` 操作名，把项目说明书提交给文风审查。
 
@@ -202,7 +179,6 @@ arche push
 ## 不该做的事
 
 - 不读写锚点文档（不要使用 `document` 工具处理项目说明书）。
-- 用 `project` 工具读取项目信息。
 - 不修改项目名称、项目描述和 git 配置（`project` 工具只用来读取信息）。
 - 不直接修改 `.arche/` 下的文件。
 - 不修改需求、架构、详细设计或代码。

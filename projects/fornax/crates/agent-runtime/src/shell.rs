@@ -15,12 +15,27 @@ pub struct ShellOutput {
     pub stderr: String,
 }
 
+/// One mouse or keyboard event for a desktop shell.
+///
+/// Coordinates are absolute pixels on the X11 root window, with the origin at
+/// the top-left corner; they are not relative to the previous position.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ShellInput {
+    /// Move the pointer to `(x, y)` without pressing a button.
     Move { x: i16, y: i16 },
+    /// Move to `(x, y)` and click `button`, an X11 button number clamped to
+    /// `1..=7` (1 left, 2 middle, 3 right).
     Click { x: i16, y: i16, button: u8 },
+    /// Move to `(x, y)` and turn the wheel `delta` clicks: positive scrolls
+    /// down (button 5), negative up (button 4); the magnitude is capped at 20.
     Scroll { x: i16, y: i16, delta: i32 },
+    /// Press and release one key. `key` is an X11 keysym name (`Return` or
+    /// `Enter`, `Tab`, `Escape`, the arrow keys, `F1`..`F12`, ...) or a single
+    /// character; names are case-sensitive and an unknown name is rejected.
     Key { key: String },
+    /// Type `text`. Only printable ASCII is accepted; `\n`/`\r` are typed as
+    /// Return and `\t` as Tab. The whole string is validated before the first
+    /// key is pressed, so a rejected character types nothing.
     Text { text: String },
 }
 

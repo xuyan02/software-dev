@@ -1,8 +1,8 @@
 //! Runs a Fornax agent graph with graph-lang's own model and tool stack.
 //!
-//! This module deliberately knows nothing about graph-agent. A caller builds a
-//! graph-lang model gateway and tool registry, and this module loads the graph
-//! and maps the Fornax run request onto graph-lang's context.
+//! This module is the only bridge to graph-lang: a caller builds a graph-lang
+//! model gateway and tool registry, and this module loads the graph and maps
+//! the Fornax run request onto graph-lang's context.
 
 use crate::{AgentRunRequest, RunError, RunResult};
 use async_trait::async_trait;
@@ -181,14 +181,9 @@ impl gl::llm::Tool for FornaxTool {
     }
 }
 
-/// Run one graph on the current thread.
-///
-/// The future is not `Send` because graph-lang deliberately uses `Rc`; callers
-/// that need a `Send` future must run this on a dedicated thread.
 /// The capsule kinds a graph declares.
 pub async fn graph_capsules(path: &Path) -> Result<Vec<gl::def::CapsuleKind>, RunError> {
-    let builder =
-        gl::loader::GraphBuilder::new(std::sync::Arc::new(gl::loader::FileGraphRegistry::new()));
+    let builder = gl::loader::GraphBuilder::new(Arc::new(gl::loader::FileGraphRegistry::new()));
     let graph = builder
         .build(path)
         .await
@@ -196,6 +191,10 @@ pub async fn graph_capsules(path: &Path) -> Result<Vec<gl::def::CapsuleKind>, Ru
     Ok(graph.capsules().to_vec())
 }
 
+/// Run one graph on the current thread.
+///
+/// The future is not `Send` because graph-lang deliberately uses `Rc`; callers
+/// that need a `Send` future must run this on a dedicated thread.
 pub async fn run_graph(
     name: &str,
     path: &Path,
@@ -203,8 +202,7 @@ pub async fn run_graph(
     tools: Rc<gl::llm::ToolRegistry>,
     request: &AgentRunRequest,
 ) -> Result<RunResult, RunError> {
-    let builder =
-        gl::loader::GraphBuilder::new(std::sync::Arc::new(gl::loader::FileGraphRegistry::new()));
+    let builder = gl::loader::GraphBuilder::new(Arc::new(gl::loader::FileGraphRegistry::new()));
     let graph = builder
         .build(path)
         .await

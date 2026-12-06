@@ -25,9 +25,13 @@ impl Tool for ProjectTool {
     fn definition(&self) -> ToolSpec {
         ToolSpec {
             name: "project".to_string(),
-            description: "Read project information. action=get returns the current project, \
-                          its git repository and arche branches; quality_get returns \
-                          the seven quality levels."
+            description: "Read and maintain project information. action=get returns the \
+                          current project, its git repository and Arche branches; \
+                          quality_get returns the seven quality stages (requirement, \
+                          interaction, visual, architecture, detail, code, product), each \
+                          holding a level 0..=4; quality_set sets one stage's level (with \
+                          allow_decrease it may lower it); members lists the project's \
+                          members."
                 .to_string(),
             input_schema: json!({
                 "type": "object",

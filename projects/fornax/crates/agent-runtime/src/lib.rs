@@ -26,17 +26,27 @@ pub mod tool_shell;
 mod test_http;
 
 pub use code_tool::CodeTool;
-pub use context::*;
-pub use error::*;
-pub use fornax::*;
-pub use fornax_issue::*;
-pub use fornax_merge_request::*;
-pub use fornax_project::*;
-pub use fornax_task_tools::*;
-pub use git_merge_request::*;
-pub use image::*;
-pub use runtime::*;
-pub use shell::*;
-pub use skills::*;
-pub use tool::*;
-pub use tool_shell::*;
+pub use context::{ContextBundle, ContextItem};
+pub use error::RunError;
+pub use fornax::{FornaxClient, FornaxError};
+pub use fornax_issue::{
+    DevelopmentPoolBatchTool, IssueCommentTool, IssueCreateTool, IssueGetTool, IssueListTool,
+    IssueTransitionTool, IssueTriageBatchTool, IssueTriageResultTool, TaskLinksListTool,
+};
+pub use fornax_merge_request::MergeRequestTool;
+pub use fornax_project::ProjectTool;
+pub use fornax_task_tools::{
+    TaskAddLinkTool, TaskAllowedOperationsTool, TaskAssignAgentTool, TaskBindActorTool,
+    TaskChildrenTool, TaskCommentTool, TaskCreateFollowUpTool, TaskGetTool, TaskHistoryTool,
+    TaskOperationTool, TaskSpawnChildrenTool, TaskStartTool, TaskTool, TasksListTool,
+    TasksReadyListTool,
+};
+pub use git_merge_request::GitMergeRequestTool;
+pub use image::ReadImageTool;
+pub use runtime::{AgentRunRequest, AgentRuntime, RunResult, graph_file_for_role};
+pub use shell::{Shell, ShellInput, ShellOutput, ShellTool};
+pub use skills::{Skill, SkillError};
+pub use tool::{
+    RegistryError, Tool, ToolContext, ToolDefinition, ToolError, ToolImage, ToolOutput,
+    ToolRegistry, ToolSpec,
+};

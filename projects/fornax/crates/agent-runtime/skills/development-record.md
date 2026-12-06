@@ -19,7 +19,7 @@
 
 ## 工作区
 
-工作区固定为 `/home/project`。Git 凭据已经由 agentd 配好，直接用 `shell` 执行 `git`、`rg`、`cat`、构建和测试命令。
+工作区、凭据与源码准备只按 `arche` 技能的「工作区准备」一节执行；本技能不重复命令清单。
 
 每次开始前先查看 `git status`、`git log`，确认当前分支和基础提交。
 
@@ -33,8 +33,7 @@
    - 用 `shell` 运行构建、格式、lint 和测试（存在 `scripts/verify.sh` 时优先运行它）；
    - 失败就修复并重跑，不能把失败留到评审。
 4. 完成后提交：
-   - 如果工作区根有 `.arche/`，确保它在 `.gitignore` 中：`grep -qxF '.arche/' .gitignore 2>/dev/null || printf '.arche/\n' >> .gitignore`；
-   - 确认 `.arche/` 已被忽略：`git check-ignore -q .arche || printf '\n.arche/\n' >> .git/info/exclude`；
+   - 提交前按 `issue-loop.md`「1. 共同规则」里的 `.arche/` 守卫确认它已被忽略（那里是这条守卫的唯一实现）；
    - `git add -A`；
    - 检查 `git diff --cached --name-only` 不含 `.arche/`；出现则停止，不要提交；
    - `git -c user.name=... -c user.email=... commit -m "..."`；
