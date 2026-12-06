@@ -43,7 +43,7 @@ push：
     被自己上一次 `arche push` 留下的旧值判成「远端分支变了」；分支已经落地、评论上传失败时
     也一样，重试能继续。这条记录与 `arche fetch` / `arche pull` 更新远端分支位置是同一个
     动作，所以并发时不会互相覆盖，也不会把对方刚写下的分支当成远端没有的分支删掉；
-  - 非 force 要求 fast-forward；
+  - 非 `--force` 要求 fast-forward；
   - 「远端这个分支在哪个提交」用 `arche branch list --remote` 回答（每行 `<分支>\t<提交>`，
     与本地分支清单是同一次读取）：远端分支位置只从这里读，它存在哪里不必你知道；读不到时
     也不会被当成「远端没有这个分支」；
@@ -113,19 +113,22 @@ pull：
   - 同一个 qname 两边都改了不同内容时报告冲突，不猜测合并结果；
   - `Root` 的字段分别指向技术、需求、概念、交互空间，可以按字段合并；
   - 评论只在 `updated_at` 上判新旧：两边都有的评论取后写入的那份，所以尚未 `arche push` 的
-    resolve/clear 不会被 `arche fetch` / `arche pull` 换回旧状态，别的 workspace 已经写下的
-    resolve/clear 也会随 `arche fetch` / `arche pull` 进来；`resolved` 是单向的（不能被更旧的
+    `arche comment resolve` / `arche comment clear` 不会被 `arche fetch` / `arche pull` 换回旧状态，
+    别的 workspace 已经写下的 `arche comment resolve` / `arche comment clear` 也会随
+    `arche fetch` / `arche pull` 进来；`resolved` 是单向的（不能被更旧的
     副本撤销），`deleted` 则和后写入的那份一致：`arche comment restore` 写一份更新的状态，
-    可以撤销一次误 `clear`——被清空的评论以 tombstone 的形式保留，
-    `arche comment list --cleared` 列出它（连同清空它的那个智能体），restore 需要的 id 就来自
-    那里，别的 workspace 清空、经 `arche fetch` / `arche pull` 合并进来的评论也一样；
+    可以撤销一次误 `arche comment clear`——被清空的评论以 tombstone 的形式保留，
+    `arche comment list --cleared` 列出它（连同清空它的那个智能体），
+    `arche comment restore` 需要的 id 就来自那里，别的 workspace 清空、经 `arche fetch` /
+    `arche pull` 合并进来的评论也一样；
   - 时间戳来自另一端，超前本地时钟超过 5 分钟的值按 5 分钟计，所以写坏时钟或手拼载荷的副本
     不能凭一个不可能的时间戳永久赢过后续写入；夹的是决定合并新旧的那个 `updated_at`，
     `created_at` 不按读到的时刻夹——它是评论 identity 的一部分（`branch` + `target` + 正文 +
     作者 + `created_at`），按读到的时刻改写它会让同一份内容每次读出来都是另一条评论，合并
     于是不断把同一条评论复制一份；`created_at` 也不能当下界：它超过 5 分钟天花板时若仍用来
-    floor `updated_at`，每次读取都会把这个字段抬到天花板，别的副本后写的结论 / clear / restore
-    就永远赢不了合并；每条记录还带 `updated_by`，合并结果可以归因到写下那份状态的智能体；
+    floor `updated_at`，每次读取都会把这个字段抬到天花板，别的副本后写的结论、
+    `arche comment clear`、`arche comment restore` 就永远赢不了合并；每条记录还带
+    `updated_by`，合并结果可以归因到写下那份状态的智能体；
   - 合并结果与本地相同就不写本地评论存储（不取写锁、不落盘），只读检出上的 `arche fetch`
     也能导入一份没有变化的评论表；
   - rebase 成功后本地分支提交直接快进远程，随后可以 `arche push`。
