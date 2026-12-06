@@ -331,9 +331,9 @@ fn publish(dir: &Path, version: Version) -> Result<()> {
 /// [`Repository::write_guard`](crate::object::repo::Repository::write_guard) is what opens
 /// one - it is also the lock that keeps a collection pass out of the operation - and drops
 /// it when the operation ends, which gives the operation count back, releases the lease and
-/// ends the version this operation is counted at. The loose stores record their writes through it ([`Self::writing`]), so a
-/// record written outside any operation keeps the standalone behaviour it had: one change
-/// for the one record it writes.
+/// ends the version this operation is counted at. The loose stores record their writes
+/// through it ([`Self::writing`]), so a record written outside any operation keeps the
+/// standalone behaviour it had: one change for the one record it writes.
 ///
 /// Two operations of one repository share the state only when two threads share the
 /// `Repository` they were opened on: the lease is held until the last of them closes and

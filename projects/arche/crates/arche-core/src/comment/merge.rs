@@ -26,8 +26,7 @@ pub(super) fn merge_comments(
 ) -> Result<(Vec<Comment>, bool)> {
     let mut store = MergeStore::new(local);
     let mut changed = false;
-    for remote in incoming.iter().cloned() {
-        let mut remote = remote;
+    for mut remote in incoming.iter().cloned() {
         if let Some(position) = store.find_same(&remote) {
             // Same comment on both sides: one record has to come out of the
             // merge, carrying the state written last.

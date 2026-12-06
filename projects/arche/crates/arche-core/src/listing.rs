@@ -188,8 +188,18 @@ impl RecordListing {
     }
 
     /// Whether this listing names `name`.
+    ///
+    /// Both parts are sorted ([`Self::iter`]), so this is a binary search in each of them and
+    /// not a walk of the listing. It is asked once per record a transfer compares, which is
+    /// why the walk was the wrong cost: the same listing is asked about many names, and the
+    /// module exists to keep a transfer's cost at records rather than names × records.
     pub fn contains(&self, name: &str) -> bool {
-        self.iter().any(|listed| listed == name)
+        let find = |names: &[String]| {
+            names
+                .binary_search_by(|listed| listed.as_str().cmp(name))
+                .is_ok()
+        };
+        find(&self.scope) || find(&self.symbols)
     }
 }
 

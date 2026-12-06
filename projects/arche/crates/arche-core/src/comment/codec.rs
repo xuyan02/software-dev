@@ -3,6 +3,13 @@
 //! A store is read from whatever release wrote it last, so the layout here is a range of
 //! versions rather than one, and a record read from another release is bounded before its
 //! timestamps become a merge judgement ([`MAX_CLOCK_SKEW`]).
+//!
+//! That bound applies to the stamps that came from another end, and not to the ones this
+//! workspace wrote: the local table is read as it was recorded
+//! ([`decode_comments_as_recorded`]), so a change this store makes to its own table is
+//! strictly newer than the state it replaces, even when that state's stamp is above the
+//! local ceiling. Clamping the local read too would pin every later change at the ceiling
+//! and make a `restore` tie with the tombstone it is written to override.
 
 use anyhow::{Result, bail};
 
@@ -57,6 +64,8 @@ pub(super) fn encode_comments(comments: &[Comment]) -> Vec<u8> {
     writer.finish()
 }
 
+/// The table a repository was sent, read with the stamps bounded as a claim about a time
+/// ([`decode_comments_at`] at this machine's clock).
 pub(super) fn decode_comments(bytes: &[u8]) -> Result<Vec<Comment>> {
     decode_comments_at(bytes, now())
 }
@@ -65,6 +74,29 @@ pub(super) fn decode_comments(bytes: &[u8]) -> Result<Vec<Comment>> {
 /// two different moments and see that what it gets back is the same comment
 /// ([`Comment::sanitized`]).
 pub(super) fn decode_comments_at(bytes: &[u8], read_at: i64) -> Result<Vec<Comment>> {
+    Ok(read_comments(bytes)?
+        .into_iter()
+        .map(|comment| comment.sanitized(read_at))
+        .collect())
+}
+
+/// The table as it was recorded, with no stamp bounded.
+///
+/// This is the read of a repository's own `.arche/comments` ([`super::CommentStore`]): the
+/// stamps in it were either written here (the store's next stamp, from this machine's
+/// clock) or clamped before they were stored, and a read that clamped them again would move
+/// them backwards. The read-modify-write of a change would then compute the next stamp from a
+/// value it cannot exceed - `clear` and `restore` in the same second write the same number
+/// above the local ceiling - and the tombstone the write means to override would tie with it
+/// in the merge (where a tie keeps the tombstone), so `restore`
+/// would be lost with no error. What is bounded is what arrives from another end
+/// ([`decode_comments`]).
+pub(super) fn decode_comments_as_recorded(bytes: &[u8]) -> Result<Vec<Comment>> {
+    read_comments(bytes)
+}
+
+/// The records of the table, in the order the bytes hold them, with nothing rewritten.
+fn read_comments(bytes: &[u8]) -> Result<Vec<Comment>> {
     let mut reader = Reader::new(bytes);
     if reader.bytes(4)? != COMMENT_MAGIC {
         bail!("invalid comment store magic");
@@ -137,10 +169,7 @@ pub(super) fn decode_comments_at(bytes: &[u8], read_at: i64) -> Result<Vec<Comme
         });
     }
     reader.finish()?;
-    Ok(comments
-        .into_iter()
-        .map(|comment| comment.sanitized(read_at))
-        .collect())
+    Ok(comments)
 }
 
 /// The smallest record `version` can encode: every field the version has, with every
@@ -184,6 +213,12 @@ fn sane_stamp(stamp: i64, floor: i64, read_at: i64) -> i64 {
 impl Comment {
     /// The record with the timestamp a merge reads bounded by what could have
     /// happened ([`sane_stamp`]).
+    ///
+    /// This is applied to the stamps that arrive from another end ([`decode_comments`]); a
+    /// workspace's own table is read as it was recorded ([`decode_comments_as_recorded`]),
+    /// so a change made here is newer than the state it replaces even when that state's
+    /// stamp is above the local ceiling. Bounding the local read as well would pin the next
+    /// write at the same number, and a `restore` would tie with the tombstone it overrides.
     ///
     /// `updated_at` is the merge's judgement - which copy of a comment was written
     /// last - so it is the field that has to be bounded: a copy stamped `i64::MAX`
@@ -345,6 +380,12 @@ mod tests {
     /// ever: a copy stamped `i64::MAX` - a buggy clock, an old binary, a hand-made
     /// payload - is read at the local clock plus [`MAX_CLOCK_SKEW`], so a later
     /// write here can still be the newer one.
+    ///
+    /// The observation point is `clear` + `restore`. `resolved` is one-way
+    /// ([`crate::comment::merge::reconcile`] keeps a resolution either side wrote), so it
+    /// stays true even when the local write lost the stamp comparison - which is exactly the
+    /// regression this test is for. `deleted` follows the newer write, so a restore that lost
+    /// shows up as a cleared comment.
     #[test]
     fn an_impossible_stamp_cannot_win_every_merge() {
         let temp = TempDir::new().unwrap();
@@ -360,16 +401,67 @@ mod tests {
         assert!(pinned.updated_at <= now() + MAX_CLOCK_SKEW);
 
         // A write after that is newer, and the merge keeps it.
-        let resolved = store.resolve(1, "已修复", "developer").unwrap();
-        assert!(resolved.updated_at > pinned.updated_at);
-        let mut remote_older = comment(1, "shared", false);
-        remote_older.updated_at = pinned.updated_at;
+        assert_eq!(store.clear("main", None, "developer").unwrap(), 1);
+        let restored = store.restore(1, "developer").unwrap();
+        assert!(!restored.deleted);
+        assert!(
+            restored.updated_at > pinned.updated_at,
+            "the restore is not newer than the stamp it overrides: {:?}",
+            restored.updated_at
+        );
+
+        // The tombstone travels back with the stamp it had; the restore is the newer write.
+        let mut tombstone = comment(1, "shared", true);
+        tombstone.deleted = true;
+        tombstone.updated_at = pinned.updated_at;
+        store.merge(&encode_comments(&[tombstone]), true).unwrap();
+        assert!(
+            !store.load().unwrap()[0].deleted,
+            "a newer local restore lost to the tombstone it overrides"
+        );
+    }
+
+    /// A stamp above the local ceiling must not make every later local change as new as the
+    /// state it replaces. The bound exists for the stamps that arrive from another end; the
+    /// table this workspace wrote is read as it was recorded, so `clear` and `restore` write
+    /// strictly increasing stamps and the restore wins the merge it is meant to win.
+    #[test]
+    fn a_restore_above_the_read_clock_is_newer_than_the_tombstone_it_overrides() {
+        let temp = TempDir::new().unwrap();
+        let store = store(&temp);
+        let ceiling = now() + MAX_CLOCK_SKEW;
+        let mut ahead = comment(1, "shared", false);
+        // A stamp this workspace already holds above its own clock: a clock that was moved
+        // back after the comment was written, or a copy merged in before the clock moved.
+        ahead.created_at = now();
+        ahead.updated_at = ceiling + 100;
+        store.save(std::slice::from_ref(&ahead)).unwrap();
+        let stored = store.load().unwrap();
+        assert_eq!(
+            stored[0].updated_at,
+            ceiling + 100,
+            "the local read rewrote the stamp it is about to build on"
+        );
+
+        assert_eq!(store.clear("main", None, "developer").unwrap(), 1);
+        let tombstone = store.load().unwrap()[0].clone();
+        assert!(tombstone.deleted);
+        let restored = store.restore(1, "developer").unwrap();
+        assert!(!restored.deleted);
+        assert!(
+            restored.updated_at > tombstone.updated_at,
+            "the restore is not strictly newer than the tombstone: {:?} vs {:?}",
+            restored.updated_at,
+            tombstone.updated_at
+        );
+
+        // The tombstone comes back in a fetched store, at the stamp the other end holds.
         store
-            .merge(&encode_comments(&[remote_older]), true)
+            .merge(&encode_comments(std::slice::from_ref(&tombstone)), true)
             .unwrap();
         assert!(
-            store.load().unwrap()[0].resolved,
-            "a newer local write lost to a stamp written before it"
+            !store.load().unwrap()[0].deleted,
+            "the restore was dropped by the merge it was written to win"
         );
     }
 

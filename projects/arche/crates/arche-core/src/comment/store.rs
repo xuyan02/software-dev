@@ -10,7 +10,7 @@ use anyhow::{Context, Result, bail};
 
 use crate::util::{lock_file, lock_path, write_atomic};
 
-use super::codec::{decode_comments, encode_comments};
+use super::codec::{decode_comments, decode_comments_as_recorded, encode_comments};
 use super::merge::merge_comments;
 use super::{Comment, CommentFilter, comment_on_branch, next_id, now};
 
@@ -168,6 +168,21 @@ impl CommentStore {
         })
     }
 
+    /// The branch the comment `id` is recorded under, or `None` when the table has no such
+    /// comment.
+    ///
+    /// An id is global to the table ([`next_id`]), so a caller that was given one - and not a
+    /// comment it listed - has to ask which branch it belongs to before changing it: the table
+    /// holds every branch, and a change written under the wrong one travels to every copy of
+    /// the table through the merge.
+    pub(crate) fn branch_of(&self, id: u64) -> Result<Option<String>> {
+        Ok(self
+            .load()?
+            .into_iter()
+            .find(|comment| comment.id == id)
+            .map(|comment| comment.branch))
+    }
+
     pub fn resolve(&self, id: u64, conclusion: &str, agent: &str) -> Result<Comment> {
         let conclusion = conclusion.trim();
         if conclusion.is_empty() {
@@ -229,7 +244,6 @@ impl CommentStore {
             // drops the answer.
             return Ok(before.unwrap_or_else(|| encode_comments(&merged)));
         }
-        drop(merged);
         self.update(|comments| {
             let (merged, _) =
                 merge_comments(std::mem::take(comments), &incoming, remote_authoritative)?;
@@ -278,7 +292,10 @@ impl CommentStore {
                 return Err(error).with_context(|| format!("read {}", self.path.display()));
             }
         };
-        Ok((decode_comments(&bytes)?, Some(bytes)))
+        // Read as recorded, not as a claim from another end: what this store wrote has to
+        // come back as it wrote it for a change to be newer than the state it replaces
+        // ([`decode_comments_as_recorded`]).
+        Ok((decode_comments_as_recorded(&bytes)?, Some(bytes)))
     }
 
     pub(super) fn load(&self) -> Result<Vec<Comment>> {
@@ -328,14 +345,43 @@ mod tests {
         let mut lock_permissions = fs::metadata(&store.lock).unwrap().permissions();
         lock_permissions.set_readonly(true);
         fs::set_permissions(&store.lock, lock_permissions).unwrap();
+        // A checkout is read-only when the directory cannot take a new name either: a
+        // publish is a `rename` into it, so the write bits on the directory are what would
+        // let a merge that wrongly published something leave a file behind. (A test running
+        // as root can write anyway, which is why the assertion below is about what the merge
+        // *did*, not about whether the kernel refused it.)
+        use std::os::unix::fs::PermissionsExt;
         let directory = fs::metadata(temp.path()).unwrap().permissions();
-        fs::set_permissions(temp.path(), directory).unwrap();
+        let writable = directory.mode();
+        let mut read_only = directory.clone();
+        read_only.set_mode(writable & !0o222);
+        fs::set_permissions(temp.path(), read_only).unwrap();
+
+        let tmp = temp.path().join("tmp");
+        let names = |dir: &Path| -> Vec<std::ffi::OsString> {
+            let mut names: Vec<_> = fs::read_dir(dir)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .collect();
+            names.sort();
+            names
+        };
+        let staged = names(&tmp);
 
         let bytes = encode_comments(std::slice::from_ref(&added));
         let merged = store.merge(&bytes, true).unwrap();
         assert_eq!(merged, bytes);
         let after = fs::metadata(&store.path).unwrap().modified().unwrap();
         assert_eq!(before, after, "a zero-change merge rewrote the store");
+        assert_eq!(
+            names(&tmp),
+            staged,
+            "a zero-change merge left a temporary file behind"
+        );
+
+        let mut restore = fs::metadata(temp.path()).unwrap().permissions();
+        restore.set_mode(writable);
+        fs::set_permissions(temp.path(), restore).unwrap();
     }
 
     /// A push writes the server's store back, and the answer is the state from the

@@ -31,12 +31,15 @@ pub struct Commit {
     /// a `u64` and read back as an `i64`, so a value before 1970 survives the round trip as
     /// its two's-complement counterpart.
     pub timestamp: i64,
-    /// The ordered `(qname, object hash)` table this commit publishes.
+    /// The `(qname, object hash)` table this commit publishes.
     ///
-    /// This is a table, not a set: [`Self::encode`] writes the entries in this order, so the
-    /// order takes part in the record hash and the same entries in a different order are a
-    /// different commit. Duplicate qnames are neither merged nor rejected - every entry is
-    /// written and every entry is decoded.
+    /// It is a table, not a sequence: a snapshot has one object per qname, and the record is
+    /// written in a canonical order so the same table always has the same name.
+    /// [`Self::encode`] sorts the entries by qname (and by object hash within one qname) and
+    /// writes one entry per qname, so a caller that fills this in another order, or that
+    /// repeats a qname, still produces the one record for that table. [`Self::decode`] finds
+    /// a repeated qname in a record this build reads and refuses it: a record that names two
+    /// objects for one qname has no single meaning.
     pub objects: Vec<(SymbolHash, ObjectHash)>,
 }
 
@@ -74,7 +77,12 @@ impl Commit {
 
     /// The record bytes of this commit. Everything the commit name covers is written here,
     /// in a fixed order, so [`Self::hash`] is the hash of this output.
+    ///
+    /// The object table is written in the canonical form of [`Self::objects`]: sorted by
+    /// qname, then by object hash, and with one entry per qname. The same table therefore
+    /// always encodes to the same bytes, whatever order the caller filled the field in.
     pub fn encode(&self) -> Vec<u8> {
+        let objects = self.canonical_objects();
         let mut writer = Writer::new();
         writer.raw(COMMIT_MAGIC);
         writer.u8(COMMIT_VERSION);
@@ -86,16 +94,31 @@ impl Commit {
         writer.text(&self.message);
         writer.text(&self.author);
         writer.u64(self.timestamp as u64);
-        writer.u32(crate::codec::record_count(self.objects.len()));
-        for (qname, object) in &self.objects {
-            writer.symbol(*qname);
+        writer.u32(crate::codec::record_count(objects.len()));
+        for (qname, object) in objects {
+            writer.symbol(qname);
             writer.hash(object.0);
         }
         writer.finish()
     }
 
+    /// The entries [`Self::encode`] writes, in the order it writes them.
+    ///
+    /// A snapshot holds one object per qname, so the canonical table has one entry per
+    /// qname: the entries are sorted by qname (then by object hash, which is what picks the
+    /// survivor when a caller repeats a qname) and the later entries for a qname are dropped.
+    fn canonical_objects(&self) -> Vec<(SymbolHash, ObjectHash)> {
+        let mut objects = self.objects.clone();
+        objects.sort_by(|left, right| (left.0, left.1).cmp(&(right.0, right.1)));
+        objects.dedup_by_key(|(qname, _)| *qname);
+        objects
+    }
+
     /// Read a commit record, rejecting a wrong magic, a version this build does not know,
-    /// and any trailing bytes after the entry table.
+    /// a qname the record names twice, and any trailing bytes after the entry table.
+    ///
+    /// The entries are kept in the order the record writes them; a record written by
+    /// [`Self::encode`] is already in the canonical order of [`Self::objects`].
     pub fn decode(bytes: &[u8]) -> Result<Self> {
         let mut reader = Reader::new(bytes);
         if reader.bytes(4)? != COMMIT_MAGIC {
@@ -113,8 +136,17 @@ impl Commit {
         let timestamp = reader.u64()? as i64;
         let count = reader.bounded_count(64)?;
         let mut objects = Vec::with_capacity(count);
+        let mut named = std::collections::HashSet::with_capacity(count);
         for _ in 0..count {
-            objects.push((reader.symbol()?, ObjectHash(reader.hash()?)));
+            let qname = reader.symbol()?;
+            let object = ObjectHash(reader.hash()?);
+            if !named.insert(qname) {
+                bail!(
+                    "commit names more than one object for qname {}",
+                    qname.to_hex()
+                );
+            }
+            objects.push((qname, object));
         }
         reader.finish()?;
         Ok(Self {
@@ -149,6 +181,68 @@ mod tests {
             objects: vec![(SymbolHash::of("root"), ObjectHash(Hash32::sha256(b"root")))],
         };
         assert_eq!(Commit::decode(&commit.encode()).unwrap(), commit);
+    }
+
+    /// Two orders of one table are one commit: the record is written in a canonical order,
+    /// so a caller that takes its entries from a `HashMap`, or from a table it built in
+    /// another order, still produces the one name that history has.
+    #[test]
+    fn the_same_table_in_another_order_is_the_same_commit() {
+        let left = (
+            SymbolHash::of("technical"),
+            ObjectHash(Hash32::sha256(b"left")),
+        );
+        let right = (
+            SymbolHash::of("requirement"),
+            ObjectHash(Hash32::sha256(b"right")),
+        );
+        let base = Commit {
+            parent: None,
+            root: ObjectHash(Hash32::sha256(b"root")),
+            message: "order".into(),
+            author: "arche".into(),
+            timestamp: 3,
+            objects: vec![left, right],
+        };
+        let reversed = Commit {
+            objects: vec![right, left],
+            ..base.clone()
+        };
+        assert_eq!(base.encode(), reversed.encode());
+        assert_eq!(base.hash(), reversed.hash());
+        let decoded = Commit::decode(&reversed.encode()).unwrap();
+        assert_eq!(decoded, Commit::decode(&base.encode()).unwrap());
+        assert_eq!(
+            decoded.objects,
+            vec![left, right],
+            "the record is written in qname order"
+        );
+    }
+
+    /// A snapshot has one object per qname, so a record that names two objects for one qname
+    /// has no single meaning and is refused instead of being read as whichever one came
+    /// first.
+    #[test]
+    fn a_commit_that_names_one_qname_twice_is_refused() {
+        let qname = SymbolHash::of("root");
+        let mut writer = Writer::new();
+        writer.raw(COMMIT_MAGIC);
+        writer.u8(COMMIT_VERSION);
+        writer.hash(Hash32::ZERO);
+        writer.hash(Hash32::sha256(b"root"));
+        writer.text("twice");
+        writer.text("arche");
+        writer.u64(4);
+        writer.u32(2);
+        writer.symbol(qname);
+        writer.hash(Hash32::sha256(b"one"));
+        writer.symbol(qname);
+        writer.hash(Hash32::sha256(b"two"));
+        let error = Commit::decode(&writer.finish()).unwrap_err();
+        assert!(
+            error.to_string().contains("more than one object"),
+            "{error}"
+        );
     }
 
     /// Where a commit goes is in the first bytes of its record, so a walk down a history

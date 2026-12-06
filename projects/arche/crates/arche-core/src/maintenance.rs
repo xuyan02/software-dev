@@ -109,7 +109,7 @@ pub(crate) fn collection_guard(dir: &Path) -> Result<FileLock> {
 /// The area a session named `id` stages its records in.
 pub(crate) fn incoming_path(dir: &Path, id: &str) -> Result<PathBuf> {
     if id.is_empty() || id.contains('/') || id.contains("..") {
-        bail!("invalid push id");
+        bail!("invalid session id");
     }
     Ok(dir.join("incoming").join(id))
 }

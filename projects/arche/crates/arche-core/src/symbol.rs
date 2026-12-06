@@ -7,7 +7,6 @@ use anyhow::{Context, Result};
 use crate::hash::SymbolHash;
 use crate::pack::PackKind;
 use crate::records::Operation;
-use crate::store::stored_record;
 use crate::util::{fanout_path, write_atomic};
 
 #[derive(Debug, Clone)]
@@ -28,8 +27,8 @@ impl SymbolStore {
         SymbolHash::of(text)
     }
 
-    /// The name `text` is stored under, or [`SymbolHash::ZERO`] when this repository does
-    /// not hold it.
+    /// The name `text` is stored under, or [`SymbolHash::ZERO`] when this repository cannot
+    /// serve it.
     ///
     /// A symbol the record set has is one, wherever it is stored: in its own file, or as a
     /// record of a pack after a repack. Asking the loose tree alone reads every packed name
@@ -37,9 +36,15 @@ impl SymbolStore {
     /// a loose copy beside the pack, one fsync per name per edit, and a change of the
     /// record set's version for a publication of nothing
     /// ([`crate::store`] has the same judgement for objects and commits).
+    ///
+    /// What is asked is whether the record under the name can be served
+    /// (`store::serves_the_record`), not merely whether the name is taken: a file
+    /// that occupies the name with bytes that are not this text - a writer killed halfway, a
+    /// copy interrupted - answers [`SymbolHash::ZERO`], because [`Self::resolve`] under the
+    /// hash this would otherwise return would fail or hand back another text.
     pub fn find(&self, text: &str) -> Result<SymbolHash> {
         let hash = Self::hash(text);
-        if stored_record(&self.root, PackKind::Symbol, hash.0)? {
+        if crate::store::serves_the_record(&self.root, PackKind::Symbol, hash.0)? {
             Ok(hash)
         } else {
             Ok(SymbolHash::ZERO)
@@ -83,5 +88,32 @@ impl SymbolStore {
 
     pub fn root(&self) -> &Path {
         &self.root
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::Store;
+    use tempfile::TempDir;
+
+    /// `find` promises the name a repository can serve the text under, and a name is taken by
+    /// whatever file stands on it: bytes that are not the text must not be answered as if a
+    /// read under that name would give the text back.
+    #[test]
+    fn a_name_taken_by_other_bytes_is_not_a_name_that_is_found() {
+        let temp = TempDir::new().unwrap();
+        let repo = crate::repo::Repository::init(temp.path()).unwrap();
+        let text = "technical/only-in-source";
+        let hash = SymbolHash::of(text);
+        let path = fanout_path(&repo.dir().join("symbols"), hash.0);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, b"another text entirely").unwrap();
+
+        assert_eq!(
+            Store::find_symbol(&repo, text).unwrap(),
+            SymbolHash::ZERO,
+            "a name taken by other bytes was answered as if the text were served"
+        );
     }
 }
