@@ -805,12 +805,12 @@ mod tests {
     fn a_loose_file_answers_through_the_handle_it_was_opened_with() {
         let temp = TempDir::new().unwrap();
         let path = temp.path().join("symbol");
-        fs::write(&path, "foundry:demo").unwrap();
+        fs::write(&path, "fornax:demo").unwrap();
         let mut file = fs::File::open(&path).unwrap();
         fs::remove_file(&path).unwrap();
         assert_eq!(
             text_of_the_file(&mut file, &path).unwrap().as_deref(),
-            Some("foundry:demo")
+            Some("fornax:demo")
         );
     }
 

@@ -3501,7 +3501,7 @@ impl Repository {
     ///
     /// One read, and "no such ref" for a file that is not there: a look followed
     /// by a read is two answers about two moments, so a branch another client
-    /// deletes between them (Foundry deletes one after every merge) would turn
+    /// deletes between them (Fornax deletes one after every merge) would turn
     /// this into a failed read. Every caller wants the ref's value or the fact
     /// that there is none - a listing of that branch, a ref update that compares
     /// against it, a pull looking for a remote-tracking ref - so the race is the

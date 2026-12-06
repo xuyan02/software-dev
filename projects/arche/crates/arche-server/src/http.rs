@@ -457,7 +457,7 @@ impl Deadline {
                 Ok(count) => return Ok(count),
                 // A wait interrupted by a signal is neither the peer's answer nor the
                 // deadline: the read did not happen, the request is still readable, and
-                // `read_to_end` would have retried it. Foundry runs this server inside
+                // `read_to_end` would have retried it. Fornax runs this server inside
                 // its control plane, which takes signals for its children, so not
                 // retrying would drop a sound request on an unrelated timer.
                 Err(error) if error.kind() == ErrorKind::Interrupted => continue,

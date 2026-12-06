@@ -17,8 +17,8 @@ cd "$ROOT"
 # `--workspace` above already covers it, and `cargo` would climb up to the root
 # workspace and re-run everything).
 STANDALONE=(
-  projects/foundry/capsules/android-capsule
-  projects/foundry/capsules/browser-capsule
+  projects/fornax/capsules/android-capsule
+  projects/fornax/capsules/browser-capsule
 )
 
 # A dependency change is a two-file change: the manifest and `Cargo.lock`. `--locked`
@@ -78,6 +78,6 @@ done
 
 echo "workspace checked"
 echo "the workflow editor is a separate npm package: run"
-echo "  npm --prefix projects/foundry/web/workflow-editor ci"
-echo "  npm --prefix projects/foundry/web/workflow-editor run build"
-echo "  npm --prefix projects/foundry/web/workflow-editor test"
+echo "  npm --prefix projects/fornax/web/workflow-editor ci"
+echo "  npm --prefix projects/fornax/web/workflow-editor run build"
+echo "  npm --prefix projects/fornax/web/workflow-editor test"

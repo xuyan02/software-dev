@@ -653,7 +653,7 @@ fn a_branch_listing_for_a_missing_branch_answers_not_found() {
     );
 
     // The same answer for the page a paging client asks for: a branch that
-    // disappears before its record listing is asked for - Foundry deletes one after
+    // disappears before its record listing is asked for - Fornax deletes one after
     // every merge - is "nothing of it to carry", not a failed request.
     let (status, body) = request_with_body(
         address,

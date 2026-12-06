@@ -1,0 +1,32 @@
+# integration_test:finalizer
+#
+# Integration test finalizer: the `finalize` stage's only role. It reads the four
+# level reports and the artifacts they left in the workspace with `shell`, writes
+# the product's quality level and sends `finalize:done`. Its instructions live in
+# `agents/prompts` because the control plane ships no finalizer prompt; the graph
+# declares `capsule shell` so the role can read the same workspace the four levels
+# tested, and so `reconcile_platform_agent_definitions` does not disable it and
+# leave the workflow stuck in `finalize`.
+
+capsule shell
+
+import "../agent.lib"
+
+def llm fornax.agent.integrationtest.finalizer {
+  input lang.string
+  output fornax.agent.result
+  llm fornax.agent.result
+  system "../prompts/context.md"
+  system "../prompts/integration_test_finalizer.md"
+  user lang.string """
+  {{input}}
+  """
+  transform {
+    message: llm.message
+  }
+}
+
+node fornax.agent.integrationtest.finalizer agent
+entry agent
+exit fornax.agent.result
+edge agent -> exit

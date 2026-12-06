@@ -101,7 +101,7 @@ async fn llm_nodes_see_ctx_and_use_the_registered_tools() {
     let path = PathBuf::from("/tmp/graph-lang-infra/main.graph");
 
     let source = r#"
-        schema foundry.code.task {
+        schema fornax.code.task {
           "type": "object",
           "required": ["task_id"],
           "properties": {
@@ -109,7 +109,7 @@ async fn llm_nodes_see_ctx_and_use_the_registered_tools() {
           }
         }
 
-        schema foundry.code.raw {
+        schema fornax.code.raw {
           "type": "object",
           "required": ["summary"],
           "properties": {
@@ -117,20 +117,20 @@ async fn llm_nodes_see_ctx_and_use_the_registered_tools() {
           }
         }
 
-        def llm foundry.code.review {
-          input foundry.code.task
-          output foundry.code.raw
+        def llm fornax.code.review {
+          input fornax.code.task
+          output fornax.code.raw
           system """
           Context: {{ctx.task.task_id}}
           """
-          user foundry.code.task """
+          user fornax.code.task """
           Task: {{input.task_id}}
           """
         }
 
-        node foundry.code.review review
+        node fornax.code.review review
         entry review
-        exit foundry.code.raw
+        exit fornax.code.raw
         edge review -> exit
     "#;
 
@@ -174,7 +174,7 @@ async fn llm_nodes_see_ctx_and_use_the_registered_tools() {
         .run(
             &mut context,
             TypedValue {
-                schema: "foundry.code.task".to_owned(),
+                schema: "fornax.code.task".to_owned(),
                 value: json!({ "task_id": "t1" }),
             },
         )

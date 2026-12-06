@@ -656,7 +656,7 @@ fn auth_token() -> Result<Option<String>> {
     if let Some(value) = token_from_env(std::env::var_os("ARCHE_TOKEN"))? {
         return Ok(Some(value));
     }
-    let mut paths = vec![PathBuf::from("/run/foundry/arche_token")];
+    let mut paths = vec![PathBuf::from("/run/fornax/arche_token")];
     if let Ok(config) = std::env::var("XDG_CONFIG_HOME") {
         paths.push(PathBuf::from(config).join("arche/token"));
     }
@@ -689,7 +689,7 @@ fn token_from_env(value: Option<std::ffi::OsString>) -> Result<Option<String>> {
 ///
 /// A candidate that cannot be read, or that exists and holds nothing, is remembered
 /// and the search goes on: those are candidates without a token in them, not one
-/// that vetoes the sources after it (an unreadable `/run/foundry/arche_token` is
+/// that vetoes the sources after it (an unreadable `/run/fornax/arche_token` is
 /// normal for a command run by another account). Only when no candidate gives a
 /// token is the first of those failures reported, with its path and reason.
 fn token_from_files(paths: &[PathBuf]) -> Result<Option<String>> {

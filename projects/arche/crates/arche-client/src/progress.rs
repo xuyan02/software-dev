@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 /// of the command, not about two of them: every public entry point that runs a transfer or a
 /// repack reports one (`fetch`, `pull`, `pull_discard`, `pull_onto`, `push`, `clone`),
 /// because the entry a caller reaches is picked by its task, not by how quiet it happens to
-/// be. `arche clone` is the worst case - it carries the whole repository and is what Foundry
+/// be. `arche clone` is the worst case - it carries the whole repository and is what Fornax
 /// runs for every new workspace.
 pub(crate) struct Progress {
     /// The phase name the heartbeat prints; `set_phase` replaces it as the transfer moves on.

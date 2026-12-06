@@ -1,17 +1,17 @@
 #!/usr/bin/env bash
 # An applied migration is immutable.
 #
-# `sqlx::migrate!` embeds every file under `projects/foundry/migrations` and records the
+# `sqlx::migrate!` embeds every file under `projects/fornax/migrations` and records the
 # checksum of each one it applied; a file whose content changes afterwards makes the migrator
 # refuse to run with "migration N was previously applied but has been modified". That call is
 # `store.migrate()` on the control plane's startup path
-# (`projects/foundry/services/control-plane/src/main.rs`), so the failure is not a compile
+# (`projects/fornax/services/control-plane/src/main.rs`), so the failure is not a compile
 # error and not a test failure: it is a deployed binary that cannot start against the database
 # it has been running on. `cargo test` migrates a fresh database, where every checksum matches,
 # so nothing in the gate ever noticed this - 0079 had to be written because five already applied
 # files were edited in place.
 #
-# The rule is enforced as a lock file. `projects/foundry/migrations.checksums.txt` records the
+# The rule is enforced as a lock file. `projects/fornax/migrations.checksums.txt` records the
 # sha256 of every migration file, and a file whose content no longer matches its entry fails
 # this check. Adding a migration is a deliberate step: `--add` appends the entries of files that
 # are not recorded yet and never rewrites one that is, so a modified migration cannot be
@@ -21,7 +21,7 @@
 # existing entry may be re-recorded by hand only when it can be shown that no database holds
 # the version that entry names - e.g. the SQL necessarily fails when it creates its object, so
 # the recorded version could never have been applied anywhere. The evidence goes next to the
-# record in `projects/foundry/migrations.checksums.txt`: why the old content could not apply,
+# record in `projects/fornax/migrations.checksums.txt`: why the old content could not apply,
 # and the commit that fixed it (0083 is recorded that way). The evidence is a comment block
 # directly above the entry it documents - that is the form `--add` re-sorts without separating
 # the two.
@@ -41,8 +41,8 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-MIGRATIONS="$ROOT/projects/foundry/migrations"
-MANIFEST="$ROOT/projects/foundry/migrations.checksums.txt"
+MIGRATIONS="$ROOT/projects/fornax/migrations"
+MANIFEST="$ROOT/projects/fornax/migrations.checksums.txt"
 
 usage() {
   echo "usage: $(basename "$0") [--check|--add]" >&2

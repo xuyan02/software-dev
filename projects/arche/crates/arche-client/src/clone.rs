@@ -139,7 +139,7 @@ pub fn clone_from(
     let path = dir.as_ref().to_path_buf();
     // A clone carries the whole repository and ends with a repack of it, so it is the
     // longest silent command there is (`agentd` ends a command after five minutes
-    // without output, and Foundry clones for every new workspace).
+    // without output, and Fornax clones for every new workspace).
     let progress = Progress::new("clone");
     // Whatever this clone creates under `path` is dropped again unless it finishes:
     // the directory it makes is not a repository anyone can use, and the error paths

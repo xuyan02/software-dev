@@ -1,5 +1,5 @@
 #!/bin/sh
-# What `foundry-arche-stdio` makes of `SSH_ORIGINAL_COMMAND`.
+# What `fornax-arche-stdio` makes of `SSH_ORIGINAL_COMMAND`.
 #
 # The wrapper decides which repository a session may open by taking everything after
 # `arche serve --stdio --root ` from `SSH_ORIGINAL_COMMAND` byte for byte and comparing
@@ -12,7 +12,7 @@
 #
 # The rules live in the installed wrapper itself (`install.sh` copies only that file), so
 # this case sources those exact lines rather than a copy of them: the `# >>> ...` and
-# `# <<< ...` markers in `foundry-arche-stdio` delimit the block, and a change to the
+# `# <<< ...` markers in `fornax-arche-stdio` delimit the block, and a change to the
 # parsing is a change to what this case runs. Only `sh` and the usual text tools are
 # needed; nothing here starts a server, a shell or a repository.
 #
@@ -38,7 +38,7 @@
 set -eu
 
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
-wrapper=$here/../foundry-arche-stdio
+wrapper=$here/../fornax-arche-stdio
 work=${TMPDIR:-/tmp}/arche-stdio-args.$$
 mkdir -p "$work"
 trap 'rm -rf "$work"' 0

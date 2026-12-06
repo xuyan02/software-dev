@@ -335,7 +335,7 @@ fn commits_the_missing_interaction_skeleton_to_main() {
         .unwrap();
 
     let new_main = repo
-        .ensure_interaction_skeleton_commit("main", "foundry")
+        .ensure_interaction_skeleton_commit("main", "fornax")
         .unwrap()
         .expect("skeleton commit");
     assert!(repo.is_ancestor(old_main, new_main).unwrap());
@@ -366,7 +366,7 @@ fn commits_the_missing_interaction_skeleton_to_main() {
 
     // Running it again is a no-op.
     assert!(
-        repo.ensure_interaction_skeleton_commit("main", "foundry")
+        repo.ensure_interaction_skeleton_commit("main", "fornax")
             .unwrap()
             .is_none()
     );

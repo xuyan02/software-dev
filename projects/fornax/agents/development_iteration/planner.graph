@@ -1,0 +1,59 @@
+# development_iteration:planner
+#
+# The fixed guard counts the active code_develop children and reads the
+# project's development_concurrency. When no slot is free it ends the run
+# (waiting reports the free slot). Otherwise it tells the LLM to create one
+# task; the fixed done node sends `plan:done` and the workflow loops back while
+# a slot remains free.
+
+import "../agent.lib"
+
+def fn fornax.agent.development.planning.guard {
+  input lang.string
+  output lang.string
+  script lang.string """
+  local children = tool("task", { action = "children", unfinished = true })
+  local project = tool("project", { action = "get" })
+  local limit = (project and project.development_concurrency) or 1
+  if limit < 1 then limit = 1 end
+  local active = #(children or {})
+  if active >= limit then
+    tool("task", { action = "operation", task_id = ctx.state.task_id, operation = "plan:done" })
+    return "done"
+  end
+  return "调度一个开发任务。\n\n" .. input
+  """
+}
+
+def llm fornax.agent.development.planner {
+  input lang.string
+  output fornax.agent.result
+  llm fornax.agent.result
+  system "../prompts/context.md"
+  system "../prompts/development_planner.md"
+  user lang.string """
+  {{input}}
+  """
+  transform {
+    message: llm.message
+  }
+}
+
+def fn fornax.agent.development.planning.done {
+  input fornax.agent.result
+  output lang.string
+  script fornax.agent.result """
+  tool("task", { action = "operation", task_id = ctx.state.task_id, operation = "plan:done" })
+  return "planned"
+  """
+}
+
+node fornax.agent.development.planning.guard guard
+node fornax.agent.development.planner agent
+node fornax.agent.development.planning.done done
+entry guard
+exit lang.string
+edge guard -> exit when output == "done"
+edge guard -> agent
+edge agent -> done
+edge done -> exit

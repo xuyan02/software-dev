@@ -122,7 +122,7 @@ is_member() {
 # is a quoted key (the `target.*` tables) and a dependency written as a table of its own. The rest
 # is what a manifest in this repository writes today: the root's
 # `image_lib = { package = "image", ... }` is a rename that
-# `projects/foundry/crates/agent-runtime` inherits with `image_lib.workspace = true`, so the
+# `projects/fornax/crates/agent-runtime` inherits with `image_lib.workspace = true`, so the
 # root's renames are read and applied to inherited names - the alias is not the package Cargo
 # resolves; and the root's `sqlx` is an inline table whose `features` array spans lines, the one
 # shape in this repository where a dependency's value spans lines, so a reader that does not

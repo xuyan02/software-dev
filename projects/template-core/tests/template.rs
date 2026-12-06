@@ -8,7 +8,7 @@ fn fixture() -> Value {
     root.set("count", Value::integer(3));
 
     let mut project = Object::new();
-    project.set("name", Value::string("foundry"));
+    project.set("name", Value::string("fornax"));
     root.set("project", Value::object(project));
 
     root.set(
@@ -34,7 +34,7 @@ fn renders_nested_values_and_json_arrays() {
     let root = fixture();
     let template = Template::parse("{{project.name}}|{{items}}").unwrap();
 
-    assert_eq!(template.render(&root).unwrap(), "foundry|[1,2]");
+    assert_eq!(template.render(&root).unwrap(), "fornax|[1,2]");
 }
 
 #[test]

@@ -232,7 +232,7 @@ impl<'a> FetchStaging<'a> {
     /// no longer lists loses its ref instead ([`prune_remote_refs`]).
     ///
     /// The same ref listing is what says which branches the remote still has: a
-    /// branch it no longer lists is one it deleted (Foundry deletes a branch after
+    /// branch it no longer lists is one it deleted (Fornax deletes a branch after
     /// every merge), so its remote-tracking ref goes with it instead of staying
     /// here for ever ([`prune_remote_refs`]).
     ///
@@ -265,7 +265,7 @@ impl<'a> FetchStaging<'a> {
 /// here rather than once per transport:
 ///
 /// - the listing (`refs`) is the remote's branch set, so a branch it does not name is one
-///   the remote deleted ([`prune_remote_refs`], and Foundry deletes a branch after every
+///   the remote deleted ([`prune_remote_refs`], and Fornax deletes a branch after every
 ///   merge);
 /// - `anchored` is the same listing as the transfer read it - for a paged transfer, the
 ///   ref listing the pages of the record walk were computed under. A branch whose tip is
@@ -342,7 +342,7 @@ impl Drop for FetchStaging<'_> {
 /// A transfer that is done with the records is therefore not yet a fetch: what a fetch
 /// promises is the ref listing it read, and a ref it did not point either names the
 /// remote as an earlier transfer saw it or is not there at all. That is the state the
-/// callers read as the remote: `agent-runtime` prepares a Foundry task by testing
+/// callers read as the remote: `agent-runtime` prepares a Fornax task by testing
 /// whether `refs/remotes/origin/<branch>` exists, and `pull` and `pull_discard`
 /// take its value as the tip to rebase onto or reset to. So this is where the answer is
 /// completed (`complete_every_branch`) - and a branch that cannot be read is an error
@@ -376,7 +376,7 @@ pub fn fetch(repo: &Repository) -> Result<()> {
 ///   transfer left" is not enough on its own ([`FetchTransfer::refs`]);
 /// - a branch a repair transfer itself left behind, because it moved under that repair.
 ///
-/// Whoever reads such a ref - `agent-runtime` prepares a Foundry task by testing whether
+/// Whoever reads such a ref - `agent-runtime` prepares a Fornax task by testing whether
 /// that file exists at all, [`pull`] rebases onto its value, [`pull_discard`] resets to
 /// it, and [`clone_from`] builds a repository around it - reads the remote as an earlier
 /// transfer saw it, and nothing on disk says so. The answer is therefore completed here,
@@ -413,7 +413,7 @@ pub(crate) fn complete_every_branch(
 /// A branch the remote no longer lists is not an error here: the transfer drops its
 /// remote-tracking ref ([`prune_remote_refs`]), there is nothing to point, and what the
 /// caller then finds is a branch the remote does not have - which is what a
-/// `pull --discard` of a branch Foundry deleted after a merge is.
+/// `pull --discard` of a branch Fornax deleted after a merge is.
 pub(crate) fn transfer_carrying(repo: &Repository, branch: &str, what: &str) -> Result<()> {
     // The command and the branch are named here: the transfer below reports the records a
     // listing handed it that the remote does not have, and a message that hardcoded one
@@ -466,7 +466,7 @@ pub(crate) fn transfer_carrying(repo: &Repository, branch: &str, what: &str) -> 
 /// branch one transfer, which is the state this completion exists for, since a remote
 /// written to by other clients is the one whose refs an earlier transfer leaves behind.
 /// Counting each of them against [`MAX_RELISTS`] failed transfers that were completing a
-/// branch per transfer (a Foundry workspace being prepared while other tasks push), and
+/// branch per transfer (a Fornax workspace being prepared while other tasks push), and
 /// named branches as not carried that the next transfer would have carried. What is counted
 /// instead is the pass: many more branches than a busy remote gains under one, and a remote
 /// that names more than that is one that does not settle.
@@ -952,7 +952,7 @@ pub(crate) const MAX_RELISTS: usize = 4;
 /// branches - extends that list faster than the pass retires it, and the pass never
 /// returns. Each transfer it takes is a ref listing, the listing of a branch, its records
 /// and the pointing of a ref, not a cheap check, so that is a remote deciding how long
-/// `fetch` / `clone` runs: `fetch` is a step of every Foundry prepare, and a `clone` that
+/// `fetch` / `clone` runs: `fetch` is a step of every Fornax prepare, and a `clone` that
 /// never returns also never drops [`CloneCleanup`], the only thing that reclaims the
 /// directory it made.
 ///
@@ -961,7 +961,7 @@ pub(crate) const MAX_RELISTS: usize = 4;
 /// branch of its listing as left ([`FetchStaging::publish_and_point_at`]), so one pass can
 /// have to repair the whole branch set. This is how many branches it may take *beyond*
 /// those: the ones that are created or moved while it repairs the others. A shared remote
-/// gains branches under a pass - Foundry creates one per task - and each of them is one
+/// gains branches under a pass - Fornax creates one per task - and each of them is one
 /// more transfer of that pass, so the allowance is many times the branches that appear
 /// under one pass in practice; a remote that keeps naming more than this is not a busy
 /// remote but one that will not settle.
@@ -1027,7 +1027,7 @@ pub(crate) fn fetch_over(
     let refs = retry_while_busy(|| transport.refs(Failure::Explained))?;
     // `branch` is the branch the caller took this transfer for, or `None` for one that
     // reads every record: the branch a caller needs is not always the checked-out one
-    // ([`fetch`] takes every branch a transfer left behind again, and a Foundry
+    // ([`fetch`] takes every branch a transfer left behind again, and a Fornax
     // workspace is reset to another branch before it pulls).
     // A branch the ref listing does not name has no records here to carry; one it
     // names is listed, and the names of that listing this repository cannot serve
@@ -1511,7 +1511,7 @@ mod tests {
         );
     }
 
-    /// A branch the remote deleted - Foundry deletes one after every merge - used to
+    /// A branch the remote deleted - Fornax deletes one after every merge - used to
     /// leave `refs/remotes/origin/<branch>` behind, and that ref is the value a push
     /// sends as the one the remote branch must still have: every later push of the
     /// branch failed with "ref changed", and the `arche pull` that error asks for

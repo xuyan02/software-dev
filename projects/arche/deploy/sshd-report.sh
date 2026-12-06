@@ -18,8 +18,8 @@
 # Name of the key command, and the line that names it. `sshd` reads the first
 # AuthorizedKeysCommand it obtains per Match block, so a host with two of these
 # files has one key source that is never consulted.
-SSHD_KEY_COMMAND=foundry-arche-authorized-keys
-SSHD_KEY_COMMAND_PATTERN='^[[:space:]]*AuthorizedKeysCommand[[:space:]]+[^[:space:]]*foundry-arche-authorized-keys'
+SSHD_KEY_COMMAND=fornax-arche-authorized-keys
+SSHD_KEY_COMMAND_PATTERN='^[[:space:]]*AuthorizedKeysCommand[[:space:]]+[^[:space:]]*fornax-arche-authorized-keys'
 
 # Every readable configuration file that names the command, in the order sshd
 # reads them: the main file first, then the drop-ins.
@@ -81,7 +81,7 @@ sshd_command_arguments() {
 # and the older `%u %k <file>`, which cats that file directly. Reading only for
 # `%t` would report the old form as serving the mapping file - the opposite of
 # what it does - and a line that is none of the three serves no known source at
-# all. This is the report's half of the dispatch `foundry-arche-authorized-keys`
+# all. This is the report's half of the dispatch `fornax-arche-authorized-keys`
 # performs; that script remains the authority on what it reads.
 #
 #   sshd_serves <file> <keys_dir>

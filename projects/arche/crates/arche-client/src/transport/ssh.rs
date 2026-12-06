@@ -754,7 +754,7 @@ fn ssh_command_args(port: Option<&str>, authority: &str, root: &str) -> Result<V
 ///
 /// `ssh` joins these arguments with spaces into one command line, and a remote's shell
 /// would parse that line again - but the remote this client is written for does not: both
-/// documented deployments run `deploy/foundry-arche-stdio` as the key's forced command
+/// documented deployments run `deploy/fornax-arche-stdio` as the key's forced command
 /// (`deploy/README.md`, the standalone mapping and the key lines the control plane writes),
 /// and that wrapper takes everything after `arche serve --stdio --root ` from
 /// `SSH_ORIGINAL_COMMAND` byte for byte, without any shell parsing, and compares it with
@@ -964,8 +964,8 @@ mod tests {
 
     #[test]
     fn an_ssh_url_names_a_host_and_a_path() {
-        let (host, port, path) = parse_ssh_url("ssh://foundry@example.test:2222/repos/a").unwrap();
-        assert_eq!(host, "foundry@example.test");
+        let (host, port, path) = parse_ssh_url("ssh://fornax@example.test:2222/repos/a").unwrap();
+        assert_eq!(host, "fornax@example.test");
         assert_eq!(port.as_deref(), Some("2222"));
         assert_eq!(path, "/repos/a");
 
@@ -1133,7 +1133,7 @@ mod tests {
         assert!(format!("{error:#}").contains("cannot be read"), "{error:#}");
     }
 
-    /// What the documented deployment actually reads: `deploy/foundry-arche-stdio` takes
+    /// What the documented deployment actually reads: `deploy/fornax-arche-stdio` takes
     /// everything after `arche serve --stdio --root ` out of `SSH_ORIGINAL_COMMAND`, byte
     /// for byte and without any shell parsing, and compares it with the repository the
     /// key is for. This is that parsing, so the client's command line is checked against
@@ -1163,7 +1163,7 @@ mod tests {
     #[test]
     fn the_remote_path_is_read_verbatim_by_the_forced_command() {
         let (authority, port, path) =
-            parse_ssh_url("ssh://foundry@example.test/srv/arche/project a").unwrap();
+            parse_ssh_url("ssh://fornax@example.test/srv/arche/project a").unwrap();
         let args = ssh_command_args(port.as_deref(), &authority, &path).unwrap();
         assert_eq!(
             args.last().unwrap(),
@@ -1204,8 +1204,8 @@ mod tests {
 
         // The authority is still one argument `ssh` reads as a host, and a plain path is
         // unchanged.
-        let args = ssh_command_args(None, "foundry@example.test", "/repos/a").unwrap();
-        assert!(args.contains(&"foundry@example.test".to_owned()));
+        let args = ssh_command_args(None, "fornax@example.test", "/repos/a").unwrap();
+        assert!(args.contains(&"fornax@example.test".to_owned()));
         assert_eq!(args.last().unwrap(), &"/repos/a");
     }
 
@@ -1264,7 +1264,7 @@ mod tests {
     /// batch mode that turns an unrecorded host key or a passphrase into a failure.
     #[test]
     fn the_ssh_call_is_bounded_and_never_asks_anything() {
-        let args = ssh_command_args(Some("2222"), "foundry@example.test", "/repos/a").unwrap();
+        let args = ssh_command_args(Some("2222"), "fornax@example.test", "/repos/a").unwrap();
         assert_eq!(
             args,
             vec![
@@ -1278,7 +1278,7 @@ mod tests {
                 format!("ServerAliveCountMax={SSH_SERVER_ALIVE_COUNT_MAX}"),
                 "-p".to_owned(),
                 "2222".to_owned(),
-                "foundry@example.test".to_owned(),
+                "fornax@example.test".to_owned(),
                 "arche".to_owned(),
                 "serve".to_owned(),
                 "--stdio".to_owned(),

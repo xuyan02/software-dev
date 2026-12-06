@@ -1,6 +1,6 @@
 //! Arche HTTP and stdio server.
 //!
-//! The server is a library so Foundry can host it in-process. The `arche`
+//! The server is a library so Fornax can host it in-process. The `arche`
 //! binary exposes the same code as `arche serve`.
 //!
 //! - HTTP: every repository under `root` is reachable at `/<repo>/...` (`http`).

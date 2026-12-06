@@ -36,7 +36,7 @@
 //! What is kept is bounded by the names it holds and not by how many repositories or
 //! branches have been listed ([`CACHE_BYTES`]): a listing's size is the record count of
 //! the other end's repository, so "one entry per repository" bounds nothing about the
-//! memory - `arche serve` serves every repository under its root and Foundry hosts it
+//! memory - `arche serve` serves every repository under its root and Fornax hosts it
 //! in-process. The symbol part is shared between every listing of one repository
 //! ([`RecordListing`]) instead of being copied into each branch's entry, so a branch
 //! costs the records it reaches and one `Arc`. A listing whose names cost more than the
@@ -239,7 +239,7 @@ struct CacheEntry {
 /// request is enough to make it exist - so a cache bounded by "how many repositories or
 /// branches" is bounded by nothing about what it holds: one branch can be a million
 /// names, and sixteen such entries are a gigabyte of names kept for repositories no
-/// request is reading (`arche serve` serves every repository under its root, and Foundry
+/// request is reading (`arche serve` serves every repository under its root, and Fornax
 /// hosts that server inside the process that runs everything else). The bound is
 /// therefore in names, charged as the bytes they cost, and it is the whole process's:
 /// entries of every repository share it, and the oldest is dropped first.
@@ -486,7 +486,7 @@ pub(crate) fn symbols(repo: &Repository) -> Result<Arc<Vec<String>>> {
 /// The branch is read once, here: `None` is the answer "this repository has no such
 /// branch", and it is the listing that gives it. A caller that checked the ref
 /// itself before asking would read it twice, and a branch another client deletes
-/// between the two reads - Foundry deletes one after every merge - would then turn a
+/// between the two reads - Fornax deletes one after every merge - would then turn a
 /// `pull` of that branch into a failed request instead of the "nothing of it to
 /// carry" the same event means in the ref listing
 /// ([`crate::protocol::BRANCH_NOT_FOUND`]). An error is therefore only about

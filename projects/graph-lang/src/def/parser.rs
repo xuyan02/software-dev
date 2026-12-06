@@ -848,7 +848,7 @@ mod tests {
         let source = r#"
             import "libs/common.lib"
 
-            schema foundry.code.task {
+            schema fornax.code.task {
               "type": "object",
               "required": ["task_id"],
               "properties": {
@@ -856,22 +856,22 @@ mod tests {
               }
             }
 
-            def fn foundry.code.verify {
-              input foundry.code.task
-              output foundry.code.result
-              script foundry.code.task """
+            def fn fornax.code.verify {
+              input fornax.code.task
+              output fornax.code.result
+              script fornax.code.task """
               return { ok = true }
               """
             }
 
-            def llm foundry.code.review.l2 {
-              input foundry.code.task
-              output foundry.code.result
-              llm foundry.code.raw
+            def llm fornax.code.review.l2 {
+              input fornax.code.task
+              output fornax.code.result
+              llm fornax.code.raw
               system """
               Review.
               """
-              user foundry.code.task """
+              user fornax.code.task """
               {{input}}
               """
               transform {
@@ -879,11 +879,11 @@ mod tests {
               }
             }
 
-            node foundry.code.verify verify
-            node foundry.code.review.l2 review
+            node fornax.code.verify verify
+            node fornax.code.review.l2 review
 
             entry verify
-            exit foundry.code.result
+            exit fornax.code.result
 
             edge verify -> review when output.ok
             edge review -> exit
@@ -897,7 +897,7 @@ mod tests {
         assert_eq!(graph.nodes.len(), 2);
         assert_eq!(graph.edges.len(), 2);
         assert_eq!(graph.entry.as_deref(), Some("verify"));
-        assert_eq!(graph.exit.as_deref(), Some("foundry.code.result"));
+        assert_eq!(graph.exit.as_deref(), Some("fornax.code.result"));
     }
 
     #[test]
@@ -905,7 +905,7 @@ mod tests {
         let source = r#"
             capsule shell, browser
             entry verify
-            exit foundry.code.result
+            exit fornax.code.result
         "#;
 
         let graph = parse_graph(source, PathBuf::from("main.graph")).expect("parse graph");
@@ -921,7 +921,7 @@ mod tests {
         let source = r#"
             capsule shell, shell
             entry verify
-            exit foundry.code.result
+            exit fornax.code.result
         "#;
 
         assert!(parse_graph(source, PathBuf::from("main.graph")).is_err());
@@ -932,7 +932,7 @@ mod tests {
         let source = r#"
             capsule shell, printer
             entry verify
-            exit foundry.code.result
+            exit fornax.code.result
         "#;
 
         assert!(parse_graph(source, PathBuf::from("main.graph")).is_err());
@@ -950,15 +950,15 @@ mod tests {
     #[test]
     fn library_cannot_declare_nodes() {
         let source = r#"
-            def fn foundry.code.verify {
-              input foundry.code.task
-              output foundry.code.result
-              script foundry.code.task """
+            def fn fornax.code.verify {
+              input fornax.code.task
+              output fornax.code.result
+              script fornax.code.task """
               return {}
               """
             }
 
-            node foundry.code.verify verify
+            node fornax.code.verify verify
         "#;
 
         assert!(parse_library(source, PathBuf::from("bad.lib")).is_err());
@@ -967,9 +967,9 @@ mod tests {
     #[test]
     fn an_llm_node_cannot_configure_tools() {
         let source = r#"
-            def llm foundry.code.review {
-              input foundry.code.task
-              output foundry.code.result
+            def llm fornax.code.review {
+              input fornax.code.task
+              output fornax.code.result
               tools echo, search
               system """
               Review.
@@ -983,9 +983,9 @@ mod tests {
     #[test]
     fn llm_system_prompts_can_be_repeated_and_may_name_a_file() {
         let source = r#"
-            def llm foundry.code.review {
-              input foundry.code.task
-              output foundry.code.result
+            def llm fornax.code.review {
+              input fornax.code.task
+              output fornax.code.result
               system """First."""
               system prompts/review.md
               system "prompts/with space.md"
@@ -1016,11 +1016,11 @@ mod tests {
     #[test]
     fn fn_scripts_must_cover_all_inputs_once() {
         let source = r#"
-            def fn foundry.code.verify {
-              input foundry.code.task
-              input foundry.code.diff
-              output foundry.code.result
-              script foundry.code.task """
+            def fn fornax.code.verify {
+              input fornax.code.task
+              input fornax.code.diff
+              output fornax.code.result
+              script fornax.code.task """
               return {}
               """
             }

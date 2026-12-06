@@ -169,7 +169,7 @@ fn a_fetch_takes_the_branch_again_when_it_moved_under_the_walk() {
 /// transfer used to read such a move as "the listing I am reading is no longer the
 /// one I started from" - the listing of the whole repository was taken again, page by
 /// page and name by name, and the transfer failed once that had happened `MAX_RELISTS`
-/// times. Foundry prepares every task with a `clone` or a `fetch` of a project
+/// times. Fornax prepares every task with a `clone` or a `fetch` of a project
 /// repository whose tasks push their own branches all the time, so that protection
 /// turned the common case into the slow path and into failed tasks.
 ///
@@ -178,7 +178,7 @@ fn a_fetch_takes_the_branch_again_when_it_moved_under_the_walk() {
 /// it. What a fetch promises is the ref listing it read, though: a ref left at the
 /// value an earlier transfer wrote tells its caller that the remote is at a commit it
 /// is not at, and one that was never written tells it that the remote does not have the
-/// branch (`agent-runtime` prepares a Foundry task by testing for that file). The
+/// branch (`agent-runtime` prepares a Fornax task by testing for that file). The
 /// branch is therefore taken again on its own:
 ///
 /// - the listing of every record is read once, although `other` moved;
@@ -254,7 +254,7 @@ fn a_branch_another_client_moved_under_the_walk_is_taken_again_on_its_own() {
 /// the walk it took for the first branch it left returned `Ok` and the branches behind
 /// that one were never taken again at all, so they kept the value an earlier transfer wrote
 /// (or had no ref at all). Both are read as the remote by `agent-runtime`, which prepares a
-/// Foundry task by testing whether `refs/remotes/origin/<branch>` exists: a ref left behind
+/// Fornax task by testing whether `refs/remotes/origin/<branch>` exists: a ref left behind
 /// says the remote is at that commit, and no ref says the remote does not have the branch.
 ///
 /// The listing of every record is still not walked once for each branch: one walk answers
@@ -469,7 +469,7 @@ fn a_fetch_completes_the_branches_a_shared_remote_creates_under_its_repairs() {
 /// A remote that does that - a `serve` whose refs are recomputed per request, a
 /// third-party implementation, or a shared remote whose other clients keep creating
 /// branches - decides how long `fetch` / `clone` runs, and the pass never returns: `fetch`
-/// is a step of every Foundry prepare, and a `clone` that never returns also never drops
+/// is a step of every Fornax prepare, and a `clone` that never returns also never drops
 /// `CloneCleanup`, the only thing that reclaims the directory it made.
 ///
 /// The pass therefore has a budget of its own, and running out of it is an error naming the

@@ -1,0 +1,44 @@
+[package]
+name = "fornax-control-plane"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+default-run = "fornax-control-plane"
+
+[[bin]]
+name = "fornax-control-plane"
+path = "src/main.rs"
+
+[[bin]]
+name = "fornax-git-authorized-key"
+path = "src/bin/fornax_git_authorized_key.rs"
+
+[dependencies]
+fornax-app.workspace = true
+fornax-domain.workspace = true
+fornax-adapter-postgres.workspace = true
+fornax-adapter-policy.workspace = true
+fornax-agent-runtime.workspace = true
+fornax-api-http.workspace = true
+fornax-shared.workspace = true
+arche-core.workspace = true
+ring.workspace = true
+sqlx.workspace = true
+anyhow.workspace = true
+async-trait.workspace = true
+axum.workspace = true
+base64.workspace = true
+tokio.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+jsonwebtoken.workspace = true
+tracing.workspace = true
+time.workspace = true
+uuid.workspace = true
+tempfile = "3"
+
+[dev-dependencies]
+fornax-adapter-memory.workspace = true

@@ -1,4 +1,4 @@
-//! The Foundry graph language: schemas, definitions, loading, and runtime.
+//! The Fornax graph language: schemas, definitions, loading, and runtime.
 
 pub mod convert;
 pub mod def;

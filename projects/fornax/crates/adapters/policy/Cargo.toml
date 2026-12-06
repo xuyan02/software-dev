@@ -1,0 +1,13 @@
+[package]
+name = "fornax-adapter-policy"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+fornax-domain.workspace = true
+fornax-app.workspace = true
+
+[dev-dependencies]
+uuid.workspace = true

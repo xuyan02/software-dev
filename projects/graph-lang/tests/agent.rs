@@ -10,7 +10,7 @@ async fn agent_wraps_a_graph_and_runs_with_default_context() {
     let path = PathBuf::from("/tmp/graph-lang-agent/main.graph");
 
     let source = r#"
-        schema foundry.code.number {
+        schema fornax.code.number {
           "type": "object",
           "required": ["value"],
           "properties": {
@@ -18,7 +18,7 @@ async fn agent_wraps_a_graph_and_runs_with_default_context() {
           }
         }
 
-        schema foundry.code.incremented {
+        schema fornax.code.incremented {
           "type": "object",
           "required": ["value"],
           "properties": {
@@ -26,17 +26,17 @@ async fn agent_wraps_a_graph_and_runs_with_default_context() {
           }
         }
 
-        def fn foundry.code.increment {
-          input foundry.code.number
-          output foundry.code.incremented
-          script foundry.code.number """
+        def fn fornax.code.increment {
+          input fornax.code.number
+          output fornax.code.incremented
+          script fornax.code.number """
           return { value = input.value + 1 }
           """
         }
 
-        node foundry.code.increment increment
+        node fornax.code.increment increment
         entry increment
-        exit foundry.code.incremented
+        exit fornax.code.incremented
         edge increment -> exit
     "#;
 
@@ -52,7 +52,7 @@ async fn agent_wraps_a_graph_and_runs_with_default_context() {
 
     let output = agent
         .run_default(TypedValue {
-            schema: "foundry.code.number".to_owned(),
+            schema: "fornax.code.number".to_owned(),
             value: json!({ "value": 9 }),
         })
         .await

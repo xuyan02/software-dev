@@ -114,7 +114,7 @@ fn slash_separated_branches_are_created_listed_and_deleted() {
 }
 
 /// A ref listing answers which branches the repository has now, and another
-/// client may delete one while the listing is made - Foundry deletes a branch
+/// client may delete one while the listing is made - Fornax deletes a branch
 /// after every merge. A branch that is gone is a branch the listing does not
 /// have, not a failed listing: a fetch that happened to run at that moment
 /// would otherwise fail as a whole.

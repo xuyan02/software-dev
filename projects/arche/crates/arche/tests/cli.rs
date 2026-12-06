@@ -1893,7 +1893,7 @@ fn pull_discard_resets_the_branch_and_worktree_to_remote() {
     assert_eq!(local.trim(), remote.trim());
 }
 
-/// A branch the remote deleted - Foundry deletes one after every merge - has no
+/// A branch the remote deleted - Fornax deletes one after every merge - has no
 /// remote tip to discard the local branch to. `fetch` drops the remote-tracking ref
 /// of a branch the remote no longer lists, so that ref being absent is the answer
 /// "the remote does not have this branch", not a failed read: `pull --discard` says
@@ -2921,7 +2921,7 @@ fn interaction_cli_elements_use_hierarchical_qnames() {
         "--position",
         "交互式命令行",
         "--prompt-text",
-        "foundry> ",
+        "fornax> ",
     ]);
     run(&[
         "update",
@@ -3775,7 +3775,7 @@ fn a_mode_update_replaces_the_whole_command_table() {
         "--position",
         "持续接受命令",
         "--prompt-text",
-        "foundry> ",
+        "fornax> ",
         "--command",
         "interaction/system/cli/command/task",
         "--command",
@@ -4033,8 +4033,8 @@ fn interaction_element_kinds_create_check_and_show() {
 #[test]
 fn ssh_wrappers_refuse_foreign_repositories_and_carry_the_admin_mode() {
     let deploy = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../deploy");
-    let stdio = deploy.join("foundry-arche-stdio");
-    let authorized_keys = deploy.join("foundry-arche-authorized-keys");
+    let stdio = deploy.join("fornax-arche-stdio");
+    let authorized_keys = deploy.join("fornax-arche-authorized-keys");
     let temp = TempDir::new().unwrap();
     let repos = temp.path().join("repos");
     fs::create_dir_all(repos.join("project/.arche")).unwrap();
@@ -4102,7 +4102,7 @@ fn ssh_wrappers_refuse_foreign_repositories_and_carry_the_admin_mode() {
     let key_line = |key: &str| {
         Command::new("sh")
             .arg(&authorized_keys)
-            .args(["foundry-arche", "ssh-ed25519", key])
+            .args(["fornax-arche", "ssh-ed25519", key])
             .env("ARCHE_CONFIG_DIR", &config)
             .env_remove("ARCHE_KEY_MAP")
             .env_remove("ARCHE_REPOS_ROOT")
@@ -4114,7 +4114,7 @@ fn ssh_wrappers_refuse_foreign_repositories_and_carry_the_admin_mode() {
     assert!(admin.status.success(), "{admin:?}");
     let admin_line = String::from_utf8(admin.stdout).unwrap();
     assert!(
-        admin_line.contains(r#"command="/usr/local/bin/foundry-arche-stdio"#),
+        admin_line.contains(r#"command="/usr/local/bin/fornax-arche-stdio"#),
         "{admin_line}"
     );
     assert!(admin_line.contains("'project' admin\""), "{admin_line}");

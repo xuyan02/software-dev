@@ -336,7 +336,7 @@ pub(crate) const PUSH_SESSION_REAP_INTERVAL: Duration = Duration::from_secs(60);
 ///
 /// The process's own stake in this is [`MAX_PUSH_SESSIONS`] times this number, which is why
 /// the two are stated together: 256 uploads of 128 MiB each is 32 GiB of `.arche` - the disk
-/// Foundry shares with its control plane - and not an unbounded amount of it.
+/// Fornax shares with its control plane - and not an unbounded amount of it.
 ///
 /// The bound is kept by [`PushSession::stage`], which is where a record becomes bytes in the
 /// area, and a session that reaches it is given up: an upload that cannot be published can

@@ -28,7 +28,7 @@ HTTP：
 
 SSH：
 
-  arche remote add ssh://foundry-arche@host/<repo>
+  arche remote add ssh://fornax-arche@host/<repo>
   arche serve --stdio --root <repo>            # 普通会话：受保护分支只读
   arche serve --stdio --root <repo> --admin    # 管理员会话，由 forced command 决定
 
@@ -139,7 +139,7 @@ pull：
   - 先取当前分支，然后把当前分支直接指向 `origin/<branch>`；
   - 丢弃本地分支提交、index 和 worktree 的改动；
   - 用于准备阶段：`arche pull` 失败时强制回到远程状态；
-  - 远端已经删掉当前分支（Foundry 每次合并后都会删）时没有可回到的远程状态：
+  - 远端已经删掉当前分支（Fornax 每次合并后都会删）时没有可回到的远程状态：
     命令失败并说明是哪个分支（退出码非 0），本地分支、index 和 worktree 保持不变；
     需要用远端状态时按「远端没有这个分支」重新创建，再 `arche push`。
   - 退出码只表示一件事：工作区已经在远端。什么都没做的「成功」会把一份取不下来的工作区

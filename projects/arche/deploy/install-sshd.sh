@@ -5,13 +5,13 @@
 #   sudo ./install-sshd.sh <authorized_keys> [command-user]
 #
 # <authorized_keys> is the control-plane-owned file generated under
-# ~/.foundry/arche-sshd/authorized_keys. It has to be that file itself - a regular
+# ~/.fornax/arche-sshd/authorized_keys. It has to be that file itself - a regular
 # file, not the directory that holds it - because AuthorizedKeysCommand reads it
 # with cat: a directory passes a readability test and then makes cat fail with the
 # daemon discarding its stderr, so the install would report success while every
 # key fails to load and no auth log line is written. The control plane creates that
 # file when it starts (even while no key is registered), so on a host that has
-# never run it neither the file nor the ~/.foundry/arche-sshd directory holding it
+# never run it neither the file nor the ~/.fornax/arche-sshd directory holding it
 # exists yet: start the control plane once, or create the file empty as the
 # operator with `install -D -m 0644 /dev/null <path>` (D creates that directory
 # with the 0755 the control plane gives it, while 0644 keeps the file readable by
@@ -19,10 +19,10 @@
 # script says so and stops otherwise).
 # sshd's AuthorizedKeysCommand runs as [command-user], which defaults to the sudo
 # caller and must be able to read the file. The Arche server itself still runs as
-# foundry-arche.
+# fornax-arche.
 #
-# This is the Foundry deployment: the file is passed as the fourth argument, so
-# foundry-arche-authorized-keys serves it as-is and /etc/arche/keys is not read.
+# This is the Fornax deployment: the file is passed as the fourth argument, so
+# fornax-arche-authorized-keys serves it as-is and /etc/arche/keys is not read.
 # A host that keeps its own key list in /etc/arche/keys installs
 # sshd_config.example (no fourth argument) instead. The script refuses to run
 # when another sshd configuration already names the command, because sshd uses
@@ -30,7 +30,7 @@
 #
 # The drop-in is only read when /etc/ssh/sshd_config Includes sshd_config.d/*.conf;
 # the script asks sshd for the effective configuration (sshd -T -C
-# user=foundry-arche) after writing the file, and removes it again instead of
+# user=fornax-arche) after writing the file, and removes it again instead of
 # reporting a working install when sshd would not use it. The same accounting
 # covers the two steps before that check: a write that fails leaves nothing at
 # $config, and a configuration sshd -t rejects (the check covers every file sshd
@@ -50,7 +50,7 @@ deploy_dir=$(dirname "$0")
 authorized_keys=${1:-}
 command_user=${2:-${SUDO_USER:-nobody}}
 config_dir=/etc/ssh/sshd_config.d
-config=$config_dir/20-foundry-arche.conf
+config=$config_dir/20-fornax-arche.conf
 main_config=/etc/ssh/sshd_config
 
 if [ -z "$authorized_keys" ]; then
@@ -83,7 +83,7 @@ case "$authorized_keys" in
 esac
 # Being spellable into that line is not enough: the value also has to name the
 # authorized_keys file itself. `test -r` is true for a directory, so with a
-# directory (the sibling of `authorized_keys` in ~/.foundry/arche-sshd, or the
+# directory (the sibling of `authorized_keys` in ~/.fornax/arche-sshd, or the
 # directory itself when the trailing /authorized_keys is left off) everything
 # above and the sshd -T comparison below pass - it compares the argument string,
 # and that string is spelled as intended - the install reports success, and at
@@ -115,7 +115,7 @@ if [ ! -f "$authorized_keys" ]; then
     fi
     echo "authorized_keys does not exist yet: $authorized_keys" >&2
     echo "that file belongs to the control plane, which writes it when it starts (even while it" >&2
-    echo "holds no key yet) under the operator's ~/.foundry/arche-sshd: start the control plane" >&2
+    echo "holds no key yet) under the operator's ~/.fornax/arche-sshd: start the control plane" >&2
     echo "once and re-run this script." >&2
     echo "To get past this before the control plane has ever run, create the file empty the way the" >&2
     echo "control plane would - as the account that owns that directory, readable by all 0644, not" >&2
@@ -142,7 +142,7 @@ if ! runuser -u "$command_user" -- test -r "$authorized_keys"; then
 fi
 
 # sshd keeps the first value it obtains for a keyword inside a Match block, so a
-# second AuthorizedKeysCommand for "Match User foundry-arche" is never used and
+# second AuthorizedKeysCommand for "Match User fornax-arche" is never used and
 # the key source it names is dead from then on - while looking configured. This
 # directory ships both forms (this file hands sshd the control-plane
 # authorized_keys; sshd_config.example serves /etc/arche/keys), and which one
@@ -155,8 +155,8 @@ while IFS= read -r other; do
     if [ -z "$other" ] || [ "$other" = "$config" ]; then
         continue
     fi
-    echo "$other already configures foundry-arche-authorized-keys." >&2
-    echo "sshd only uses the first AuthorizedKeysCommand it obtains for 'Match User foundry-arche'," >&2
+    echo "$other already configures fornax-arche-authorized-keys." >&2
+    echo "sshd only uses the first AuthorizedKeysCommand it obtains for 'Match User fornax-arche'," >&2
     echo "so installing $config next to it would leave one of the two key sources unread." >&2
     # What has to go is the AuthorizedKeysCommand (and the Match block it
     # sits in), not the file that carries it: a drop-in exists for this one
@@ -166,7 +166,7 @@ while IFS= read -r other; do
     case "$other" in
         "$main_config")
             echo "This is sshd's main configuration: delete or comment out only the AuthorizedKeysCommand line" >&2
-            echo "you added there (and the rest of that 'Match User foundry-arche' block, if you added it)," >&2
+            echo "you added there (and the rest of that 'Match User fornax-arche' block, if you added it)," >&2
             echo "keep the rest of the file - including its 'Include $config_dir/*.conf' line -" >&2
             echo "and re-run this script." >&2
             ;;
@@ -254,10 +254,10 @@ if ! cat > "$config_tmp" <<EOF
 # Managed by Arche's arche sshd installer.
 #
 # Every key in the control-plane file carries a per-repository forced command
-# that runs /usr/local/bin/foundry-arche-stdio. Do not set ForceCommand here:
+# that runs /usr/local/bin/fornax-arche-stdio. Do not set ForceCommand here:
 # it would override that per-key command.
-Match User foundry-arche
-    AuthorizedKeysCommand /usr/local/bin/foundry-arche-authorized-keys %u %t %k $authorized_keys
+Match User fornax-arche
+    AuthorizedKeysCommand /usr/local/bin/fornax-arche-authorized-keys %u %t %k $authorized_keys
     AuthorizedKeysCommandUser $command_user
     PasswordAuthentication no
     KbdInteractiveAuthentication no
@@ -335,8 +335,8 @@ includes_drop_in_dir() {
     drop_in_name=$(basename "$config_dir")
     grep -Eq "^[[:space:]]*Include[[:space:]]+([^[:space:]#]+[[:space:]]+)*($config_dir/\\*\\.conf|$drop_in_name/\\*\\.conf)([[:space:]]|\$)" "$main_config" 2>/dev/null
 }
-expected="/usr/local/bin/foundry-arche-authorized-keys %u %t %k $authorized_keys"
-if ! sshd_dump=$(sshd_effective_dump foundry-arche 2>&1); then
+expected="/usr/local/bin/fornax-arche-authorized-keys %u %t %k $authorized_keys"
+if ! sshd_dump=$(sshd_effective_dump fornax-arche 2>&1); then
     echo "cannot check which configuration sshd would use: sshd -T failed:" >&2
     printf '%s\n' "$sshd_dump" >&2
     echo "$config is left in place, but nothing below this script supports that sshd reads it." >&2
@@ -351,12 +351,12 @@ if ! sshd_dump=$(sshd_effective_dump foundry-arche 2>&1); then
         echo "(sshd -t accepted it above)." >&2
     fi
     echo "sshd has not been reloaded. Check it with:" >&2
-    echo "  sshd -T -C user=foundry-arche,host=localhost,addr=127.0.0.1 | grep '^authorizedkeyscommand'" >&2
+    echo "  sshd -T -C user=fornax-arche,host=localhost,addr=127.0.0.1 | grep '^authorizedkeyscommand'" >&2
     exit 65
 fi
 effective=$(printf '%s\n' "$sshd_dump" | sshd_effective_command)
 if [ "$effective" != "$expected" ]; then
-    echo "$config is not the AuthorizedKeysCommand sshd uses for foundry-arche:" >&2
+    echo "$config is not the AuthorizedKeysCommand sshd uses for fornax-arche:" >&2
     echo "  the drop-in names: $expected" >&2
     echo "  sshd reports:      ${effective:-<nothing>}" >&2
     if includes_drop_in_dir; then
@@ -387,5 +387,5 @@ if [ "$created_config_dir" = yes ]; then
     echo "Created $config_dir (it did not exist; sshd -T above shows sshd reads the file from it)."
 fi
 echo "Installed $config and reloaded sshd."
-echo "sshd reports this for foundry-arche: AuthorizedKeysCommand $expected"
+echo "sshd reports this for fornax-arche: AuthorizedKeysCommand $expected"
 echo "Keys come from $authorized_keys now; /etc/arche/keys is not read on this host."

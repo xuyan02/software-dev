@@ -34,7 +34,7 @@ pub(crate) fn text(body: &[u8]) -> Result<&str> {
 /// What one request body carries, which decides how much it may declare.
 ///
 /// A body is read into memory before it is routed, and its length is the client's
-/// statement: without a cap one request could ask the server - and Foundry, which
+/// statement: without a cap one request could ask the server - and Fornax, which
 /// embeds it - to hold as much as it likes. The cap is per kind, because the kinds
 /// differ by orders of magnitude and one number for all of them lets the smallest
 /// thing a client sends claim what the largest is allowed: a push carries a
@@ -153,7 +153,7 @@ pub(crate) const MAX_COMMENTS_BODY: usize = 64 * 1024 * 1024;
 /// [`Body`] limits bound what one request may declare - but their product is what the
 /// process would hold if both bounds were reached: 128 connections each sending a
 /// maximum bundle is about 16 GiB, and allocation failure in Rust aborts the process,
-/// which for Foundry is the process running everything else. This is the bound that is
+/// which for Fornax is the process running everything else. This is the bound that is
 /// actually kept: the body of a request is counted here as it arrives, and the count
 /// goes back down when the request is answered. A peer that finds the process full is
 /// answered `503` and can try again; nothing is truncated and nothing is queued.

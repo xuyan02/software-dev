@@ -238,7 +238,7 @@ fn push_record(
 /// client: the next push in the same workspace sent that stale value as `expected` and
 /// was refused with `ref ... changed`, which the answer tells to repair with a
 /// `pull` that only helps because the fetch it runs writes this ref. Two pushes with
-/// no fetch between them are the normal case for one Foundry workspace (a review round
+/// no fetch between them are the normal case for one Fornax workspace (a review round
 /// pushes once per stage), and a push whose branch landed but whose comment step failed
 /// could not be retried at all.
 ///

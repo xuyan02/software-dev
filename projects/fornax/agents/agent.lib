@@ -1,0 +1,11 @@
+# The result shape the review and design graphs return (`{message}`).
+# A graph that returns `lang.string` instead - `development_iteration/inspector`
+# does - does not use it, even when it imports this library for other defs.
+
+schema fornax.agent.result {
+  "type": "object",
+  "required": ["message"],
+  "properties": {
+    "message": { "type": "string" }
+  }
+}

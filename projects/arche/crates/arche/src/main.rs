@@ -742,7 +742,7 @@ enum BranchCommand {
         /// List the branches fetched from the configured remote, with the commit each one
         /// points at, instead of the local branches.
         ///
-        /// "Does the remote have this branch, and at which commit" is a question Foundry asks
+        /// "Does the remote have this branch, and at which commit" is a question Fornax asks
         /// before every push (`crates/agent-runtime/src/arche_upload.rs`). Reading
         /// `.arche/refs/remotes/origin/<branch>` answered it from the repository layout
         /// instead, so the ref format was known to a caller outside this crate, and a missing
@@ -1421,7 +1421,7 @@ fn main() -> Result<()> {
             // The exit status is what a script or an agent that is told to run `arche check`
             // and stop on failure reads: printing the problems and answering zero says the
             // repository is fine. (Readers that look at the output instead of the status -
-            // `CheckSpec { empty_output: true }` in Foundry - still see the same lines.)
+            // `CheckSpec { empty_output: true }` in Fornax - still see the same lines.)
             if found > 0 {
                 bail!("{found} problems found");
             }

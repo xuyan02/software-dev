@@ -3,7 +3,7 @@
 //! The unit tests inside `src/transport/ssh.rs` pin the parsing - a URL, an authority,
 //! a `PAGELIST` answer read within its bounds - but nothing there runs `ssh_push` or
 //! `SshTransport`, and `ssh://` is the transport the deployed remotes use
-//! (`deploy/README.md`, and Foundry's `arche_ssh_url`), so a wrong command name or a
+//! (`deploy/README.md`, and Fornax's `arche_ssh_url`), so a wrong command name or a
 //! wrong frame shape would only show up against a real `sshd`. This file closes that
 //! gap: a stand-in `ssh` in `PATH` starts the real `arche serve --stdio --root <repo>`
 //! and passes the session's pipes straight through, so a clone and a push here run the
@@ -12,7 +12,7 @@
 //! The stand-in records every argument it was given. That is also the second half of
 //! the `--root` contract pinned by `deploy/tests/arche-stdio-args.sh`: the client hands
 //! the remote path over as one argument, unchanged (no shell quoting), because
-//! `deploy/foundry-arche-stdio` takes everything after `arche serve --stdio --root `
+//! `deploy/fornax-arche-stdio` takes everything after `arche serve --stdio --root `
 //! from `SSH_ORIGINAL_COMMAND` byte for byte and compares it with the repository the key
 //! is for. The assertions below read the recorded arguments back and insist on exactly
 //! that shape.
@@ -47,7 +47,7 @@ fn arche_binary() -> Option<PathBuf> {
 
 /// A stand-in for `ssh` in `PATH`, plus the arguments it recorded.
 ///
-/// It does what `deploy/foundry-arche-stdio` does with a session - run
+/// It does what `deploy/fornax-arche-stdio` does with a session - run
 /// `arche serve --stdio --root <path>`, with the path as one word, its stdin and stdout
 /// being the session's - and it writes down every argument it was given first, so a test
 /// can assert what the client actually sent.
@@ -114,7 +114,7 @@ impl FakeSsh {
 
     /// The `--root` value the client sent has to be the repository's absolute path as
     /// one argument: unprefixed by quotes, unsplit, and never something a shell parsed.
-    /// That is the contract `deploy/foundry-arche-stdio` compares byte for byte.
+    /// That is the contract `deploy/fornax-arche-stdio` compares byte for byte.
     fn assert_root_arg(&self, repository: &Path) {
         let args = self.recorded_args();
         let path = repository

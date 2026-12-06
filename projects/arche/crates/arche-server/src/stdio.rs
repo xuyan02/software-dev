@@ -713,7 +713,7 @@ mod tests {
             "the session stopped serving after a store it could not read: {answered:?}"
         );
     }
-    /// A stdio session is judged by the branch rule too: Foundry's agents push over SSH,
+    /// A stdio session is judged by the branch rule too: Fornax's agents push over SSH,
     /// and that is the transport the server used to leave unjudged, so a client that
     /// presents no admin identity must not be able to move `main` - while a session the
     /// process started as the admin moves the same refs, exactly like a request carrying

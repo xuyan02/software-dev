@@ -1,0 +1,104 @@
+# Fornax runtime configuration (example).
+#
+# Two sources, one contract:
+#   * `~/.fornax/fornax.toml` — what a developer keeps on their machine;
+#   * the environment — what a container gets (every file key has a variable,
+#     listed next to it below), and the environment wins.
+# Missing keys fall back to built-in defaults. Unknown file keys are rejected at
+# startup so typos fail loudly. This file is the contract for the control plane's
+# `Config` (`projects/fornax/crates/shared/src/lib.rs`): every key it reads has
+# its environment variable listed next to it below, and an environment variable
+# outside that set does not change `Config`. Other processes read their own
+# variables; the ones an operator may need to set are listed at the bottom.
+#
+# The file can contain the database password and the initialization passphrase;
+# keep it readable only by its owner (chmod 600).
+
+addr = "127.0.0.1:8080"                  # FORNAX_ADDR
+database_url = "postgres://fornax:fornax@localhost:5432/fornax"  # DATABASE_URL (upstream name, intentionally no FORNAX_ prefix)
+
+# The three `bootstrap_*` values are read verbatim from both sources: the file
+# value is used as written and the environment variable is not trimmed, so the
+# same value gives the same result either way. (A password file read into
+# FORNAX_BOOTSTRAP_PASSWORD keeps its trailing newline; put the passphrase in
+# the variable without one if you do not want it to be part of the secret.)
+#
+# Initial account used to sign in to the first-run setup flow. This is an
+# authorization identity, not a system account.
+bootstrap_handle = "admin"              # FORNAX_BOOTSTRAP_HANDLE
+# Display name prefilled on the new-administrator form.
+bootstrap_name = "Administrator"        # FORNAX_BOOTSTRAP_NAME
+
+# Initial password paired with bootstrap_handle. While the account table is
+# empty, this pair signs in to /setup and authorizes creation of the first
+# administrator. It is NOT the administrator's password; the operator chooses
+# that on the setup page. Required while the account table is empty, ignored
+# afterwards.
+bootstrap_password = "change-this-initialization-passphrase"  # FORNAX_BOOTSTRAP_PASSWORD
+
+# Login session lifetime. Must be 1..=87600 hours: the login path adds it to
+# "now", so a value outside that range is refused at startup instead of failing
+# (or being silently clamped) on every login.
+session_ttl_hours = 168                 # FORNAX_SESSION_TTL_HOURS
+
+# Platform model used by managed agents. The key is never written to the
+# database. Keep this file chmod 600.
+openai_api_key = "sk-..."               # OPENAI_API_KEY (upstream name, intentionally no FORNAX_ prefix)
+openai_base_url = "https://api.deepseek.com/v1"  # FORNAX_OPENAI_BASE_URL
+openai_model = "deepseek-chat"          # FORNAX_OPENAI_MODEL
+
+# Built workflow-editor SPA. The control plane serves `/workflows/editor/` from
+# this directory and answers 503 until it exists. In the container image the
+# editor is built into /usr/local/share/fornax-editor.
+# editor_dir = "web/workflow-editor/dist"               # FORNAX_EDITOR_DIR
+
+# GitHub App used to mint short-lived repository tokens. The private key stays
+# in this file's directory (or wherever this path points) and is never sent to
+# agents.
+# github_app_id = 5785762                              # FORNAX_GITHUB_APP_ID
+# github_app_private_key_file = "/home/me/.fornax/github-app.pem"  # FORNAX_GITHUB_APP_PRIVATE_KEY_FILE
+# github_api_base = "https://api.github.com"           # FORNAX_GITHUB_API_BASE
+
+# Arche repositories. New projects are created under this root; each project is
+# one Arche repository. Agents reach them through the SSH address below, served
+# by the forced command installed from projects/arche/deploy/.
+# arche_root = "/home/me/.fornax/arche"                 # FORNAX_ARCHE_ROOT
+# arche_ssh_url = "ssh://fornax-arche@192.0.2.10"      # FORNAX_ARCHE_SSH_URL
+
+# Image used for an agent's persistent shell (CLI/API/Web artifact tests).
+# Build it with projects/fornax/deploy/shell/install.sh, or set this to the tag
+# that script produced.
+# shell_image = "localhost/fornax-shell:1"             # FORNAX_SHELL_IMAGE
+
+# Send `Secure` on the console's session cookies. Leave it off only for the
+# plain-HTTP deployments this file's defaults describe (`127.0.0.1:8080`, or the
+# compose port mapping): a browser does not store a Secure cookie for a
+# non-loopback host over http, so the console could no longer log anyone in.
+# Every deployment that terminates TLS in front of the control plane, or serves
+# it over TLS, must set this - the session cookie is otherwise a login anybody
+# on the wire can replay for `session_ttl_hours`.
+# secure_cookies = true                                 # FORNAX_SECURE_COOKIES
+
+# Read straight from the environment by the control plane (no file key):
+#   FORNAX_GIT_GATEWAY_ROOT  bare repositories served by the git gateway
+#                             (default `<fornax dir>/git`, i.e. `~/.fornax/git`)
+#   FORNAX_WORKFLOW_DIR      file-system workflow-definition directory; when
+#                             unset, `<cwd>/workflows` if it exists, otherwise
+#                             `projects/fornax/workflows`. The chosen path is
+#                             logged at startup.
+#   FORNAX_AGENT_DIR         agent-graph directory, read by the control plane
+#                             and by agentd; when unset, `<cwd>/agents` if it
+#                             exists, otherwise `projects/fornax/agents`
+#   FORNAX_GITLAB_TOKEN      token used to open merge requests on GitLab
+#   RUST_LOG                  tracing filter
+#
+# Set by the supervisor when it starts `fornax-agentd`, not by an operator and
+# not read by `Config`:
+#   FORNAX_AGENTD_DATABASE_URL  Postgres connection string (it carries the
+#                                password; `--database-url` is for manual runs)
+#   FORNAX_AGENTD_API_KEY       platform model key
+#
+# Read by agentd only in one-agent mode (`--agent-id`), which is normally a
+# manual run (the supervisor's control-socket mode passes each agent's token in
+# its `AddAgent` command instead); `--fornax-token` is the flag equivalent:
+#   FORNAX_AGENTD_FORNAX_TOKEN the agent account's session token

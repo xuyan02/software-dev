@@ -25,16 +25,16 @@ interaction-mode
   创建：
     arche create interaction-mode --parent interaction/system/<system> --name shell \
       --display-name "Shell 模式" \
-      --position "持续接受命令。" --prompt-text "foundry> " \
+      --position "持续接受命令。" --prompt-text "fornax> " \
       --command interaction/system/<system>/command/task \
       --command interaction/system/<system>/command/issue
 
   更新：
     # --command 是整表替换：记录里只剩这一条命令，创建时给的其它根命令会消失，
     # 要保留就必须全部重写。
-    arche update <mode> --prompt-text "foundry> " --command <根命令>
+    arche update <mode> --prompt-text "fornax> " --command <根命令>
     # 保留 task 与 issue 两个根命令的写法：
-    arche update <mode> --prompt-text "foundry> " \
+    arche update <mode> --prompt-text "fornax> " \
       --command interaction/system/<system>/command/task \
       --command interaction/system/<system>/command/issue
 

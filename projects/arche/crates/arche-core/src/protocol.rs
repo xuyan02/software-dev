@@ -327,7 +327,7 @@ fn tmp_dir(base: &Path) -> PathBuf {
 ///
 /// One read, and "there is no such ref" for a file that is not there: a look
 /// followed by a read is two answers about two moments, and a ref another client
-/// deletes between them - Foundry deletes a branch after every merge - would turn
+/// deletes between them - Fornax deletes a branch after every merge - would turn
 /// the second one into a failed read. [`refs_under`] makes the same judgement for
 /// a ref that goes away while a listing walks the tree; this is the single-ref
 /// form of it, so a caller reads a ref once and gets an answer either way.
@@ -677,7 +677,7 @@ mod tests {
 
     /// A ref is one read, and a file that is not there is "there is no such ref".
     /// A look followed by a read would be two answers about two moments, and the
-    /// refs tree is exactly where another client deletes a branch (Foundry does it
+    /// refs tree is exactly where another client deletes a branch (Fornax does it
     /// after every merge).
     #[test]
     fn a_ref_that_is_not_there_is_answered_as_no_ref() {

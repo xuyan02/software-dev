@@ -15,11 +15,11 @@
 # would silently narrow the ones it accepts to this account.
 #
 # Only the service account is exposed. Each authorized key is limited to one
-# repository by foundry-arche-authorized-keys and foundry-arche-stdio.
+# repository by fornax-arche-authorized-keys and fornax-arche-stdio.
 
-Match User foundry-arche
+Match User fornax-arche
     # %t and %k are the key algorithm and blob, the two halves of a key line.
-    AuthorizedKeysCommand /usr/local/bin/foundry-arche-authorized-keys %u %t %k
+    AuthorizedKeysCommand /usr/local/bin/fornax-arche-authorized-keys %u %t %k
     AuthorizedKeysCommandUser nobody
     PasswordAuthentication no
     PermitTTY no
@@ -29,5 +29,5 @@ Match User foundry-arche
     PermitUserEnvironment no
     # The per-key command in authorized_keys is the forced command.
     # Do not set ForceCommand here: it would override the per-repository
-    # command emitted by foundry-arche-authorized-keys.
+    # command emitted by fornax-arche-authorized-keys.
 Match all

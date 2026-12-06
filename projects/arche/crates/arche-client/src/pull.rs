@@ -186,7 +186,7 @@ pub fn pull(repo: &Repository, rebase: bool, manual: bool) -> Result<PullOutcome
 ///
 /// "The remote does not have this branch" is an answer, not a failed read: the
 /// fetch drops the remote-tracking ref of every branch the remote's ref listing no
-/// longer names (`prune_remote_refs`), because Foundry deletes a branch after
+/// longer names (`prune_remote_refs`), because Fornax deletes a branch after
 /// every merge, so a `pull --discard` on such a branch finds no
 /// `refs/remotes/origin/<branch>` at all. There is then no remote state to discard
 /// the local branch for - the branch exists only here - so nothing is moved, and the

@@ -5,10 +5,10 @@
 > 这份草案描述的能力已经以另一套形态实现，本文的实现细节不再与代码同步：
 >
 > - 设计对象、版本与评审：`projects/arche/docs/design.md`；
-> - 「拉取源码 → 逐文件阅读并产出总结 → 写入设计空间」这条链路：Foundry 的 code summary 工作流
->   （`projects/foundry/crates/agent-runtime/src/codesummary.rs`、`prompts/code-summary/*`、
+> - 「拉取源码 → 逐文件阅读并产出总结 → 写入设计空间」这条链路：Fornax 的 code summary 工作流
+>   （`projects/fornax/crates/agent-runtime/src/codesummary.rs`、`prompts/code-summary/*`、
 >   `skills/code-summary.md`）；
-> - 内置的生命周期流程（谁在什么时候总结、评审、合入）：`projects/foundry/docs/domain/builtin-workflows.md`。
+> - 内置的生命周期流程（谁在什么时候总结、评审、合入）：`projects/fornax/docs/domain/builtin-workflows.md`。
 >
 > `projects/code-reader-agent/` 下没有 `Cargo.toml`、没有 `src/`，也没有任何入口能运行本文描述的东西。
 > 因此本文**不再按现行接口修订**：`graph-agent`、`linux-capsule`、Arche 的接口变化不会再回写到下面。

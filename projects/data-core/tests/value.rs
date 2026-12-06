@@ -67,7 +67,7 @@ fn accessors_are_value_based() {
 
 #[test]
 fn reads_nested_object_fields() {
-    let name = Value::string("foundry");
+    let name = Value::string("fornax");
 
     let mut project = Object::new();
     project.set("name", name);
@@ -78,7 +78,7 @@ fn reads_nested_object_fields() {
     let root = Value::object(root);
 
     let path = Path::parse("project.name").unwrap();
-    assert_eq!(root.get(&path).unwrap().as_str(), Some("foundry"));
+    assert_eq!(root.get(&path).unwrap().as_str(), Some("fornax"));
 }
 
 #[test]
@@ -104,7 +104,7 @@ fn round_trips_json() {
         "status": "failed",
         "count": 3,
         "items": [1, 2, 3],
-        "project": {"name": "foundry"}
+        "project": {"name": "fornax"}
     });
 
     let value = Value::from_json(&input).unwrap();
