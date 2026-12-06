@@ -302,11 +302,14 @@ fn backend(error: sqlx::Error) -> RepoError {
 ///   repeated key; the service layer answers 409.
 /// - 23503 (foreign key violation) -> `RepoError::NotFound`, the memory adapter's answer for a
 ///   write that names a row that is not there (a project, task, comment or author). A `Backend`
-///   here would have been a 500 for a request the other adapter rejects as a 404.
-///   `task_links.task_id` is the one foreign key the memory adapter does not re-check yet
-///   (Issue 01a247b4-5c1d-755e-987d-f5f91b8018d3), so a link naming a missing task is
-///   `NotFound` here while that adapter still stores it; mapping it here at least keeps the
-///   write from being a 500, and the gap closes when the other check lands.
+///   here would have been a 500 for a request the other adapter rejects as a 404. Two known
+///   exceptions are foreign keys the memory adapter does not re-check yet: `task_links.task_id`
+///   (Issue 01a247b4-5c1d-755e-987d-f5f91b8018d3) and
+///   `code_comments.resolved_by`/`closed_by`, so a link or a state change naming a missing row
+///   is `NotFound` here while that adapter still stores it; mapping them here at least keeps
+///   the write from being a 500, and the gap closes when those checks land.
+///   `project_members.account_id` is outside this mapping altogether: `insert_members` keeps
+///   `backend()` (see its note).
 /// - 23514 (check violation) -> `RepoError::Invalid`, the memory adapter's answer for a value the
 ///   schema refuses (`file_quality_scores.level` outside 1..=4). The constraint name travels in
 ///   the message when Postgres reports one, the way `Duplicate` already carries it.

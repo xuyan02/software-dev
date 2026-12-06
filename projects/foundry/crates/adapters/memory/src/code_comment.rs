@@ -210,6 +210,10 @@ impl CodeCommentRepository for InMemoryStore {
         Ok(true)
     }
 
+    /// `resolved_by` and `closed_by` are `references accounts (id)` in Postgres, where
+    /// `map_write_error` answers a missing account as `RepoError::NotFound`; this store records
+    /// the actor id it is given instead. The crate contract lists this foreign key among the
+    /// ones this adapter does not re-check yet.
     async fn save_state(
         &self,
         id: Uuid,

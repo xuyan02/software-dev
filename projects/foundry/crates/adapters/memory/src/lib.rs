@@ -34,10 +34,14 @@
 //! `RepoError::Invalid` when the comment and the thread it names disagree, rather than the
 //! `NotFound` a foreign key would give. `RepoError::NotFound` and `RepoError::Invalid` are the
 //! Postgres adapter's answers too: `map_write_error` maps SQLSTATE 23503 (foreign key) and
-//! 23514 (check) to them, so the same write reaches the caller as 404/409 on both backends
-//! instead of a 500 on one. `task_links.task_id` is the exception: this store does not re-check
-//! that reference yet, so the same link is stored here and refused as `NotFound` by Postgres
-//! (Issue 01a247b4-5c1d-755e-987d-f5f91b8018d3).
+//! 23514 (check) to them, so on the write paths listed above the same write reaches the caller
+//! as 404/409 on both backends instead of a 500 on one. Three known foreign keys stay outside
+//! that agreement because this store does not re-check them: `task_links.task_id`, where a link
+//! naming a missing task is stored here and refused as `NotFound` by Postgres (Issue
+//! 01a247b4-5c1d-755e-987d-f5f91b8018d3); `project_members.account_id`, where this store keeps
+//! the member and Postgres deliberately answers `Backend` (see its `insert_members` note); and
+//! `code_comments.resolved_by`/`closed_by`, where `save_state` records a missing actor while
+//! Postgres answers `NotFound` (see its note).
 
 use foundry_domain::{Account, Issue, Project, ProjectQuality, ProjectQualityHistory, Session};
 use std::collections::HashMap;
