@@ -8,6 +8,14 @@ use arche_core::listing::relative_record;
 use arche_core::pack::{PackKind, PackRecord, PushBundle, RefCommand};
 use arche_core::{CommitHash, Hash32, Repository, SymbolHash};
 
+use crate::local::LocalCopy;
+use crate::local::repack_quiet;
+use crate::progress::Progress;
+use crate::transport::http::http_push;
+use crate::transport::is_http;
+use crate::transport::is_ssh;
+use crate::transport::ssh::ssh_push;
+
 pub fn push(repo: &Repository, force: bool) -> Result<()> {
     // The bundle upload and the remote's merge can be silent for longer than the idle
     // timeout, and a push that is killed mid-flight leaves the remote to expire the
@@ -268,15 +276,6 @@ fn record_pushed_branch_locked(repo: &Repository, branch: &str, tip: CommitHash)
     repo.set_ref(&format!("refs/remotes/origin/{branch}"), tip)
 }
 
-use crate::local::LocalCopy;
-use crate::local::repack_quiet;
-use crate::transport::http::http_push;
-use crate::transport::is_http;
-use crate::transport::is_ssh;
-use crate::transport::ssh::ssh_push;
-
-use crate::progress::Progress;
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -410,7 +409,7 @@ mod tests {
         let remotes = repo.lock_remote_refs().unwrap();
         let (done, finished) = mpsc::channel();
         let writer = repo.clone();
-        let push = std::thread::spawn(move || {
+        let recorder = std::thread::spawn(move || {
             let result = record_pushed_branch(&writer, "code/task", head);
             done.send(()).unwrap();
             result
@@ -423,7 +422,7 @@ mod tests {
         finished
             .recv_timeout(Duration::from_secs(30))
             .expect("the pushed tip was never recorded once the lock was released");
-        push.join().unwrap().unwrap();
+        recorder.join().unwrap().unwrap();
         assert_eq!(
             repo.ref_hash("refs/remotes/origin/code/task").unwrap(),
             Some(head),

@@ -11,18 +11,27 @@ use arche_core::pack::PackKind;
 use arche_core::protocol::{read_ref_file, validate_branch_name};
 use arche_core::repo::{ARCHE_DIR, DEFAULT_BRANCH};
 
+use crate::fetch::complete_every_branch;
+use crate::local::LocalCopy;
+use crate::local::repack_quiet;
+use crate::progress::Progress;
+use crate::transport::http::http_fetch;
+use crate::transport::is_http;
+use crate::transport::is_ssh;
+use crate::transport::ssh::ssh_fetch;
+
 /// The directory a clone creates, while the clone may still fail.
 ///
-/// A clone's first action is [`Repository::clone_claiming`], which makes `.arche` under
-/// an initialisation's claim and takes the clone's own lease on it
-/// ([`CloneLease`]); the transfer, the branches it completes and the branches it points
-/// all follow that call and can fail. Every one of those errors asks the caller to run
-/// the clone again, and a rerun only works in a directory that holds no repository:
-/// `init` answers `.arche already exists`, and the leftover opens as a repository
+/// A clone's first action is [`Repository::clone_claiming`], which makes `.arche` under an
+/// initialisation's claim and takes the clone's own lease on it
+/// ([`arche_core::CloneLease`]); the transfer, the branches it completes and the branches it
+/// points all follow that call and can fail. Every one of those errors asks the caller to run
+/// the clone again, and a rerun only works in a directory that holds no repository: `init`
+/// answers `.arche already exists`, and the leftover opens as a repository
 /// ([`Repository::open`]), so nothing but the clone's lease tells it apart from a clone
 /// that finished. What a clone that returns an error created is therefore taken back -
 /// and what a clone that was killed created is taken back by the rerun, which finds the
-/// lease free and reads the directory as that clone's leftover ([`CloneLease`]).
+/// lease free and reads the directory as that clone's leftover ([`arche_core::CloneLease`]).
 ///
 /// What it created is what it made itself, told by the two steps that make it: the
 /// root ([`Self::claim_root`]) and the claim on `.arche` ([`Self::claimed`]), each of
@@ -219,7 +228,7 @@ pub fn clone_from(
         let cloned = Repository::open(&path)?;
         // The repository it published is the one that stays: the lease says the clone
         // finished before it is taken down, so no rerun reads this directory as the
-        // leftover of a clone that was killed ([`CloneLease::finish`]).
+        // leftover of a clone that was killed ([`arche_core::CloneLease::finish`]).
         lease.finish();
         created.keep();
         return Ok(cloned);
@@ -280,15 +289,6 @@ pub fn clone_from(
     created.keep();
     Ok(cloned)
 }
-
-use crate::fetch::complete_every_branch;
-use crate::local::LocalCopy;
-use crate::local::repack_quiet;
-use crate::progress::Progress;
-use crate::transport::http::http_fetch;
-use crate::transport::is_http;
-use crate::transport::is_ssh;
-use crate::transport::ssh::ssh_fetch;
 
 /// The branch a clone that was not told one is built around.
 ///

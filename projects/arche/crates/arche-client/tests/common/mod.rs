@@ -137,9 +137,6 @@ pub fn open_with_remote(root: &std::path::Path, url: &str) -> Repository {
     Repository::open(root).unwrap()
 }
 
-/// The maintenance lock is what a collection pass queues on, so it may only
-/// cover the local work that has to stay together - never a transfer whose
-/// duration the remote decides. A fetch stalled in a read must not stop `gc`.
 /// The names of a listing, as one owned sequence.
 ///
 /// A listing is served page by page from one shared answer
@@ -884,12 +881,6 @@ pub fn vanishing_remote(refs: String) -> (SocketAddr, Arc<AtomicUsize>) {
         }
     });
     (address, listings)
-}
-
-pub fn open_pulling(root: &std::path::Path, url: &str) -> Repository {
-    let repo = Repository::init(root).unwrap();
-    repo.set_remote(url).unwrap();
-    Repository::open(root).unwrap()
 }
 
 /// A remote whose listing names one pack, and that serves that pack.

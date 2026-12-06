@@ -10,6 +10,23 @@ use arche_core::repo::TRANSFER_SESSION_PREFIX;
 use arche_core::util::{FileLock, Lease};
 use arche_core::{CommitHash, Repository};
 
+use crate::local::LocalCopy;
+use crate::local::repack_quiet;
+use crate::progress::Progress;
+use crate::transport::Failure;
+use crate::transport::RecordListing;
+use crate::transport::Transport;
+use crate::transport::count_listing_page;
+use crate::transport::extend_pending;
+use crate::transport::http::http_fetch;
+use crate::transport::is_http;
+use crate::transport::is_ssh;
+use crate::transport::listed_record_paths;
+use crate::transport::listed_tip;
+use crate::transport::next_listing_cursor;
+use crate::transport::retry_while_busy;
+use crate::transport::ssh::ssh_fetch;
+
 pub(crate) struct FetchTransfer {
     pub(crate) source: Option<String>,
     downloaded: bool,
@@ -774,6 +791,14 @@ fn names_gone(repo: &Repository, branch: Option<&str>, missing: &HashSet<String>
     )
 }
 
+/// Read the remote's listing and carry it, choosing the transport by the remote's URL.
+///
+/// `branch` is what a caller that reads one ref asks for: only that branch's records are
+/// carried, and the ref listing is scoped to it (see [`transfer_carrying`]). `None` is a
+/// whole-repository transfer - what [`fetch`] and [`clone_from`] run - and carries every
+/// branch the remote names. The transport is picked by the URL alone: `http(s)` is
+/// [`http_fetch`], an `ssh` URL is [`ssh_fetch`], and anything else is a path on this
+/// machine, which is the same-host copy ([`LocalCopy`]) rather than a network transfer.
 fn fetch_branches(repo: &Repository, branch: Option<&str>) -> Result<FetchTransfer> {
     let remote_url = repo.remote_url().context("no remote configured")?;
     let transfer = if is_http(remote_url) {
@@ -835,6 +860,13 @@ fn fetch_branches(repo: &Repository, branch: Option<&str>) -> Result<FetchTransf
     Ok(transfer)
 }
 
+/// Whether this transfer's ref listing is an answer about `branch`.
+///
+/// `None` - a transfer that reads every record - is always `true`: there is no one branch
+/// being judged, so a listing that does not name a particular one says nothing about what to
+/// carry. With a branch, the answer is whether the listing names it, which is the question
+/// [`fetch_over`] asks before it carries anything: a branch the remote does not name has no
+/// records here to take.
 pub(crate) fn branch_named_by_the_remote(
     branch: Option<&str>,
     refs: &[(String, CommitHash)],
@@ -1373,23 +1405,6 @@ fn refs_under_lock(
         Ok((held, refs))
     })
 }
-
-use crate::local::LocalCopy;
-use crate::local::repack_quiet;
-use crate::progress::Progress;
-use crate::transport::Failure;
-use crate::transport::RecordListing;
-use crate::transport::Transport;
-use crate::transport::count_listing_page;
-use crate::transport::extend_pending;
-use crate::transport::http::http_fetch;
-use crate::transport::is_http;
-use crate::transport::is_ssh;
-use crate::transport::listed_record_paths;
-use crate::transport::listed_tip;
-use crate::transport::next_listing_cursor;
-use crate::transport::retry_while_busy;
-use crate::transport::ssh::ssh_fetch;
 
 #[cfg(test)]
 mod tests {
