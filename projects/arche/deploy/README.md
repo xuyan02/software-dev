@@ -43,7 +43,7 @@ sudo projects/arche/deploy/install.sh target/release/arche "$HOME/.fornax/arche"
 发行版默认不带 `sshd_config.d`）。两条部署里保证它存在的是不同的那一方：`install-sshd.sh` 在写之前
 自己用 `install -d -m 0755` 把它建出来（这个路径存在但不是目录时点名拒绝，退出码 65，不会把文件
 写穿过去），因为「sshd 不读这个文件」而撤销 drop-in 时把本次建的目录一并删掉，宿主保持原样；
-`install.sh` **不**碰这个目录（它的 `config_dir` 是 `/etc/arche`，`/etc/ssh/sshd_config.d` 在它那里
+`install.sh` **不**碰这个目录（它的 `arche_config_dir` 是 `/etc/arche`，`/etc/ssh/sshd_config.d` 在它那里
 只用于扫描已装配置和打印提示），所以 standalone 部署那一步的写入命令自己带 `-D`（`-D` 把缺失的
 目录按 0755 建出来，与 sshd 自己的目录一致；不带 `-D` 的 `install -m 0644` 会以
 `cannot create regular file ...: No such file or directory` 结束、什么都没装，而且这条 shell 错误

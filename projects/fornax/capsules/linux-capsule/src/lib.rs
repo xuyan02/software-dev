@@ -21,8 +21,12 @@ use serde::{Deserialize, Serialize};
 const DEFAULT_IMAGE: &str = "localhost/linux-capsule:1";
 /// Default Podman network created by `install.sh`.
 const DEFAULT_NETWORK: &str = "linux-capsule";
-/// How often a desktop capsule retries the port probe + `podman start` pair when
-/// the host port it picked is taken before podman binds it.
+/// How many hex characters of a UUID a container name keeps. 12 hex digits (48 bits) keeps
+/// concurrent capsules on one host apart and stays readable in `podman ps`.
+const ID_LEN: usize = 12;
+/// How many times a desktop capsule tries the port probe + `podman start` pair when the
+/// host port it picked is taken before podman binds it. This counts attempts, not retries:
+/// 3 means the first attempt plus 2 retries.
 const PORT_ATTEMPTS: u32 = 3;
 
 #[derive(Debug, thiserror::Error)]
@@ -49,6 +53,12 @@ pub enum Error {
 
 pub type Result<T> = std::result::Result<T, Error>;
 
+/// The desktop resolution the capsule runs at, as `WIDTHxHEIGHTxDEPTH` for Xvfb.
+///
+/// This is the local spec, not the wire payload: the sidecar's `/api/info` answer is
+/// `sidecar_client::ScreenInfo` (width/height plus the display name, no depth). `Input`
+/// coordinates use the same pixel grid as [`LinuxCapsule::screenshot`], so a wrong depth or
+/// size shows up as misaligned clicks rather than as an error.
 #[derive(Debug, Clone, Copy)]
 pub struct Screen {
     pub width: u16,
@@ -144,7 +154,8 @@ impl LinuxCapsuleMode {
     }
 }
 
-/// A host directory mounted into the capsule.
+/// A host path mounted into the capsule. Created by [`LinuxCapsuleSpec::with_volume`] or by
+/// the `*_workspace*` constructors, which are simply `with_volume(workspace, "/home")`.
 #[derive(Debug, Clone)]
 struct VolumeMount {
     host: std::path::PathBuf,
@@ -178,13 +189,26 @@ pub struct LinuxCapsuleSpec {
 
 /// The container environment this library sets itself. `build_create_args` appends the
 /// caller's `spec.env` *after* these, and podman takes the last `-e` for a repeated key, so
-/// any key in this list would let a caller overwrite what the library relies on: the mode,
-/// the sidecar token the host uses to authenticate, the screen size `Input` coordinates are
-/// derived from, and the X display both the entrypoint and the sidecar read.
+/// any key in this list would let a caller overwrite what the library relies on:
+///
+/// - `LINUX_CAPSULE_MODE`, `DISPLAY` and `LINUX_CAPSULE_SCREEN`: the mode and the X display
+///   the entrypoint and the sidecar read, and the screen size `Input` coordinates are
+///   derived from;
+/// - `LINUX_CAPSULE_TOKEN`: the sidecar bearer token the host authenticates with;
+/// - `LINUX_CAPSULE_STARTUP_TIMEOUT`: the budget the entrypoint waits for the X socket
+///   with, which has to stay equal to `spec.startup_timeout` (`build_create_args` writes
+///   it, `create` waits with the same value);
+/// - `LINUX_CAPSULE_ADDR`: the address the sidecar binds. Overriding it to `127.0.0.1:...`
+///   makes the sidecar unreachable through the forward the host publishes;
+/// - `LINUX_CAPSULE_ALLOW_ANONYMOUS`: turns the sidecar's token check off. A caller must
+///   not be able to weaken the capsule's only credential.
 const RESERVED_ENV_KEYS: &[&str] = &[
     "LINUX_CAPSULE_MODE",
     "LINUX_CAPSULE_TOKEN",
     "LINUX_CAPSULE_SCREEN",
+    "LINUX_CAPSULE_STARTUP_TIMEOUT",
+    "LINUX_CAPSULE_ADDR",
+    "LINUX_CAPSULE_ALLOW_ANONYMOUS",
     "DISPLAY",
 ];
 
@@ -252,45 +276,55 @@ impl Screen {
     }
 }
 
-/// The fields `desktop()` / `headless()` keep at their defaults. They are reachable only
-/// through this type: without a public constructor the `files` / `setup` / `ports` / `env` /
-/// `screen` / `settle` paths existed in `create()` but no caller could ever set them.
+// `LinuxCapsuleSpec` is a public struct with public fields and a `Default`; the setters
+// below mirror those fields so a spec can be written as one chain. `desktop()` / `headless()`
+// use `LinuxCapsuleSpec::default()` and only override `mode` and `app`.
 impl LinuxCapsuleSpec {
+    /// Switch between desktop (Xvfb + sidecar) and headless (no X) mode.
     pub fn with_mode(mut self, mode: LinuxCapsuleMode) -> Self {
         self.mode = mode;
         self
     }
 
+    /// Use another image tag than `DEFAULT_IMAGE` (`install.sh --image <tag>`).
     pub fn with_image(mut self, image: impl Into<String>) -> Self {
         self.image = image.into();
         self
     }
 
+    /// Join another Podman network than `DEFAULT_NETWORK`. This only sets the name;
+    /// [`NetworkSpec::host_access`] has to be assigned on the field.
     pub fn with_network(mut self, name: impl Into<String>) -> Self {
         self.network.name = name.into();
         self
     }
 
+    /// Command the container runs (`sleep infinity` when empty).
     pub fn with_app(mut self, app: Vec<String>) -> Self {
         self.app = app;
         self
     }
 
+    /// Add one container environment variable. Keys in `RESERVED_ENV_KEYS` are refused by
+    /// `validate` (see [`LinuxCapsule::create_with_spec`]).
     pub fn with_env(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
         self.env.push((key.into(), value.into()));
         self
     }
 
+    /// Add one file written into the private session directory and mounted at `/config`.
     pub fn with_file(mut self, file: FileSpec) -> Self {
         self.files.push(file);
         self
     }
 
+    /// Set the desktop resolution (desktop mode only).
     pub fn with_screen(mut self, screen: Screen) -> Self {
         self.screen = screen;
         self
     }
 
+    /// Publish one more `127.0.0.1:<host>` port to `<container>`.
     pub fn with_port(mut self, port: PortSpec) -> Self {
         self.ports.push(port);
         self
@@ -302,16 +336,21 @@ impl LinuxCapsuleSpec {
         self
     }
 
+    /// How long `create` (and the container's entrypoint) may take to become ready; this
+    /// value is also handed to the container as `LINUX_CAPSULE_STARTUP_TIMEOUT`.
     pub fn with_startup_timeout(mut self, timeout: Duration) -> Self {
         self.startup_timeout = timeout;
         self
     }
 
+    /// Extra time to let the application map its first window after the sidecar and setup
+    /// are ready (see the field docs).
     pub fn with_settle(mut self, settle: Duration) -> Self {
         self.settle = settle;
         self
     }
 
+    /// Extra Podman labels, written as `--label key=value` and used for lifecycle cleanup.
     pub fn with_labels(mut self, labels: Vec<(String, String)>) -> Self {
         self.labels = labels;
         self
@@ -402,6 +441,10 @@ fn default_button() -> u8 {
     1
 }
 
+/// Result of [`LinuxCapsule::exec`]: the exit status and the raw stdout/stderr bytes.
+///
+/// `status` is `None` when the process was killed by a signal; [`Self::success`] is only
+/// true for exit code 0.
 #[derive(Debug, Clone)]
 pub struct ExecOutput {
     pub status: Option<i32>,
@@ -423,6 +466,9 @@ impl ExecOutput {
     }
 }
 
+/// A running capsule. Created with [`LinuxCapsule::desktop`], [`LinuxCapsule::headless`],
+/// their `*_with_image*` variants, or [`LinuxCapsule::create_with_spec`]; always call
+/// [`LinuxCapsule::close`] (or drop it) to stop and remove the container.
 pub struct LinuxCapsule {
     name: String,
     podman: podman::Podman,
@@ -466,6 +512,11 @@ impl LinuxCapsule {
     /// Headless capsule using a specific base image with a persistent host
     /// directory mounted at `/home`. The directory is created if missing and
     /// survives container replacement.
+    ///
+    /// This is the shorthand for
+    /// `LinuxCapsuleSpec::default().with_volume(workspace, "/home")` in headless mode.
+    /// `workspace` is not a fixed path: `with_volume` can mount the same host directory
+    /// anywhere.
     pub async fn headless_with_image_and_workspace(
         image: impl Into<String>,
         workspace: impl Into<std::path::PathBuf>,
@@ -473,7 +524,8 @@ impl LinuxCapsule {
         Self::headless_with_image_workspace_and_labels(image, workspace, Vec::new()).await
     }
 
-    /// Headless capsule with a persistent `/home` directory and extra labels.
+    /// Headless capsule with a persistent `/home` directory (a `with_volume(workspace,
+    /// "/home")` mount) and extra labels.
     pub async fn headless_with_image_workspace_and_labels(
         image: impl Into<String>,
         workspace: impl Into<std::path::PathBuf>,
@@ -510,8 +562,9 @@ impl LinuxCapsule {
         .await
     }
 
-    /// Desktop capsule with a persistent `/home` directory and extra labels.
-    /// Screenshot and input are available through the desktop sidecar.
+    /// Desktop capsule with a persistent `/home` directory (a `with_volume(workspace,
+    /// "/home")` mount) and extra labels. Screenshot and input are available through the
+    /// desktop sidecar.
     pub async fn desktop_with_image_workspace_and_labels(
         image: impl Into<String>,
         workspace: impl Into<std::path::PathBuf>,
@@ -566,7 +619,8 @@ impl LinuxCapsule {
         Self::create(spec).await
     }
 
-    /// On failure every partial resource is removed before the error returns.
+    // The `create` path behind the public constructors: validate, ensure network/image,
+    // materialise the session directory, retry a lost host port, then wait for readiness.
     async fn create(spec: LinuxCapsuleSpec) -> Result<Self> {
         spec.validate()?;
         let podman = podman::Podman::discover()?;
@@ -593,7 +647,7 @@ impl LinuxCapsule {
         }
 
         let id = uuid::Uuid::new_v4().simple().to_string();
-        let name = format!("linux-capsule-{}", &id[..12]);
+        let name = format!("linux-capsule-{}", &id[..ID_LEN]);
         let token = uuid::Uuid::new_v4().simple().to_string();
         let session_dir = std::env::temp_dir().join(format!("linux-capsule-{id}"));
         tokio::fs::create_dir_all(&session_dir).await?;
@@ -740,6 +794,8 @@ impl LinuxCapsule {
         &self.name
     }
 
+    /// PNG bytes of the current desktop. Desktop mode only: a headless capsule returns
+    /// [`Error::NoDesktop`].
     pub async fn screenshot(&self) -> Result<Vec<u8>> {
         self.sidecar
             .as_ref()
@@ -774,6 +830,11 @@ impl LinuxCapsule {
             .await
     }
 
+    /// Copy one host file or directory (`local`) into the container at `container_path`.
+    ///
+    /// `podman cp` semantics apply: `container_path` is the destination path itself, and a
+    /// directory has to exist or be created by the copy. A non-UTF-8 `local` path is
+    /// rejected with [`Error::InvalidRequest`].
     pub async fn upload(&self, local: &Path, container_path: &str) -> Result<()> {
         let source = local
             .to_str()
@@ -782,6 +843,10 @@ impl LinuxCapsule {
         self.podman.copy(source, &destination).await
     }
 
+    /// Copy `container_path` out of the container to `local`.
+    ///
+    /// `local` is the destination path (not a directory to place the file in); the same
+    /// non-UTF-8 rule as [`Self::upload`] applies.
     pub async fn download(&self, container_path: &str, local: &Path) -> Result<()> {
         let destination = local
             .to_str()
@@ -1013,6 +1078,18 @@ mod tests {
             .validate()
             .expect_err("DISPLAY is set by the capsule");
         assert!(error.to_string().contains("DISPLAY"));
+        for key in [
+            "LINUX_CAPSULE_STARTUP_TIMEOUT",
+            "LINUX_CAPSULE_ADDR",
+            "LINUX_CAPSULE_ALLOW_ANONYMOUS",
+            "linux_capsule_startup_timeout",
+        ] {
+            let error = LinuxCapsuleSpec::default()
+                .with_env(key, "1")
+                .validate()
+                .expect_err("a key the capsule sets itself must be refused");
+            assert!(error.to_string().contains("set by the capsule"), "{error}");
+        }
         assert!(LinuxCapsuleSpec::default()
             .with_env("APP_MODE", "test")
             .validate()
@@ -1138,6 +1215,36 @@ mod tests {
         assert!(!joined.contains("8099"));
         assert!(!joined.contains("--env-file"), "{joined}");
         assert_eq!(args.last().unwrap(), "infinity");
+    }
+
+    /// The Containerfile's dependency-cache layer writes placeholder sources for every
+    /// `[[bin]]` in the manifest before it builds: a declared bin without a placeholder
+    /// makes `cargo build` fail while it parses the manifest, so `podman build` died in
+    /// its first `RUN` and `install.sh` had no working build path. This is the check that
+    /// does not need podman.
+    #[test]
+    fn containerfile_has_a_placeholder_for_every_bin() {
+        let manifest = include_str!("../Cargo.toml");
+        let containerfile = include_str!("../images/linux-capsule/Containerfile");
+        let mut bins = Vec::new();
+        for line in manifest.lines() {
+            if let Some(path) = line.trim().strip_prefix("path = ") {
+                if let Some(path) = path.trim().strip_prefix('"') {
+                    if let Some(path) = path.strip_suffix('"') {
+                        if path.starts_with("src/bin/") {
+                            bins.push(path.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        assert!(!bins.is_empty(), "no [[bin]] path found in Cargo.toml");
+        for bin in bins {
+            assert!(
+                containerfile.contains(&bin),
+                "Containerfile placeholder layer does not create {bin}: {containerfile}"
+            );
+        }
     }
 
     #[test]

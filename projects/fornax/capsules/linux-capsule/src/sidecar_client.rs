@@ -1,12 +1,17 @@
 use crate::{Error, Input, Result};
 use std::time::{Duration, Instant};
 
-/// What the sidecar's X server is showing: the geometry a caller needs to reason
-/// about the screenshots it takes (`Input` events use the same coordinates).
+/// The `/api/info` payload: what the sidecar's X server is showing, i.e. the geometry a
+/// caller needs to reason about the screenshots it takes (`Input` events use the same
+/// coordinates).
+///
+/// This is the wire contract, and it is also the name and field types the container-side
+/// type uses (`src/bin/sidecar.rs`). It is **not** `crate::Screen`: that one is the local
+/// spec a caller passes in and also carries the colour depth.
 #[derive(Debug, Clone, serde::Deserialize)]
 pub struct ScreenInfo {
-    pub width: u32,
-    pub height: u32,
+    pub width: u16,
+    pub height: u16,
     pub display: String,
 }
 

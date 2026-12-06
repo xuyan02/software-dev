@@ -20,6 +20,10 @@ const ADB_PORT: u16 = 5555;
 const BOOT_TIMEOUT: Duration = Duration::from_secs(300);
 /// Host port collisions are retried: the free-port probe and podman's bind are not atomic.
 const PORT_ATTEMPTS: u8 = 3;
+/// How many hex characters of a UUID a container name and an owner token keep. 12 hex
+/// digits (48 bits) keeps concurrent capsules on one host apart and stays readable in
+/// `podman ps` and in the labels.
+const ID_LEN: usize = 12;
 /// The label every container this crate creates carries, whose value is `true`.
 /// `Podman::managed_containers` reads it back to reclaim capsules an earlier run left
 /// running.
@@ -44,12 +48,12 @@ fn live_tokens() -> &'static Mutex<HashSet<String>> {
 }
 
 fn new_owner() -> String {
-    let token = uuid::Uuid::new_v4().simple().to_string();
-    let token = token[..12].to_string();
+    let id = uuid::Uuid::new_v4().simple().to_string();
+    let token = &id[..ID_LEN];
     live_tokens()
         .lock()
         .expect("lock poisoned")
-        .insert(token.clone());
+        .insert(token.to_string());
     format!("{}:{token}", std::process::id())
 }
 
@@ -192,7 +196,7 @@ impl AndroidCapsule {
         let mut last_error = None;
         for _ in 0..PORT_ATTEMPTS {
             let id = uuid::Uuid::new_v4().simple().to_string();
-            let name = format!("android-capsule-{}", &id[..12]);
+            let name = format!("android-capsule-{}", &id[..ID_LEN]);
             let port = free_port()?;
             let owner = new_owner();
             let args = build_create_args(&name, image, port, &owner);

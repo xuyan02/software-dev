@@ -32,7 +32,8 @@
 
 - **Desktop**：Xvfb + openbox + GUI 应用，截图/鼠标/键盘；
 - **Headless**：不启动 X，只运行命令，支持 `exec`、上传/下载、网络；
-- 两种模式都支持可写文件系统；镜像、网络和资源使用固定默认值。
+- 两种模式都支持可写文件系统；镜像、网络、端口、屏幕、文件注入和 setup 走
+  `LinuxCapsule::create_with_spec(spec)`（`desktop()` / `headless()` 使用默认值），只有资源限额固定。
 
 详见 [`linux-capsule/README.md`](linux-capsule/README.md)。
 
@@ -65,7 +66,7 @@
 
 不同 Capsule 项目之间只约定行为和命名，不共享实现：
 
-- 每个项目有自己的创建入口（LinuxCapsule: `desktop()` / `headless()`；BrowserCapsule: `create()`；AndroidCapsule: `create()`）；
+- 每个项目有自己的创建入口（LinuxCapsule: `desktop()` / `headless()` / `create_with_spec(spec)`；BrowserCapsule: `create()` / `create_with_image(tag)`；AndroidCapsule: `create()` / `create_with_image(tag)`）；
 - 公共生命周期：`close()`；
 - LinuxCapsule 额外提供 `exec`、`upload`、`download`；
 - BrowserCapsule 提供 `navigate`、`screenshot`、`input`，不提供 shell 和文件传输；

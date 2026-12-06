@@ -37,9 +37,17 @@ Environment:
 EOF
 }
 
+require_value() {
+    if [[ $# -lt 2 || -z "${2:-}" ]]; then
+        echo "option $1 requires a value" >&2
+        usage >&2
+        exit 2
+    fi
+}
+
 while [[ $# -gt 0 ]]; do
     case "$1" in
-        --image) IMAGE="$2"; shift 2 ;;
+        --image) require_value "$@"; IMAGE="$2"; shift 2 ;;
         --rebuild) REBUILD=1; shift ;;
         --skip-packages) SKIP_PACKAGES=1; shift ;;
         --skip-image) SKIP_IMAGE=1; shift ;;
@@ -223,8 +231,11 @@ if [[ "$SKIP_SMOKE" -eq 0 ]]; then
         # to either side let the test pass against an approximation of the delivered path. The
         # repo gate (`scripts/check-all.sh`, the CI `standalone` job) never runs podman, so this is
         # the only place the image is really started; it has to be the real path.
-        echo "==> smoke test: cargo run --bin androidcapsule -- demo (boot can take 1-3 minutes)"
-        if ! cargo run --quiet --bin androidcapsule -- demo; then
+        # `--image "$IMAGE"` is the whole point: the demo has to start the tag this run built,
+        # otherwise `./install.sh --image <tag>` fails on a clean host (the default tag is
+        # missing) or silently verifies an old default-tag image.
+        echo "==> smoke test: cargo run --bin androidcapsule -- demo --image $IMAGE (boot can take 1-3 minutes)"
+        if ! cargo run --quiet --bin androidcapsule -- demo --image "$IMAGE"; then
             echo "==> smoke test failed" >&2
             exit 1
         fi
@@ -242,20 +253,23 @@ cat <<EOF
 
 Next steps:
   cargo run --bin androidcapsule -- demo
+  cargo run --bin androidcapsule -- demo --image "$IMAGE"    # this image tag
 
 The demo creates the emulator, saves a screenshot named
 android-capsule-before-<pid>-<nanos>.png, launches the Settings app, saves one
 named android-capsule-after-<pid>-<nanos>.png, and removes the container. Both
 land in the OS temp directory unless --out-dir names another one, and neither
 overwrites an existing file. The library entry point is
-android_capsule::AndroidCapsule::create.
+android_capsule::AndroidCapsule::create; `demo --image <tag>` and
+create_with_image(<tag>) use the tag built by this run.
 
 EOF
 if [[ "$IMAGE" != "localhost/android-capsule:1" ]]; then
     cat <<EOF
 This run built the image tag $IMAGE, not the library default
 localhost/android-capsule:1. Start the capsule from that tag with
-android_capsule::AndroidCapsule::create_with_image("$IMAGE") - create() uses the
+  cargo run --bin androidcapsule -- demo --image "$IMAGE"
+or android_capsule::AndroidCapsule::create_with_image("$IMAGE") - create() uses the
 default tag and will report the image as missing.
 EOF
 fi

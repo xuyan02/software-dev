@@ -49,8 +49,10 @@ deploy_dir=$(dirname "$0")
 
 authorized_keys=${1:-}
 command_user=${2:-${SUDO_USER:-nobody}}
-config_dir=/etc/ssh/sshd_config.d
-config=$config_dir/20-fornax-arche.conf
+# The sshd drop-in directory. `install.sh` calls its own `/etc/arche` directory
+# `arche_config_dir`, so this one is named for what it holds.
+sshd_config_dir=/etc/ssh/sshd_config.d
+config=$sshd_config_dir/20-fornax-arche.conf
 main_config=/etc/ssh/sshd_config
 
 if [ -z "$authorized_keys" ]; then
@@ -148,7 +150,7 @@ fi
 # authorized_keys; sshd_config.example serves /etc/arche/keys), and which one
 # wins would depend on the file names, so installing this next to another one is
 # refused instead of chosen silently.
-named_configs=$(sshd_named_configs "$main_config" "$config_dir")
+named_configs=$(sshd_named_configs "$main_config" "$sshd_config_dir")
 # A here-document, not a pipe: the loop has to `exit` this script, and every
 # command in a pipeline runs in a subshell of its own.
 while IFS= read -r other; do
@@ -167,7 +169,7 @@ while IFS= read -r other; do
         "$main_config")
             echo "This is sshd's main configuration: delete or comment out only the AuthorizedKeysCommand line" >&2
             echo "you added there (and the rest of that 'Match User fornax-arche' block, if you added it)," >&2
-            echo "keep the rest of the file - including its 'Include $config_dir/*.conf' line -" >&2
+            echo "keep the rest of the file - including its 'Include $sshd_config_dir/*.conf' line -" >&2
             echo "and re-run this script." >&2
             ;;
         *)
@@ -180,7 +182,7 @@ done <<EOF
 $named_configs
 EOF
 
-# $config_dir has been used as a name until here ($config, the glob above,
+# $sshd_config_dir has been used as a name until here ($config, the glob above,
 # includes_drop_in_dir); writing the drop-in is the first thing that needs it to
 # be a directory. A main configuration with an Include line whose glob matches
 # nothing is accepted by sshd - include patterns that match no file are not an
@@ -193,17 +195,17 @@ EOF
 # the file at all - would never run. The directory is therefore created (0755, the
 # mode sshd's own directory has) and a path that exists as anything else is named
 # instead of being written through.
-created_config_dir=no
-if [ ! -d "$config_dir" ]; then
-    if [ -e "$config_dir" ] || [ -L "$config_dir" ]; then
-        echo "$config_dir exists but is not a directory, so no drop-in can be installed there" >&2
+created_sshd_config_dir=no
+if [ ! -d "$sshd_config_dir" ]; then
+    if [ -e "$sshd_config_dir" ] || [ -L "$sshd_config_dir" ]; then
+        echo "$sshd_config_dir exists but is not a directory, so no drop-in can be installed there" >&2
         echo "that path has to be the directory sshd reads drop-ins from: move whatever is at it" >&2
         echo "aside, create the directory, and re-run this script (the main configuration also needs" >&2
-        echo "an 'Include $config_dir/*.conf' line for sshd to read what is put in it)" >&2
+        echo "an 'Include $sshd_config_dir/*.conf' line for sshd to read what is put in it)" >&2
         exit 65
     fi
-    install -d -m 0755 "$config_dir"
-    created_config_dir=yes
+    install -d -m 0755 "$sshd_config_dir"
+    created_sshd_config_dir=yes
 fi
 
 # Two states from here on are as failure-prone as the checks above and have to be
@@ -223,10 +225,10 @@ fi
 # The drop-in directory is this run's own creation only when it did not exist
 # before; an empty one is removed again so that a failed install leaves the host
 # exactly as it was found, and says so.
-remove_created_config_dir() {
-    if [ "$created_config_dir" = yes ]; then
-        rmdir "$config_dir" 2>/dev/null || true
-        echo "$config_dir did not exist before this run and has been removed again (nothing was left in it)." >&2
+remove_created_sshd_config_dir() {
+    if [ "$created_sshd_config_dir" = yes ]; then
+        rmdir "$sshd_config_dir" 2>/dev/null || true
+        echo "$sshd_config_dir did not exist before this run and has been removed again (nothing was left in it)." >&2
     fi
 }
 
@@ -246,7 +248,7 @@ restore_drop_in() {
     fi
     rm -f "$config"
     echo "$config was written by this run and has been removed again." >&2
-    remove_created_config_dir
+    remove_created_sshd_config_dir
     return 0
 }
 
@@ -271,22 +273,22 @@ EOF
 then
     rm -f "$config_tmp"
     echo "cannot write $config_tmp, so nothing was written to $config:" >&2
-    echo "check that $config_dir is writable and that its filesystem is not full or mounted read-only," >&2
+    echo "check that $sshd_config_dir is writable and that its filesystem is not full or mounted read-only," >&2
     echo "then re-run this script. The configuration sshd reads is unchanged at this point." >&2
-    remove_created_config_dir
+    remove_created_sshd_config_dir
     exit 65
 fi
 if ! chmod 0644 "$config_tmp"; then
     rm -f "$config_tmp"
     echo "cannot make $config_tmp readable (chmod 0644 failed), so nothing was written to $config" >&2
-    remove_created_config_dir
+    remove_created_sshd_config_dir
     exit 65
 fi
 if [ -n "$config_previous" ]; then
     if ! mv -f "$config" "$config_previous"; then
         rm -f "$config_tmp"
         echo "cannot move the drop-in that is already at $config aside, so it could not be moved back if" >&2
-        echo "this run failed; move it out of $config_dir yourself and re-run this script" >&2
+        echo "this run failed; move it out of $sshd_config_dir yourself and re-run this script" >&2
         exit 65
     fi
 fi
@@ -332,16 +334,16 @@ fi
 # be spelled absolutely or relative to /etc/ssh (sshd resolves a relative Include
 # against its configuration directory), so both spellings count.
 includes_drop_in_dir() {
-    drop_in_name=$(basename "$config_dir")
-    grep -Eq "^[[:space:]]*Include[[:space:]]+([^[:space:]#]+[[:space:]]+)*($config_dir/\\*\\.conf|$drop_in_name/\\*\\.conf)([[:space:]]|\$)" "$main_config" 2>/dev/null
+    drop_in_name=$(basename "$sshd_config_dir")
+    grep -Eq "^[[:space:]]*Include[[:space:]]+([^[:space:]#]+[[:space:]]+)*($sshd_config_dir/\\*\\.conf|$drop_in_name/\\*\\.conf)([[:space:]]|\$)" "$main_config" 2>/dev/null
 }
 expected="/usr/local/bin/fornax-arche-authorized-keys %u %t %k $authorized_keys"
 if ! sshd_dump=$(sshd_effective_dump fornax-arche 2>&1); then
     echo "cannot check which configuration sshd would use: sshd -T failed:" >&2
     printf '%s\n' "$sshd_dump" >&2
     echo "$config is left in place, but nothing below this script supports that sshd reads it." >&2
-    if [ "$created_config_dir" = yes ]; then
-        echo "$config_dir did not exist before this run and was created to hold that file." >&2
+    if [ "$created_sshd_config_dir" = yes ]; then
+        echo "$sshd_config_dir did not exist before this run and was created to hold that file." >&2
     fi
     if [ -n "$config_previous" ]; then
         # sshd -t above accepted the new content, so it is left in place; the copy
@@ -360,11 +362,11 @@ if [ "$effective" != "$expected" ]; then
     echo "  the drop-in names: $expected" >&2
     echo "  sshd reports:      ${effective:-<nothing>}" >&2
     if includes_drop_in_dir; then
-        echo "The main configuration does Include $config_dir, so sshd read a configuration for that Match" >&2
+        echo "The main configuration does Include $sshd_config_dir, so sshd read a configuration for that Match" >&2
         echo "block without using this file: check where the Include line sits (it is not applied inside a" >&2
         echo "'Match' block) and whether another file sets AuthorizedKeysCommand first." >&2
     else
-        echo "$main_config has no 'Include $config_dir/*.conf' line, so sshd does not" >&2
+        echo "$main_config has no 'Include $sshd_config_dir/*.conf' line, so sshd does not" >&2
         echo "read $config at all (sshd -t does not look at it either). Add that Include line to the main" >&2
         echo "configuration, before any 'Match' block, and re-run this script." >&2
     fi
@@ -383,8 +385,8 @@ fi
 # is no longer needed.
 rm -f "$config_previous"
 
-if [ "$created_config_dir" = yes ]; then
-    echo "Created $config_dir (it did not exist; sshd -T above shows sshd reads the file from it)."
+if [ "$created_sshd_config_dir" = yes ]; then
+    echo "Created $sshd_config_dir (it did not exist; sshd -T above shows sshd reads the file from it)."
 fi
 echo "Installed $config and reloaded sshd."
 echo "sshd reports this for fornax-arche: AuthorizedKeysCommand $expected"

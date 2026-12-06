@@ -30,7 +30,7 @@ use x11rb::{
 struct AppState {
     x11: Arc<Mutex<X11State>>,
     token: String,
-    info: Info,
+    info: ScreenInfo,
 }
 
 struct X11State {
@@ -41,8 +41,14 @@ struct X11State {
     keymap: KeyMap,
 }
 
+/// The `/api/info` payload: the geometry of the display this sidecar captures from.
+///
+/// This is the wire contract shared with the host (`src/sidecar_client.rs`,
+/// `ScreenInfo`) - same name, same field types, same `serde` field names. `Screen` in
+/// `src/lib.rs` is the *local* spec a caller chooses (it also carries the colour depth),
+/// not this payload.
 #[derive(Clone, Serialize)]
-struct Info {
+struct ScreenInfo {
     width: u16,
     height: u16,
     display: String,
@@ -143,7 +149,7 @@ async fn main() -> Result<()> {
             keymap,
         })),
         token,
-        info: Info {
+        info: ScreenInfo {
             width,
             height,
             display: std::env::var("DISPLAY").unwrap_or_default(),
@@ -210,7 +216,7 @@ async fn health() -> Json<serde_json::Value> {
     Json(serde_json::json!({ "ok": true }))
 }
 
-async fn info(State(state): State<AppState>) -> Json<Info> {
+async fn info(State(state): State<AppState>) -> Json<ScreenInfo> {
     Json(state.info)
 }
 

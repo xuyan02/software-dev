@@ -66,6 +66,14 @@ demo 会：
 - 再保存一张截图（同上）；
 - 关闭并删除容器。
 
+**运行证据的范围**：demo 与 `install.sh` 的冒烟测试覆盖的是 create → screenshot → launch →
+screenshot → close。`input(Tap/Swipe/Text/Key)` 与 `install_apk` 在主分支上**只有代码、没有
+可复现的运行记录**：demo 没有调用它们，`scripts/check-all.sh` 对 android-capsule 只跑
+`cargo fmt/clippy/test/deny`（不构建镜像、不启动 podman），`src/adb.rs` 的单测只覆盖
+`quote_text`/`keycode` 两个纯函数，adb 命令形状（`input tap/swipe/text/key`、`-s <serial>`）与
+`install_apk` 的 `Success` 判定都没有测试。要用它们之前，请自己在装有 `/dev/kvm` 的宿主上
+跑一次并保留输出。
+
 ## 库用法
 
 ```rust
@@ -130,14 +138,18 @@ async fn main() -> android_capsule::Result<()> {
 | Emulator 内存 | 2048 MB | `Containerfile` 写进 AVD 的 `config.ini`（唯一来源） |
 | ADB 端口 | 宿主 `127.0.0.1:<随机端口>` → 容器 `5555` | `-`（由 podman 分配后读回） |
 | 网络 | Podman 默认 rootless 网络 | `-` |
-| 容器资源 | 4096 MB 内存 / 2 CPU / 1024 pids | `src/lib.rs` 的 `build_create_args` |
+| 容器资源 | 4096 MB 内存 / 2 CPU / 1024 pids | `-`（运行期由库决定：`src/lib.rs` 的 `build_create_args`） |
 
 也就是说 `ANDROID_API=35 ANDROID_IMAGE='system-images;android-35;google_apis;x86_64' ./install.sh`
 会构建一个 AVD 跑 API 35 的镜像，与本表的默认值不同——按 API 版本排障时先确认构建时用的是哪个值
 （`install.sh` 会把非默认的输入打进日志）。
 
-库侧只暴露两件事：镜像 tag（`create_with_image(tag)`，默认 `localhost/android-capsule:1`）与
-`ANDROID_AVD`（容器内 entrypoint 环境变量）。AVD 名、分辨率、资源等其余配置不作为库 API 暴露。
+库侧**唯一的旋钮是镜像 tag**：`create()` 用默认的 `localhost/android-capsule:1`，
+`create_with_image(tag)` 用调用方给的 tag（`install.sh --image` / `IMAGE=` 构建的就是它）。
+
+上表里的 `ANDROID_AVD` 是**镜像契约**，不是库 API：它由容器内 `entrypoint.sh` 读取（`images/android-capsule/entrypoint.sh`），
+只有绕过库、直接 `podman run -e ANDROID_AVD=... 镜像` 时才生效；库的 `create` 参数里没有 `-e`
+（`build_create_args`），所以从 rustdoc 里找不到它。AVD 名、分辨率、资源等其余配置同理不作为库 API 暴露。
 
 ## 限制
 

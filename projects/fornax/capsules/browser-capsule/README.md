@@ -24,7 +24,7 @@
 要关掉它需要一跳**能够**认证的转发（镜像里 `images/browser-capsule/entrypoint.sh` 现在用
 `socat` 原样转发，可以改成带 token 校验的转发并发布那一层），或把胶囊跑在专用的单用户宿主/
 账户上。在此之前：只在「本机其它账户可信」的宿主上运行，并且不要让它访问会话状态属于真实
-用户的页面。对照做法见 `capsules/linux-capsule` 的 sidecar 端口，它带 bearer token。
+用户的页面。对照做法见 [`../linux-capsule`](../linux-capsule) 的 sidecar 端口，它带 bearer token。
 
 ## 目录
 
@@ -86,6 +86,8 @@ DEBIAN_MIRROR=mirrors.tuna.tsinghua.edu.cn \
 
 ```bash
 cargo run --bin browsercapsule -- demo --url https://example.com
+# 用 install.sh --image <tag> 构建的镜像：
+cargo run --bin browsercapsule -- demo --image <tag>
 ```
 
 demo 会：
@@ -95,6 +97,29 @@ demo 会：
 - 点击、输入文本、按 Return；
 - 再保存一张截图（同上）；
 - 关闭并删除容器。
+
+这些都是人工步骤，没有自动门禁：`install.sh` 的冒烟测试只启动容器并 `curl
+/json/version`（缺 `curl`/`python3` 时会打印 `skipping smoke test` 后继续），
+`scripts/check-all.sh` 对该 crate 只跑 `cargo fmt/clippy/test/deny`。`cargo test` 里
+唯一驱动完整 CDP 会话（`/json/list` → `navigate` → `screenshot` → `input`）的用例是
+`#[ignore]`。可以这样手工跑它：
+
+```bash
+# 1. 起一个容器并读出宿主端口
+PORT="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')"
+NAME="browser-capsule-live-$$"
+CID="$(podman run -d --rm --name "$NAME" -p "127.0.0.1:${PORT}:9223" localhost/browser-capsule:1)"
+
+# 2. 等 CDP 就绪后跑活体会话用例
+for _ in $(seq 1 350); do
+    curl -fsS "http://127.0.0.1:${PORT}/json/version" >/dev/null 2>&1 && break
+    sleep 0.1
+done
+BROWSER_CAPSULE_TEST_CDP_PORT="$PORT" cargo test --lib -- --ignored live_
+
+# 3. 清理
+podman rm -f "$CID"
+```
 
 ## 库用法
 
