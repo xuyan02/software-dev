@@ -104,7 +104,11 @@ recorded_hash() {
 
 status=0
 added="$(mktemp)"
-sorted="$(mktemp)"
+# `--add` replaces the manifest, so the file it is built in lives in the manifest's own directory
+# and is `mv`-ed over it: a rename within one file system is atomic, so an interrupted run leaves
+# either the old manifest or the new one, never a truncated one. `mktemp` in `/tmp` cannot be
+# renamed atomically onto a file in the repository.
+sorted="$(mktemp "${MANIFEST}.XXXXXX")"
 trap 'rm -f "$added" "$sorted"' EXIT
 
 for path in "${files[@]}"; do
@@ -170,7 +174,8 @@ if [ "$mode" = add ]; then
         }
       }
     ' "$existing" "$added" | sort -t "$(printf '\t')" -k1,1 | cut -f2- | tr '\001' '\n' > "$sorted"
-    cat "$sorted" > "$MANIFEST"
+    chmod 0644 "$sorted"   # `mktemp` creates 0600; the manifest stays an ordinary readable file
+    mv "$sorted" "$MANIFEST"
     echo "migrations: recorded $(wc -l < "$added" | tr -d ' ') new migration(s)"
   fi
   exit "$status"

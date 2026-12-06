@@ -236,6 +236,12 @@ awk -v header="$REGISTRY_HEADER" -v row="$REGISTRY_ROW" '
 if [[ ! -f "$CARGO_LOCK" ]]; then CARGO_LOCK_CREATED=1; fi
 cargo metadata --format-version 1 --quiet --manifest-path "$CARGO_TOML" > /dev/null ||
   fail "failed to refresh Cargo.lock after adding $CRATE_DIR to the workspace"
+# A zero exit is not proof that the new member reached the lock: check the fact this step exists
+# for. The member is a path package of the root workspace, so the refreshed lock names it, and
+# the `--locked` gate that follows otherwise fails one command later with a message that does not
+# point back here.
+grep -qF "name = \"$NAME\"" "$CARGO_LOCK" ||
+  fail "Cargo.lock was not refreshed after adding $CRATE_DIR to the workspace"
 
 trap cleanup EXIT
 

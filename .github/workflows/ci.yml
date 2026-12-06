@@ -11,16 +11,18 @@ on:
 permissions:
   contents: read
 
-# One group per ref. A new push to a pull request cancels the run it supersedes - only the
-# newest commit of that PR is worth the runner. A push to master is not cancelled: those commits
-# are already merged, and `cancelled` is neither green nor red (GitHub never reruns it), so a
-# second merge arriving while a run is still in progress waits for that run instead. The 45
-# minute bound on `check` keeps that wait finite. GitHub keeps a single *pending* run per group
-# and cancels it when a newer run joins, so a dense burst of merges can leave a middle run
-# without a verdict. That is the price of one queue per ref: a group per commit (`github.sha`)
-# verifies every merge, but lets master runs overlap; this keeps the queue and its bound.
+# One group per pull request: a new push cancels the run it supersedes, since only the newest
+# commit of that PR is worth the runner. A push to master gets a group of its own per commit
+# (`github.sha`), because those commits are already merged and each needs a verdict: `cancelled`
+# is neither green nor red and GitHub never reruns it. One group per ref is not enough for
+# master - GitHub keeps a single *pending* run per group and cancels it when a newer run joins,
+# so during a burst of merges the middle commit would lose its verdict even with
+# `cancel-in-progress: false`, which only protects the run that is already executing. Separate
+# groups cannot cancel each other, so every merged commit is verified; the price is that two
+# master runs can overlap, which is harmless here (every job only reads the repository) and each
+# run is still bounded by the 45 minute timeout on `check` below.
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
